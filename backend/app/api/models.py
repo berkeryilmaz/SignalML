@@ -48,6 +48,17 @@ def validate_keras_graph(payload: Dict[str, Any] = Body(...)):
         }
 
 
+def _has_clustering_layer(graph_data: Any) -> bool:
+    """Returns True if any node in the graph payload represents a ClusteringLayer."""
+    raw_nodes = graph_data.get("nodes", []) if isinstance(graph_data, dict) else []
+    if isinstance(raw_nodes, dict):
+        raw_nodes = list(raw_nodes.values())
+    return any(
+        "clustering" in str(n.get("type", "")).lower()
+        for n in raw_nodes if isinstance(n, dict)
+    )
+
+
 @router.post("/build")
 def build_and_save_model(payload: Dict[str, Any] = Body(...)):
     """
@@ -60,21 +71,14 @@ def build_and_save_model(payload: Dict[str, Any] = Body(...)):
     name = payload.get("name", (graph_data.get("name") if isinstance(graph_data, dict) else None) or "SignalML Model")
     task_type = payload.get("task_type", (graph_data.get("task_type") if isinstance(graph_data, dict) else None) or "classification")
     optimizer = payload.get("optimizer", (graph_data.get("optimizer") if isinstance(graph_data, dict) else None) or "adam")
-    learning_rate = float(payload.get("learning_rate", (graph_data.get("learning_rate") if isinstance(graph_data, dict) else None) or 0.001))
+    raw_lr = payload.get("learning_rate", graph_data.get("learning_rate") if isinstance(graph_data, dict) else None)
+    learning_rate = float(raw_lr if raw_lr is not None else 0.001)
     loss = payload.get("loss", graph_data.get("loss") if isinstance(graph_data, dict) else None)
 
     if not project_id:
         raise HTTPException(status_code=400, detail="project_id is required")
 
-    # Detect if the graph contains a ClusteringLayer
-    raw_nodes = graph_data.get("nodes", []) if isinstance(graph_data, dict) else []
-    if isinstance(raw_nodes, dict):
-        raw_nodes = list(raw_nodes.values())
-    has_clustering = any(
-        "clustering" in str(n.get("type", "")).lower()
-        for n in raw_nodes if isinstance(n, dict)
-    )
-    if has_clustering:
+    if _has_clustering_layer(graph_data):
         task_type = "idec_clustering"
 
     try:
@@ -83,7 +87,8 @@ def build_and_save_model(payload: Dict[str, Any] = Body(...)):
             model=model,
             optimizer=optimizer,
             learning_rate=learning_rate,
-            loss=loss
+            loss=loss,
+            task_type=task_type
         )
     except KerasGraphError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -164,17 +169,25 @@ def update_model(model_id: str, payload: Dict[str, Any] = Body(...)):
             raise HTTPException(status_code=404, detail="Model not found")
         project_id = row["project_id"]
 
-    name = payload.get("name", row["name"])
+    name = (payload.get("name") or "").strip() or row["name"]
     graph_data = payload.get("graph", {})
     task_type = payload.get("task_type", row["task_type"])
+    optimizer = payload.get("optimizer", "adam") or "adam"
+    raw_lr = payload.get("learning_rate", 0.001)
+    learning_rate = float(raw_lr if raw_lr is not None else 0.001)
+    loss = payload.get("loss", None)
+
+    if _has_clustering_layer(graph_data):
+        task_type = "idec_clustering"
 
     try:
         model, summary = KerasModelBuilder.build_model(graph_data)
         compiled_model = KerasModelBuilder.compile_model(
             model=model,
-            optimizer="adam",
-            learning_rate=0.001,
-            loss=None
+            optimizer=optimizer,
+            learning_rate=learning_rate,
+            loss=loss,
+            task_type=task_type
         )
     except KerasGraphError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -205,16 +218,22 @@ def update_model(model_id: str, payload: Dict[str, Any] = Body(...)):
                 now, model_id
             )
         )
+        conn.execute(
+            "UPDATE projects SET active_model_id = ?, updated_at = ? WHERE id = ?",
+            (model_id, now, project_id)
+        )
         conn.commit()
 
-    return {
+    return SafeJSONResponse(content={
         "model_id": model_id,
         "name": name,
         "task_type": task_type,
+        "optimizer": optimizer,
+        "learning_rate": learning_rate,
         "weights_path": str(weights_path),
         "summary": summary,
         "graph": graph_data
-    }
+    })
 
 
 @router.delete("/{model_id}")
@@ -252,7 +271,7 @@ def list_project_models(project_id: str):
 
         rows = conn.execute(
             """
-            SELECT m.id, m.name, m.task_type, m.trainable_params, m.non_trainable_params, m.created_at,
+            SELECT m.id, m.name, m.task_type, m.trainable_params, m.non_trainable_params, m.created_at, m.updated_at,
                    (
                        SELECT tr.dataset_id
                        FROM training_runs tr
@@ -262,7 +281,7 @@ def list_project_models(project_id: str):
                    ) AS last_dataset_id
             FROM models m
             WHERE m.project_id = ?
-            ORDER BY m.created_at DESC
+            ORDER BY COALESCE(m.updated_at, m.created_at) DESC
             """,
             (project_id,)
         ).fetchall()
@@ -289,14 +308,38 @@ LAYER_TYPE_MAP = {
     "batchnormalization": "batchnorm",
     "layernormalization": "layernorm",
     "unitnormalization": "unitnorm",
+    "groupnormalization": "group_norm",
     "maxpooling1d": "maxpooling1d",
     "averagepooling1d": "averagepooling1d",
     "globalmaxpooling1d": "global_maxpooling1d",
     "globalaveragepooling1d": "global_averagepooling1d",
+    "maxpooling2d": "maxpooling2d",
+    "averagepooling2d": "averagepooling2d",
+    "globalmaxpooling2d": "global_maxpooling2d",
+    "globalaveragepooling2d": "global_averagepooling2d",
     "conv1dtranspose": "conv1dtranspose",
+    "separableconv1d": "separable_conv1d",
+    "depthwiseconv1d": "depthwise_conv1d",
+    "conv2dtranspose": "conv2d_transpose",
+    "separableconv2d": "separable_conv2d",
+    "depthwiseconv2d": "depthwise_conv2d",
     "upsampling1d": "upsampling1d",
+    "upsampling2d": "upsampling2d",
+    "zeropadding1d": "zeropadding1d",
+    "zeropadding2d": "zeropadding2d",
+    "cropping1d": "cropping1d",
+    "cropping2d": "cropping2d",
+    "spatialdropout1d": "spatial_dropout1d",
+    "spatialdropout2d": "spatial_dropout2d",
+    "gaussiannoise": "gaussian_noise",
+    "gaussiandropout": "gaussian_dropout",
+    "repeatvector": "repeat_vector",
+    "leakyrelu": "leaky_relu",
     "multiheadattention": "multihead_attention",
+    "additiveattention": "additive_attention",
     "positionalencoding": "positional_encoding",
+    "clusteringlayer": "clustering",
+    "customsignallayer": "custom_layer",
 }
 
 
@@ -372,6 +415,23 @@ def keras_model_to_litegraph(model: keras.Model) -> Dict[str, Any]:
         if hasattr(l, "size"): props["size"] = int(l.size[0]) if isinstance(l.size, (list, tuple)) else int(l.size)
         if hasattr(l, "rate"): props["rate"] = float(l.rate)
         if hasattr(l, "return_sequences"): props["return_sequences"] = bool(l.return_sequences)
+        if hasattr(l, "n"): props["n"] = int(l.n)
+        if hasattr(l, "mask_value"): props["mask_value"] = float(l.mask_value)
+        if hasattr(l, "stddev"): props["stddev"] = float(l.stddev)
+        if hasattr(l, "groups"): props["groups"] = int(l.groups)
+        if hasattr(l, "negative_slope"): props["negative_slope"] = float(l.negative_slope)
+        if hasattr(l, "alpha"): props["alpha"] = float(l.alpha)
+        if hasattr(l, "dims"): props["dims"] = ", ".join(str(d) for d in l.dims) if isinstance(l.dims, (list, tuple)) else str(l.dims)
+        if hasattr(l, "input_dim"): props["input_dim"] = int(l.input_dim)
+        if hasattr(l, "output_dim"): props["output_dim"] = int(l.output_dim)
+        if hasattr(l, "depth_multiplier"): props["depth_multiplier"] = int(l.depth_multiplier)
+        if hasattr(l, "axes"): props["axes"] = int(l.axes) if isinstance(l.axes, (int, np.integer)) else l.axes
+        if hasattr(l, "normalize"): props["normalize"] = bool(l.normalize)
+        if cname == "timedistributed" and hasattr(l, "layer"):
+            props["layer_type"] = l.layer.__class__.__name__
+            if hasattr(l.layer, "units"): props["units"] = int(l.layer.units)
+            if hasattr(l.layer, "activation") and l.layer.activation:
+                props["activation"] = getattr(l.layer.activation, "__name__", "linear")
         if cname == "inputlayer":
             batch_shape = getattr(l, "batch_shape", None)
             if not batch_shape and hasattr(l, "input_shape"):
@@ -384,9 +444,9 @@ def keras_model_to_litegraph(model: keras.Model) -> Dict[str, Any]:
         # Multi-input layers receive proper multiple input ports so slot 1 is preserved
         if cname in ("inputlayer", "input"):
             inputs = []
-        elif mapped_type in ("multihead_attention", "mha") or cname in ("multiheadattention", "mha"):
+        elif mapped_type in ("multihead_attention", "mha", "attention", "additive_attention") or cname in ("multiheadattention", "mha", "attention", "additiveattention"):
             inputs = [{"name": "query", "type": "Tensor"}, {"name": "value", "type": "Tensor"}]
-        elif mapped_type in ("concatenate", "add", "multiply", "average") or cname in ("concatenate", "add", "multiply", "average"):
+        elif mapped_type in ("concatenate", "add", "subtract", "multiply", "average", "maximum", "minimum", "dot") or cname in ("concatenate", "add", "subtract", "multiply", "average", "maximum", "minimum", "dot"):
             in_count = max(2, len(inbound_map.get(l.name, [])))
             inputs = [{"name": f"in{i+1}", "type": "Tensor"} for i in range(in_count)]
         else:

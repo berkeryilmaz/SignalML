@@ -1,3 +1,4 @@
+import inspect
 import json
 from typing import Dict, List, Any, Optional, Tuple, Union
 from collections import defaultdict, deque
@@ -189,6 +190,125 @@ class CustomSignalLayer(layers.Layer):
 
 
 class KerasModelBuilder:
+    MERGE_LAYER_CLASSES: Dict[str, str] = {
+        "concatenate": "Concatenate",
+        "add": "Add",
+        "subtract": "Subtract",
+        "multiply": "Multiply",
+        "average": "Average",
+        "maximum": "Maximum",
+        "minimum": "Minimum",
+        "dot": "Dot",
+    }
+
+    @staticmethod
+    def _parse_int_or_tuple(val: Any, default: Union[int, Tuple[int, ...]] = 2) -> Union[int, Tuple[int, ...]]:
+        """Parses an integer or comma-separated/iterable pair of integers for kernel, pool, stride, or padding args."""
+        if val is None or val == "":
+            return default
+        if isinstance(val, bool):
+            return default
+        if isinstance(val, (int, np.integer)):
+            return int(val)
+        if isinstance(val, (list, tuple)):
+            parts = [int(x) for x in val]
+            if len(parts) == 1:
+                return parts[0]
+            return tuple(parts) if parts else default
+        if isinstance(val, str):
+            parts = [int(s.strip()) for s in val.split(",") if s.strip()]
+            if len(parts) == 1:
+                return parts[0]
+            return tuple(parts) if parts else default
+        return int(val)
+
+    @staticmethod
+    def _parse_dims_tuple(val: Any, default: Tuple[int, ...] = (2, 1)) -> Tuple[int, ...]:
+        """Parses a tuple of integer axis dimensions (e.g., '2, 1' -> (2, 1)) for Permute."""
+        if val is None or val == "":
+            return default
+        if isinstance(val, (list, tuple)):
+            parts = tuple(int(x) for x in val)
+            return parts if parts else default
+        if isinstance(val, str):
+            parts = tuple(int(s.strip()) for s in val.split(",") if s.strip())
+            return parts if parts else default
+        return (int(val),)
+
+    @staticmethod
+    def _parse_cropping2d(val: Any, default: Union[int, Tuple[int, int], Tuple[Tuple[int, int], Tuple[int, int]]] = (1, 1)) -> Any:
+        """Parses Cropping2D cropping specification from int, 2-tuple, 4-tuple, or nested 2x2 tuple."""
+        if val is None or val == "":
+            return default
+        if isinstance(val, (int, np.integer)):
+            return int(val)
+        if isinstance(val, (list, tuple)):
+            if len(val) == 2 and all(isinstance(x, (list, tuple)) for x in val):
+                return (tuple(int(a) for a in val[0]), tuple(int(b) for b in val[1]))
+            parts = [int(x) for x in val]
+            if len(parts) == 1:
+                return parts[0]
+            if len(parts) == 2:
+                return (parts[0], parts[1])
+            if len(parts) == 4:
+                return ((parts[0], parts[1]), (parts[2], parts[3]))
+        if isinstance(val, str):
+            parts = [int(s.strip()) for s in val.split(",") if s.strip()]
+            if len(parts) == 1:
+                return parts[0]
+            if len(parts) == 2:
+                return (parts[0], parts[1])
+            if len(parts) == 4:
+                return ((parts[0], parts[1]), (parts[2], parts[3]))
+        return default
+
+    @staticmethod
+    def _resolve_custom_layer(props: Dict[str, Any]) -> Tuple[type, Dict[str, Any]]:
+        """
+        Compiles custom layer code (if provided), resolves the target layers.Layer subclass,
+        and filters constructor kwargs via inspect.signature to avoid dropping valid args.
+        """
+        code = props.get("code")
+        class_name = str(props.get("class_name", "CustomSignalLayer") or "CustomSignalLayer").strip()
+
+        if code and str(code).strip():
+            scope: Dict[str, Any] = {"keras": keras, "layers": layers, "ops": ops, "tf": tf, "np": np}
+            try:
+                exec(code, scope)
+            except Exception as ex:
+                raise KerasGraphError(f"Error compiling custom layer code: {str(ex)}")
+
+            layer_cls = scope.get(class_name)
+            if not (isinstance(layer_cls, type) and issubclass(layer_cls, layers.Layer)):
+                candidates = [
+                    v for v in scope.values()
+                    if isinstance(v, type)
+                    and issubclass(v, layers.Layer)
+                    and v is not layers.Layer
+                    and v is not CustomSignalLayer
+                    and not getattr(v, "__module__", "").startswith(("keras.", "tensorflow."))
+                ]
+                if not candidates:
+                    raise KerasGraphError(
+                        f"Custom layer class '{class_name}' not found in provided code and no layers.Layer subclass was defined."
+                    )
+                layer_cls = candidates[-1]
+        else:
+            layer_cls = CustomSignalLayer
+
+        sig = inspect.signature(layer_cls.__init__)
+        accepted_params = {
+            p_name for p_name, p in sig.parameters.items()
+            if p_name != "self"
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        excluded = {"code", "class_name", "type", "name", "custom_name", "trainable"}
+        filtered_kwargs = {
+            k: v for k, v in props.items()
+            if k in accepted_params and k not in excluded
+        }
+        return layer_cls, filtered_kwargs
+
     @staticmethod
     def coerce_bool(val: Any, default: bool = False) -> bool:
         """Robust boolean coercion handling strings like 'false', '0', 'no', 'true', etc."""
@@ -349,14 +469,62 @@ class KerasModelBuilder:
             rate = float(props.get("rate", 0.2))
             return layers.Dropout(rate=rate, name=name)
 
+        elif t == "spatialdropout1d":
+            rate = float(props.get("rate", 0.2))
+            return layers.SpatialDropout1D(rate=rate, name=name)
+
+        elif t == "spatialdropout2d":
+            rate = float(props.get("rate", 0.2))
+            return layers.SpatialDropout2D(rate=rate, name=name)
+
+        elif t == "gaussiannoise":
+            stddev = float(props.get("stddev", 0.1))
+            return layers.GaussianNoise(stddev=stddev, name=name)
+
+        elif t == "gaussiandropout":
+            rate = float(props.get("rate", 0.2))
+            return layers.GaussianDropout(rate=rate, name=name)
+
+        elif t == "permute":
+            dims = KerasModelBuilder._parse_dims_tuple(props.get("dims", "2, 1"), (2, 1))
+            return layers.Permute(dims=dims, name=name)
+
+        elif t == "repeatvector":
+            n = int(props.get("n", 512))
+            return layers.RepeatVector(n=n, name=name)
+
+        elif t == "masking":
+            mask_value = float(props.get("mask_value", 0.0))
+            return layers.Masking(mask_value=mask_value, name=name)
+
         elif t in ("batchnormalization", "batchnorm", "bn"):
             return layers.BatchNormalization(name=name)
 
         elif t in ("layernormalization", "layernorm", "ln"):
             return layers.LayerNormalization(name=name)
 
+        elif t in ("groupnormalization", "groupnorm"):
+            groups = int(props.get("groups", 8))
+            axis = int(props.get("axis", -1))
+            return layers.GroupNormalization(groups=groups, axis=axis, name=name)
+
         elif t in ("unitnormalization", "unitnorm"):
             return layers.UnitNormalization(axis=-1, name=name)
+
+        elif t == "leakyrelu":
+            negative_slope = float(props.get("negative_slope", props.get("alpha", 0.3)))
+            return layers.LeakyReLU(negative_slope=negative_slope, name=name)
+
+        elif t == "elu":
+            alpha = float(props.get("alpha", 1.0))
+            return layers.ELU(alpha=alpha, name=name)
+
+        elif t == "prelu":
+            return layers.PReLU(name=name)
+
+        elif t == "softmax":
+            axis = int(props.get("axis", -1))
+            return layers.Softmax(axis=axis, name=name)
 
         elif t == "embedding":
             input_dim = int(props.get("input_dim", 1000))
@@ -383,16 +551,50 @@ class KerasModelBuilder:
         elif t == "separableconv1d":
             filters = int(props.get("filters", 32))
             kernel_size = int(props.get("kernel_size", 5))
+            strides = int(props.get("strides", 1))
             padding = props.get("padding", "same")
             act = props.get("activation", "relu")
-            return layers.SeparableConv1D(filters=filters, kernel_size=kernel_size, padding=padding, activation=act, name=name)
+            return layers.SeparableConv1D(filters=filters, kernel_size=kernel_size, strides=strides, padding=padding, activation=act, name=name)
+
+        elif t == "depthwiseconv1d":
+            kernel_size = int(props.get("kernel_size", 3))
+            strides = int(props.get("strides", 1))
+            padding = props.get("padding", "same")
+            depth_multiplier = int(props.get("depth_multiplier", 1))
+            act = props.get("activation", "relu")
+            return layers.DepthwiseConv1D(kernel_size=kernel_size, strides=strides, padding=padding, depth_multiplier=depth_multiplier, activation=act, name=name)
 
         elif t == "conv2d":
             filters = int(props.get("filters", 32))
-            kernel_size = int(props.get("kernel_size", 3))
+            kernel_size = KerasModelBuilder._parse_int_or_tuple(props.get("kernel_size", 3), 3)
+            strides = KerasModelBuilder._parse_int_or_tuple(props.get("strides", 1), 1)
             padding = props.get("padding", "same")
             act = props.get("activation", "relu")
-            return layers.Conv2D(filters=filters, kernel_size=kernel_size, padding=padding, activation=act, name=name)
+            return layers.Conv2D(filters=filters, kernel_size=kernel_size, strides=strides, padding=padding, activation=act, name=name)
+
+        elif t in ("conv2dtranspose", "deconv2d"):
+            filters = int(props.get("filters", 32))
+            kernel_size = KerasModelBuilder._parse_int_or_tuple(props.get("kernel_size", 3), 3)
+            strides = KerasModelBuilder._parse_int_or_tuple(props.get("strides", 2), 2)
+            padding = props.get("padding", "same")
+            act = props.get("activation", "relu")
+            return layers.Conv2DTranspose(filters=filters, kernel_size=kernel_size, strides=strides, padding=padding, activation=act, name=name)
+
+        elif t == "separableconv2d":
+            filters = int(props.get("filters", 32))
+            kernel_size = KerasModelBuilder._parse_int_or_tuple(props.get("kernel_size", 3), 3)
+            strides = KerasModelBuilder._parse_int_or_tuple(props.get("strides", 1), 1)
+            padding = props.get("padding", "same")
+            act = props.get("activation", "relu")
+            return layers.SeparableConv2D(filters=filters, kernel_size=kernel_size, strides=strides, padding=padding, activation=act, name=name)
+
+        elif t == "depthwiseconv2d":
+            kernel_size = KerasModelBuilder._parse_int_or_tuple(props.get("kernel_size", 3), 3)
+            strides = KerasModelBuilder._parse_int_or_tuple(props.get("strides", 1), 1)
+            padding = props.get("padding", "same")
+            depth_multiplier = int(props.get("depth_multiplier", 1))
+            act = props.get("activation", "relu")
+            return layers.DepthwiseConv2D(kernel_size=kernel_size, strides=strides, padding=padding, depth_multiplier=depth_multiplier, activation=act, name=name)
 
         elif t in ("maxpooling1d", "maxpool1d"):
             pool_size = int(props.get("pool_size", 2))
@@ -405,12 +607,14 @@ class KerasModelBuilder:
             return layers.AveragePooling1D(pool_size=pool_size, padding=padding, name=name)
 
         elif t in ("maxpooling2d", "maxpool2d"):
-            pool_size = int(props.get("pool_size", 2))
-            return layers.MaxPooling2D(pool_size=pool_size, name=name)
+            pool_size = KerasModelBuilder._parse_int_or_tuple(props.get("pool_size", 2), 2)
+            padding = props.get("padding", "valid")
+            return layers.MaxPooling2D(pool_size=pool_size, padding=padding, name=name)
 
         elif t in ("averagepooling2d", "avgpool2d"):
-            pool_size = int(props.get("pool_size", 2))
-            return layers.AveragePooling2D(pool_size=pool_size, name=name)
+            pool_size = KerasModelBuilder._parse_int_or_tuple(props.get("pool_size", 2), 2)
+            padding = props.get("padding", "valid")
+            return layers.AveragePooling2D(pool_size=pool_size, padding=padding, name=name)
 
         elif t in ("globalmaxpooling1d", "globalmaxpool1d"):
             return layers.GlobalMaxPooling1D(name=name)
@@ -425,19 +629,27 @@ class KerasModelBuilder:
             return layers.GlobalAveragePooling2D(name=name)
 
         elif t in ("zeropadding1d", "zeropadding"):
-            pad = int(props.get("padding", 1))
+            pad = KerasModelBuilder._parse_int_or_tuple(props.get("padding", 1), 1)
             return layers.ZeroPadding1D(padding=pad, name=name)
 
         elif t == "zeropadding2d":
-            pad = int(props.get("padding", 1))
+            pad = KerasModelBuilder._parse_int_or_tuple(props.get("padding", 1), 1)
             return layers.ZeroPadding2D(padding=pad, name=name)
+
+        elif t == "cropping1d":
+            cropping = KerasModelBuilder._parse_int_or_tuple(props.get("cropping", (1, 1)), (1, 1))
+            return layers.Cropping1D(cropping=cropping, name=name)
+
+        elif t == "cropping2d":
+            cropping = KerasModelBuilder._parse_cropping2d(props.get("cropping", (1, 1)), (1, 1))
+            return layers.Cropping2D(cropping=cropping, name=name)
 
         elif t == "upsampling1d":
             size = int(props.get("size", 2))
             return layers.UpSampling1D(size=size, name=name)
 
         elif t == "upsampling2d":
-            size = int(props.get("size", 2))
+            size = KerasModelBuilder._parse_int_or_tuple(props.get("size", 2), 2)
             return layers.UpSampling2D(size=size, name=name)
 
         # 3. Recurrent Layers
@@ -471,7 +683,7 @@ class KerasModelBuilder:
 
         elif t == "timedistributed":
             units = int(props.get("units", 64))
-            act = props.get("activation", "relu")
+            act = props.get("activation", "linear")
             return layers.TimeDistributed(layers.Dense(units, activation=act), name=name)
 
         # 4. Attention & Transformer Layers
@@ -482,7 +694,15 @@ class KerasModelBuilder:
             return layers.MultiHeadAttention(num_heads=num_heads, key_dim=key_dim, dropout=dropout, name=name)
 
         elif t == "attention":
-            return layers.Attention(name=name)
+            use_scale = KerasModelBuilder.coerce_bool(props.get("use_scale", False), False)
+            score_mode = str(props.get("score_mode", "dot"))
+            dropout = float(props.get("dropout", 0.0))
+            return layers.Attention(use_scale=use_scale, score_mode=score_mode, dropout=dropout, name=name)
+
+        elif t == "additiveattention":
+            use_scale = KerasModelBuilder.coerce_bool(props.get("use_scale", True), True)
+            dropout = float(props.get("dropout", 0.0))
+            return layers.AdditiveAttention(use_scale=use_scale, dropout=dropout, name=name)
 
         elif t == "positionalencoding":
             d_model = int(props.get("d_model", 64))
@@ -497,15 +717,25 @@ class KerasModelBuilder:
         elif t == "add":
             return layers.Add(name=name)
 
+        elif t == "subtract":
+            return layers.Subtract(name=name)
+
         elif t == "multiply":
             return layers.Multiply(name=name)
 
         elif t == "average":
             return layers.Average(name=name)
 
+        elif t == "maximum":
+            return layers.Maximum(name=name)
+
+        elif t == "minimum":
+            return layers.Minimum(name=name)
+
         elif t == "dot":
             axes = int(props.get("axes", -1))
-            return layers.Dot(axes=axes, name=name)
+            normalize = KerasModelBuilder.coerce_bool(props.get("normalize", False), False)
+            return layers.Dot(axes=axes, normalize=normalize, name=name)
 
         elif t == "identity":
             return layers.Identity(name=name)
@@ -517,26 +747,11 @@ class KerasModelBuilder:
             return ClusteringLayer(n_clusters=n_clusters, alpha=alpha, name=name)
 
         elif t in ("customlayer", "custom_layer", "customsignallayer"):
-            code = props.get("code")
-            class_name = props.get("class_name", "CustomSignalLayer")
-            if code:
-                scope = {"keras": keras, "layers": layers, "ops": ops, "tf": tf, "np": np}
-                try:
-                    exec(code, scope)
-                    layer_cls = scope.get(class_name, CustomSignalLayer)
-                except Exception as ex:
-                    raise KerasGraphError(f"Error compiling custom layer code: {str(ex)}")
-            else:
-                layer_cls = CustomSignalLayer
-
-            kwargs = {}
-            for k, v in props.items():
-                if k not in ("code", "class_name", "type"):
-                    kwargs[k] = v
+            layer_cls, filtered_kwargs = KerasModelBuilder._resolve_custom_layer(props)
             try:
-                return layer_cls(name=name, **kwargs)
-            except Exception:
-                return layer_cls(name=name)
+                return layer_cls(name=name, **filtered_kwargs)
+            except Exception as ex:
+                raise KerasGraphError(f"Failed to instantiate custom layer '{layer_cls.__name__}': {str(ex)}")
 
         else:
             raise KerasGraphError(f"Unsupported layer type '{node_type}' in node {node_id}")
@@ -701,7 +916,7 @@ class KerasModelBuilder:
                     layer_obj.trainable = cls.coerce_bool(props.get("trainable", True), True)
 
                 # Connect layer
-                if clean_ntype in ("concatenate", "add", "multiply", "average"):
+                if clean_ntype in cls.MERGE_LAYER_CLASSES:
                     if len(parent_tensors) < 2:
                         # If only one input connected to merge layer, pass it directly
                         out_tensor = parent_tensors[0]
@@ -734,17 +949,20 @@ class KerasModelBuilder:
 
                         out_tensor = layer_obj(parent_tensors)
                 elif clean_ntype in ("multiheadattention", "mha"):
-                    # MultiHeadAttention query, key, value
-                    if len(parent_tensors) == 1:
-                        # Self-attention: query=tensor, value=tensor
-                        out_tensor = layer_obj(query=parent_tensors[0], value=parent_tensors[0])
-                    else:
-                        out_tensor = layer_obj(query=parent_tensors[0], value=parent_tensors[1])
+                    # MultiHeadAttention query, value (self-attention when 1 input connected)
+                    q_t = parent_tensors[0]
+                    v_t = parent_tensors[1] if len(parent_tensors) > 1 else parent_tensors[0]
+                    out_tensor = layer_obj(query=q_t, value=v_t)
+                elif clean_ntype in ("attention", "additiveattention"):
+                    # Attention / AdditiveAttention expect [query, value] list
+                    q_t = parent_tensors[0]
+                    v_t = parent_tensors[1] if len(parent_tensors) > 1 else parent_tensors[0]
+                    out_tensor = layer_obj([q_t, v_t])
                 else:
                     # Single input layer
                     input_tensor = parent_tensors[0]
                     # Check auto-channel expansion if Conv1D or LSTM gets 2D input (batch, seq)
-                    if clean_ntype in ("conv1d", "separableconv1d", "conv1dtranspose", "lstm", "gru", "simplernn", "bidirectional"):
+                    if clean_ntype in ("conv1d", "separableconv1d", "depthwiseconv1d", "conv1dtranspose", "lstm", "gru", "simplernn", "bidirectional"):
                         if len(input_tensor.shape) == 2:
                             input_tensor = ops.expand_dims(input_tensor, axis=-1)
                     
@@ -891,11 +1109,13 @@ class KerasModelBuilder:
         learning_rate: float = 0.001,
         loss: Optional[Union[str, List[str], Dict[str, str]]] = None,
         metrics: Optional[Union[List[str], Dict[str, List[str]]]] = None,
-        loss_weights: Optional[Union[List[float], Dict[str, float]]] = None
+        loss_weights: Optional[Union[List[float], Dict[str, float]]] = None,
+        task_type: Optional[str] = None
     ) -> keras.Model:
         """
         Compiles Keras model with specified optimizer, loss, metrics, and loss_weights.
-        Automatically handles 2-output IDEC models (e.g. loss=['kld', 'mse'] or ['mse', 'kld'] with loss_weights).
+        Automatically handles 2-output IDEC models (e.g. loss=['kld', 'mse'] or ['mse', 'kld'] with loss_weights),
+        and enforces MSE/MAE compilation when task_type is 'reconstruction' or 'regression' and loss is None/'auto'.
         """
         opt_name = str(optimizer).lower()
         if opt_name == "sgd":
@@ -909,6 +1129,19 @@ class KerasModelBuilder:
 
         # Detect multi-output models (e.g. IDEC with ClusteringLayer and Reconstruction)
         is_multi_output = isinstance(model.output, list) or (isinstance(model.output_shape, list) and len(model.output_shape) > 1)
+        normalized_task = str(task_type).lower().strip() if task_type else None
+
+        # When loss is None/'auto' and task_type is reconstruction/regression, always use MSE + MAE
+        if (loss is None or loss == "auto") and normalized_task in ("reconstruction", "regression"):
+            if is_multi_output:
+                outputs = model.outputs if isinstance(model.outputs, list) else [model.output]
+                loss = ["mse"] * len(outputs)
+                if metrics is None:
+                    metrics = [["mae"]] * len(outputs)
+            else:
+                loss = "mse"
+                if metrics is None:
+                    metrics = ["mae"]
 
         # Check custom target configurations on model._output_configs
         output_configs = getattr(model, "_output_configs", None)
@@ -1211,14 +1444,67 @@ class KerasModelBuilder:
                 rate = float(props.get("rate", 0.2))
                 layer_lines.append(f"    {var_name} = layers.Dropout(rate={rate}, name='{var_name}')({p_in})")
 
+            elif clean_ntype == "spatialdropout1d":
+                rate = float(props.get("rate", 0.2))
+                layer_lines.append(f"    {var_name} = layers.SpatialDropout1D(rate={rate}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "spatialdropout2d":
+                rate = float(props.get("rate", 0.2))
+                layer_lines.append(f"    {var_name} = layers.SpatialDropout2D(rate={rate}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "gaussiannoise":
+                stddev = float(props.get("stddev", 0.1))
+                layer_lines.append(f"    {var_name} = layers.GaussianNoise(stddev={stddev}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "gaussiandropout":
+                rate = float(props.get("rate", 0.2))
+                layer_lines.append(f"    {var_name} = layers.GaussianDropout(rate={rate}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "permute":
+                dims = cls._parse_dims_tuple(props.get("dims", "2, 1"), (2, 1))
+                layer_lines.append(f"    {var_name} = layers.Permute(dims={dims}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "repeatvector":
+                n_rep = int(props.get("n", 512))
+                layer_lines.append(f"    {var_name} = layers.RepeatVector(n={n_rep}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "masking":
+                mask_val = float(props.get("mask_value", 0.0))
+                layer_lines.append(f"    {var_name} = layers.Masking(mask_value={mask_val}, name='{var_name}')({p_in})")
+
             elif clean_ntype in ("batchnormalization", "batchnorm", "bn"):
                 layer_lines.append(f"    {var_name} = layers.BatchNormalization(name='{var_name}', trainable={trainable})({p_in})")
 
             elif clean_ntype in ("layernormalization", "layernorm", "ln"):
                 layer_lines.append(f"    {var_name} = layers.LayerNormalization(name='{var_name}', trainable={trainable})({p_in})")
 
+            elif clean_ntype in ("groupnormalization", "groupnorm"):
+                groups = int(props.get("groups", 8))
+                axis = int(props.get("axis", -1))
+                layer_lines.append(f"    {var_name} = layers.GroupNormalization(groups={groups}, axis={axis}, name='{var_name}', trainable={trainable})({p_in})")
+
             elif clean_ntype in ("unitnormalization", "unitnorm"):
                 layer_lines.append(f"    {var_name} = layers.UnitNormalization(axis=-1, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "leakyrelu":
+                neg_slope = float(props.get("negative_slope", props.get("alpha", 0.3)))
+                layer_lines.append(f"    {var_name} = layers.LeakyReLU(negative_slope={neg_slope}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "elu":
+                alpha = float(props.get("alpha", 1.0))
+                layer_lines.append(f"    {var_name} = layers.ELU(alpha={alpha}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "prelu":
+                layer_lines.append(f"    {var_name} = layers.PReLU(name='{var_name}', trainable={trainable})({p_in})")
+
+            elif clean_ntype == "softmax":
+                axis = int(props.get("axis", -1))
+                layer_lines.append(f"    {var_name} = layers.Softmax(axis={axis}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "embedding":
+                input_dim = int(props.get("input_dim", 1000))
+                output_dim = int(props.get("output_dim", 64))
+                layer_lines.append(f"    {var_name} = layers.Embedding(input_dim={input_dim}, output_dim={output_dim}, name='{var_name}', trainable={trainable})({p_in})")
 
             elif clean_ntype == "conv1d":
                 filters = int(props.get("filters", 32))
@@ -1236,9 +1522,77 @@ class KerasModelBuilder:
                 act = props.get("activation", "relu")
                 layer_lines.append(f"    {var_name} = layers.Conv1DTranspose(filters={filters}, kernel_size={ksize}, strides={strides}, padding='{padding}', activation='{act}', name='{var_name}', trainable={trainable})({p_in})")
 
+            elif clean_ntype == "separableconv1d":
+                filters = int(props.get("filters", 32))
+                ksize = int(props.get("kernel_size", 5))
+                strides = int(props.get("strides", 1))
+                padding = props.get("padding", "same")
+                act = props.get("activation", "relu")
+                layer_lines.append(f"    {var_name} = layers.SeparableConv1D(filters={filters}, kernel_size={ksize}, strides={strides}, padding='{padding}', activation='{act}', name='{var_name}', trainable={trainable})({p_in})")
+
+            elif clean_ntype == "depthwiseconv1d":
+                ksize = int(props.get("kernel_size", 3))
+                strides = int(props.get("strides", 1))
+                padding = props.get("padding", "same")
+                dm = int(props.get("depth_multiplier", 1))
+                act = props.get("activation", "relu")
+                layer_lines.append(f"    {var_name} = layers.DepthwiseConv1D(kernel_size={ksize}, strides={strides}, padding='{padding}', depth_multiplier={dm}, activation='{act}', name='{var_name}', trainable={trainable})({p_in})")
+
+            elif clean_ntype == "conv2d":
+                filters = int(props.get("filters", 32))
+                ksize = cls._parse_int_or_tuple(props.get("kernel_size", 3), 3)
+                strides = cls._parse_int_or_tuple(props.get("strides", 1), 1)
+                padding = props.get("padding", "same")
+                act = props.get("activation", "relu")
+                layer_lines.append(f"    {var_name} = layers.Conv2D(filters={filters}, kernel_size={ksize}, strides={strides}, padding='{padding}', activation='{act}', name='{var_name}', trainable={trainable})({p_in})")
+
+            elif clean_ntype in ("conv2dtranspose", "deconv2d"):
+                filters = int(props.get("filters", 32))
+                ksize = cls._parse_int_or_tuple(props.get("kernel_size", 3), 3)
+                strides = cls._parse_int_or_tuple(props.get("strides", 2), 2)
+                padding = props.get("padding", "same")
+                act = props.get("activation", "relu")
+                layer_lines.append(f"    {var_name} = layers.Conv2DTranspose(filters={filters}, kernel_size={ksize}, strides={strides}, padding='{padding}', activation='{act}', name='{var_name}', trainable={trainable})({p_in})")
+
+            elif clean_ntype == "separableconv2d":
+                filters = int(props.get("filters", 32))
+                ksize = cls._parse_int_or_tuple(props.get("kernel_size", 3), 3)
+                strides = cls._parse_int_or_tuple(props.get("strides", 1), 1)
+                padding = props.get("padding", "same")
+                act = props.get("activation", "relu")
+                layer_lines.append(f"    {var_name} = layers.SeparableConv2D(filters={filters}, kernel_size={ksize}, strides={strides}, padding='{padding}', activation='{act}', name='{var_name}', trainable={trainable})({p_in})")
+
+            elif clean_ntype == "depthwiseconv2d":
+                ksize = cls._parse_int_or_tuple(props.get("kernel_size", 3), 3)
+                strides = cls._parse_int_or_tuple(props.get("strides", 1), 1)
+                padding = props.get("padding", "same")
+                dm = int(props.get("depth_multiplier", 1))
+                act = props.get("activation", "relu")
+                layer_lines.append(f"    {var_name} = layers.DepthwiseConv2D(kernel_size={ksize}, strides={strides}, padding='{padding}', depth_multiplier={dm}, activation='{act}', name='{var_name}', trainable={trainable})({p_in})")
+
             elif clean_ntype == "upsampling1d":
                 size = int(props.get("size", 2))
                 layer_lines.append(f"    {var_name} = layers.UpSampling1D(size={size}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "upsampling2d":
+                size = cls._parse_int_or_tuple(props.get("size", 2), 2)
+                layer_lines.append(f"    {var_name} = layers.UpSampling2D(size={size}, name='{var_name}')({p_in})")
+
+            elif clean_ntype in ("zeropadding1d", "zeropadding"):
+                pad = cls._parse_int_or_tuple(props.get("padding", 1), 1)
+                layer_lines.append(f"    {var_name} = layers.ZeroPadding1D(padding={pad}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "zeropadding2d":
+                pad = cls._parse_int_or_tuple(props.get("padding", 1), 1)
+                layer_lines.append(f"    {var_name} = layers.ZeroPadding2D(padding={pad}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "cropping1d":
+                cropping = cls._parse_int_or_tuple(props.get("cropping", (1, 1)), (1, 1))
+                layer_lines.append(f"    {var_name} = layers.Cropping1D(cropping={cropping}, name='{var_name}')({p_in})")
+
+            elif clean_ntype == "cropping2d":
+                cropping = cls._parse_cropping2d(props.get("cropping", (1, 1)), (1, 1))
+                layer_lines.append(f"    {var_name} = layers.Cropping2D(cropping={cropping}, name='{var_name}')({p_in})")
 
             elif clean_ntype in ("maxpooling1d", "maxpool1d"):
                 pool_size = int(props.get("pool_size", 2))
@@ -1250,11 +1604,27 @@ class KerasModelBuilder:
                 padding = props.get("padding", "same")
                 layer_lines.append(f"    {var_name} = layers.AveragePooling1D(pool_size={pool_size}, padding='{padding}', name='{var_name}')({p_in})")
 
+            elif clean_ntype in ("maxpooling2d", "maxpool2d"):
+                pool_size = cls._parse_int_or_tuple(props.get("pool_size", 2), 2)
+                padding = props.get("padding", "valid")
+                layer_lines.append(f"    {var_name} = layers.MaxPooling2D(pool_size={pool_size}, padding='{padding}', name='{var_name}')({p_in})")
+
+            elif clean_ntype in ("averagepooling2d", "avgpool2d"):
+                pool_size = cls._parse_int_or_tuple(props.get("pool_size", 2), 2)
+                padding = props.get("padding", "valid")
+                layer_lines.append(f"    {var_name} = layers.AveragePooling2D(pool_size={pool_size}, padding='{padding}', name='{var_name}')({p_in})")
+
             elif clean_ntype in ("globalmaxpooling1d", "globalmaxpool1d"):
                 layer_lines.append(f"    {var_name} = layers.GlobalMaxPooling1D(name='{var_name}')({p_in})")
 
             elif clean_ntype in ("globalaveragepooling1d", "globalavgpool1d"):
                 layer_lines.append(f"    {var_name} = layers.GlobalAveragePooling1D(name='{var_name}')({p_in})")
+
+            elif clean_ntype in ("globalmaxpooling2d", "globalmaxpool2d"):
+                layer_lines.append(f"    {var_name} = layers.GlobalMaxPooling2D(name='{var_name}')({p_in})")
+
+            elif clean_ntype in ("globalaveragepooling2d", "globalavgpool2d"):
+                layer_lines.append(f"    {var_name} = layers.GlobalAveragePooling2D(name='{var_name}')({p_in})")
 
             elif clean_ntype == "lstm":
                 units = int(props.get("units", 64))
@@ -1280,6 +1650,11 @@ class KerasModelBuilder:
                 sub_cls = "GRU" if sub_type == "gru" else "LSTM"
                 layer_lines.append(f"    {var_name} = layers.Bidirectional(layers.{sub_cls}({units}, return_sequences={ret_seq}), name='{var_name}', trainable={trainable})({p_in})")
 
+            elif clean_ntype == "timedistributed":
+                units = int(props.get("units", 64))
+                act = props.get("activation", "linear")
+                layer_lines.append(f"    {var_name} = layers.TimeDistributed(layers.Dense(units={units}, activation='{act}'), name='{var_name}', trainable={trainable})({p_in})")
+
             elif clean_ntype in ("multiheadattention", "mha"):
                 num_heads = int(props.get("num_heads", 4))
                 key_dim = int(props.get("key_dim", 32))
@@ -1287,6 +1662,21 @@ class KerasModelBuilder:
                 q_var = parent_vars[0]
                 v_var = parent_vars[1] if len(parent_vars) > 1 else parent_vars[0]
                 layer_lines.append(f"    {var_name} = layers.MultiHeadAttention(num_heads={num_heads}, key_dim={key_dim}, dropout={drop}, name='{var_name}', trainable={trainable})(query={q_var}, value={v_var})")
+
+            elif clean_ntype == "attention":
+                use_scale = cls.coerce_bool(props.get("use_scale", False), False)
+                score_mode = str(props.get("score_mode", "dot"))
+                drop = float(props.get("dropout", 0.0))
+                q_var = parent_vars[0]
+                v_var = parent_vars[1] if len(parent_vars) > 1 else parent_vars[0]
+                layer_lines.append(f"    {var_name} = layers.Attention(use_scale={use_scale}, score_mode='{score_mode}', dropout={drop}, name='{var_name}', trainable={trainable})([{q_var}, {v_var}])")
+
+            elif clean_ntype == "additiveattention":
+                use_scale = cls.coerce_bool(props.get("use_scale", True), True)
+                drop = float(props.get("dropout", 0.0))
+                q_var = parent_vars[0]
+                v_var = parent_vars[1] if len(parent_vars) > 1 else parent_vars[0]
+                layer_lines.append(f"    {var_name} = layers.AdditiveAttention(use_scale={use_scale}, dropout={drop}, name='{var_name}', trainable={trainable})([{q_var}, {v_var}])")
 
             elif clean_ntype == "positionalencoding":
                 d_model = int(props.get("d_model", 64))
@@ -1301,18 +1691,28 @@ class KerasModelBuilder:
                 layer_lines.append(f"    {var_name} = ClusteringLayer(n_clusters={n_clusters}, alpha={alpha}, name='{var_name}', trainable={trainable})({p_in})")
 
             elif clean_ntype in ("customlayer", "custom_layer", "customsignallayer"):
-                class_name = props.get("class_name", "CustomSignalLayer")
-                units = int(props.get("units", 32))
-                act = props.get("activation", "relu")
-                layer_lines.append(f"    {var_name} = {class_name}(units={units}, activation='{act}', name='{var_name}', trainable={trainable})({p_in})")
+                layer_cls, filtered_kwargs = cls._resolve_custom_layer(props)
+                kw_parts = [f"{k}={repr(v)}" for k, v in filtered_kwargs.items()]
+                kw_parts.extend([f"name='{var_name}'", f"trainable={trainable}"])
+                layer_lines.append(f"    {var_name} = {layer_cls.__name__}({', '.join(kw_parts)})({p_in})")
 
-            elif clean_ntype in ("concatenate", "add", "multiply", "average"):
+            elif clean_ntype in cls.MERGE_LAYER_CLASSES:
                 if len(parent_vars) < 2:
                     layer_lines.append(f"    {var_name} = {p_in}")
                 else:
-                    merge_cls = clean_ntype.capitalize()
-                    axis_arg = ", axis=-1" if clean_ntype == "concatenate" else ""
-                    layer_lines.append(f"    {var_name} = layers.{merge_cls}(name='{var_name}'{axis_arg})([{', '.join(parent_vars)}])")
+                    merge_cls = cls.MERGE_LAYER_CLASSES[clean_ntype]
+                    extra_args = ""
+                    if clean_ntype == "concatenate":
+                        axis = int(props.get("axis", -1))
+                        extra_args = f", axis={axis}"
+                    elif clean_ntype == "dot":
+                        axes = int(props.get("axes", -1))
+                        normalize = cls.coerce_bool(props.get("normalize", False), False)
+                        extra_args = f", axes={axes}, normalize={normalize}"
+                    layer_lines.append(f"    {var_name} = layers.{merge_cls}(name='{var_name}'{extra_args})([{', '.join(parent_vars)}])")
+
+            elif clean_ntype == "identity":
+                layer_lines.append(f"    {var_name} = layers.Identity(name='{var_name}')({p_in})")
 
             else:
                 # Fallback activation/identity
@@ -1408,11 +1808,12 @@ class PositionalEncoding(layers.Layer):
             for cn in custom_layer_nodes:
                 cprops = cn.get("properties", {})
                 code = cprops.get("code")
-                cname = cprops.get("class_name", "CustomSignalLayer")
+                layer_cls, _ = cls._resolve_custom_layer(cprops)
+                cname = layer_cls.__name__
                 if cname in seen_classes:
                     continue
                 seen_classes.add(cname)
-                if code:
+                if code and str(code).strip():
                     custom_layers_code_parts.append(f"\n# User Custom Layer: {cname}\n" + code.strip() + "\n")
                 else:
                     custom_layers_code_parts.append(DEFAULT_CUSTOM_LAYER_TEMPLATE.strip() + "\n")

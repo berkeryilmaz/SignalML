@@ -213,13 +213,11 @@
     height: 12px;
 }
 /* Variants collapse to the neutral palette; only primary/destructive differ */
-.toolbar-btn.btn-wizard,
 .toolbar-btn.btn-primary {
     background: var(--accent);
     border-color: var(--accent);
     color: var(--text-on-accent);
 }
-.toolbar-btn.btn-wizard:hover,
 .toolbar-btn.btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--text-on-accent); }
 .toolbar-btn.btn-validate,
 .toolbar-btn.btn-update,

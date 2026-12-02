@@ -28,13 +28,10 @@
 <div class="editor-layout">
     <!-- Left Layer Palette -->
     <div class="palette-pane">
-        <div class="pane-header row-between">
-            <span>Keras Layer Palette</span>
-            <button type="button" class="btn btn-ghost btn-xs" onclick="openWizardModal()">{{ icon('wand-sparkles', 'icon-xs') }} <span>Wizard</span></button>
-        </div>
+        <div class="pane-header">Keras Layer Palette</div>
 
         <div class="palette-search">
-            <input type="text" id="nn-palette-search" class="form-control" placeholder="Search layers..." oninput="filterPalette(this.value)">
+            <input type="text" id="palette-layer-search" class="form-control" placeholder="Search layers..." oninput="filterPalette(this.value)">
         </div>
         <div class="palette-list" id="nn-palette-list">
             <div class="node-category-group">
@@ -43,36 +40,74 @@
                 <div class="node-item text-success fw-600" onclick="addLayerNode('output')">Model Output (Terminal) <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('dense')">Dense <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('activation')">Activation <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('embedding')">Embedding <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('identity')">Identity <span>+</span></div>
+            </div>
+            <div class="node-category-group">
+                <div class="category-title">Parametric Activations</div>
+                <div class="node-item" onclick="addLayerNode('leaky_relu')">LeakyReLU <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('elu')">ELU <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('prelu')">PReLU <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('softmax')">Softmax <span>+</span></div>
+            </div>
+            <div class="node-category-group">
+                <div class="category-title">Reshape, Noise &amp; Norm</div>
                 <div class="node-item" onclick="addLayerNode('flatten')">Flatten <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('reshape')">Reshape <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('permute')">Permute <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('dropout')">Dropout <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('gaussian_noise')">GaussianNoise <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('gaussian_dropout')">GaussianDropout <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('batchnorm')">Batch Normalization <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('layernorm')">Layer Normalization <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('group_norm')">Group Normalization <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('unitnorm')">Unit Normalization (L2) <span>+</span></div>
             </div>
             <div class="node-category-group">
                 <div class="category-title">1D Convolution</div>
                 <div class="node-item" onclick="addLayerNode('conv1d')">Conv1D <span>+</span></div>
                 <div class="node-item text-info" onclick="addLayerNode('conv1dtranspose')">Conv1DTranspose (Decoder) <span>+</span></div>
-                <div class="node-item text-info" onclick="addLayerNode('upsampling1d')">UpSampling1D (U-Net / AE) <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('separable_conv1d')">Separable Conv1D <span>+</span></div>
-                <div class="node-item" onclick="addLayerNode('conv2d')">Conv2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('depthwise_conv1d')">Depthwise Conv1D <span>+</span></div>
+                <div class="node-item text-info" onclick="addLayerNode('upsampling1d')">UpSampling1D (U-Net / AE) <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('zeropadding1d')">ZeroPadding1D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('cropping1d')">Cropping1D <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('maxpooling1d')">MaxPooling1D <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('averagepooling1d')">AveragePooling1D <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('global_maxpooling1d')">Global MaxPooling1D <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('global_averagepooling1d')">Global AvgPooling1D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('spatial_dropout1d')">SpatialDropout1D <span>+</span></div>
             </div>
             <div class="node-category-group">
-                <div class="category-title">Recurrent</div>
+                <div class="category-title">2D Convolution</div>
+                <div class="node-item" onclick="addLayerNode('conv2d')">Conv2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('conv2d_transpose')">Conv2DTranspose <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('separable_conv2d')">Separable Conv2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('depthwise_conv2d')">Depthwise Conv2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('upsampling2d')">UpSampling2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('zeropadding2d')">ZeroPadding2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('cropping2d')">Cropping2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('maxpooling2d')">MaxPooling2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('averagepooling2d')">AveragePooling2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('global_maxpooling2d')">Global MaxPooling2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('global_averagepooling2d')">Global AvgPooling2D <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('spatial_dropout2d')">SpatialDropout2D <span>+</span></div>
+            </div>
+            <div class="node-category-group">
+                <div class="category-title">Recurrent &amp; Seq2Seq</div>
                 <div class="node-item" onclick="addLayerNode('lstm')">LSTM <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('gru')">GRU <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('simplernn')">SimpleRNN <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('bidirectional')">Bidirectional LSTM <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('repeat_vector')">RepeatVector <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('masking')">Masking <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('timedistributed')">TimeDistributed <span>+</span></div>
             </div>
             <div class="node-category-group">
                 <div class="category-title">Attention &amp; Transformer</div>
                 <div class="node-item" onclick="addLayerNode('multihead_attention')">MultiHeadAttention <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('attention')">Attention <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('additive_attention')">AdditiveAttention <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('positional_encoding')">Positional Encoding <span>+</span></div>
             </div>
             <div class="node-category-group">
@@ -87,8 +122,11 @@
                 <div class="category-title">Merge &amp; Arithmetic</div>
                 <div class="node-item text-warning" onclick="addLayerNode('concatenate')">Concatenate (U-Net Skip) <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('add')">Add (Residual Skip) <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('subtract')">Subtract <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('multiply')">Multiply <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('average')">Average <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('maximum')">Maximum <span>+</span></div>
+                <div class="node-item" onclick="addLayerNode('minimum')">Minimum <span>+</span></div>
                 <div class="node-item" onclick="addLayerNode('dot')">Dot <span>+</span></div>
             </div>
         </div>
@@ -121,9 +159,6 @@
 
             <!-- 2. Center Group: Canvas Operations, Flow & Snapping -->
             <div class="toolbar-group toolbar-group-center">
-                <button class="btn btn-secondary toolbar-btn btn-wizard" onclick="openWizardModal()" title="Pre-built deep learning architecture wizard">
-                    {{ icon('wand-sparkles') }} <span>Wizard</span>
-                </button>
                 <div class="btn-group flow-btn-group" role="group" aria-label="Graph Flow Direction" title="Flow direction: Left-to-Right, Right-to-Left, Top-to-Bottom, Bottom-to-Top">
                     <button type="button" class="btn btn-secondary toolbar-btn flow-btn is-active" id="flow-btn-lr" onclick="nnEditorInstance.setFlowMode('lr')" title="Left to Right flow (Default)">
                         {{ icon('arrow-right') }} <span>L&rarr;R</span>
@@ -316,6 +351,17 @@
                         Multi-input architecture: Signal Waveform (1D-CNN) + Tabular Metadata (Dense) &rarr; Concatenate &rarr; Classification Head.
                     </p>
                 </div>
+
+                <!-- LSTM Autoencoder (LSTM-AE) -->
+                <div class="wizard-card" data-type="lstm_ae" onclick="selectWizardTemplate('lstm_ae', this)">
+                    <div class="row-between mb-1">
+                        <strong class="text-sm text-primary">LSTM Autoencoder (LSTM-AE)</strong>
+                        <span class="badge badge-info">Seq2Seq / AE</span>
+                    </div>
+                    <p class="text-xs text-secondary m-0">
+                        LSTM(64) &rarr; LSTM(32) &rarr; RepeatVector &rarr; LSTM Decoder &rarr; TimeDistributed(Dense(1, linear)) Reconstruction.
+                    </p>
+                </div>
             </div>
 
             <!-- Step 2: Configuration Parameters -->
@@ -391,19 +437,27 @@
                     <option value="idec_clustering">IDEC Deep Clustering (Clustering + AE)</option>
                 </select>
             </div>
-            <div class="form-group m-0">
-                <label class="form-label">Optimizer</label>
-                <select id="save-model-opt" class="form-control">
-                    <option value="adam" selected>Adam (Recommended)</option>
-                    <option value="adamw">AdamW</option>
-                    <option value="rmsprop">RMSprop</option>
-                    <option value="sgd">SGD</option>
-                </select>
+            <div class="form-row">
+                <div class="form-group m-0">
+                    <label class="form-label">Optimizer</label>
+                    <select id="save-model-opt" class="form-control">
+                        <option value="adam" selected>Adam (Recommended)</option>
+                        <option value="adamw">AdamW</option>
+                        <option value="rmsprop">RMSprop</option>
+                        <option value="sgd">SGD</option>
+                    </select>
+                </div>
+                <div class="form-group m-0">
+                    <label class="form-label">Learning rate</label>
+                    <input type="number" id="save-model-lr" class="form-control mono" value="0.001" step="0.0001" min="0.000001">
+                </div>
             </div>
         </div>
         <div class="modal-footer">
-            <button class="btn btn-secondary" onclick="closeBuildModelModal()">Cancel</button>
-            <button class="btn btn-primary" onclick="executeBuildAndSave()">Compile &amp; Save to Workspace</button>
+            <button type="button" class="btn btn-secondary" onclick="closeBuildModelModal()">Cancel</button>
+            <button type="button" class="btn btn-secondary" id="build-modal-save-copy-btn" onclick="executeBuildAndSave('new')" hidden>Save as New Copy</button>
+            <button type="button" class="btn btn-primary" id="build-modal-update-btn" onclick="executeBuildAndSave('update')" hidden>Update Loaded Model</button>
+            <button type="button" class="btn btn-primary" id="build-modal-create-btn" onclick="executeBuildAndSave('new')">Compile &amp; Save to Workspace</button>
         </div>
     </div>
 </div>
@@ -707,12 +761,43 @@
 
     let nnEditorInstance = null;
     let selectedWizardTemplate = "conv_ae";
+    let currentLoadedModelId = null;
+    let currentLoadedModelMeta = null;
+
+    function syncLoadedModelButtons() {
+        const hasLoaded = Boolean(currentLoadedModelId);
+        const updateBtn = document.getElementById("update-saved-model-btn");
+        const deleteBtn = document.getElementById("delete-saved-model-btn");
+        if (updateBtn) {
+            updateBtn.hidden = !hasLoaded;
+            updateBtn.style.display = hasLoaded ? "inline-flex" : "none";
+        }
+        if (deleteBtn) {
+            deleteBtn.hidden = !hasLoaded;
+            deleteBtn.style.display = hasLoaded ? "inline-flex" : "none";
+        }
+    }
+
+    window.setLoadedModelState = function(modelId, meta = null) {
+        currentLoadedModelId = modelId || null;
+        currentLoadedModelMeta = meta || null;
+        syncLoadedModelButtons();
+    };
 
     function filterPalette(query) {
-        const q = query.toLowerCase().trim();
-        document.querySelectorAll("#nn-palette-list .node-item").forEach(item => {
-            const txt = item.textContent.toLowerCase();
-            item.style.display = (!q || txt.includes(q)) ? "flex" : "none";
+        const q = (query || "").toLowerCase().trim();
+        document.querySelectorAll("#nn-palette-list .node-category-group").forEach(group => {
+            const catEl = group.querySelector(".category-title");
+            const catText = catEl ? catEl.textContent.toLowerCase() : "";
+            const catMatches = Boolean(q && catText.includes(q));
+            let visibleCount = 0;
+            group.querySelectorAll(".node-item").forEach(item => {
+                const txt = item.textContent.toLowerCase();
+                const show = !q || catMatches || txt.includes(q);
+                item.style.display = show ? "flex" : "none";
+                if (show) visibleCount++;
+            });
+            group.style.display = (!q || visibleCount > 0) ? "block" : "none";
         });
     }
 
@@ -779,7 +864,10 @@
                 // Detect if it is LiteGraph graph data or wrapped graph data or Keras native JSON
                 if (data.nodes || data.graph?.nodes || data.class_name || data.config?.layers || data.layers) {
                     if (nnEditorInstance) {
-                        nnEditorInstance.loadGraph(data);
+                        setLoadedModelState(null, null);
+                        const sel = document.getElementById("load-saved-model-select");
+                        if (sel) sel.value = "";
+                        await nnEditorInstance.loadGraph(data);
                         SignalML.toast(`Model architecture '${filename}' loaded onto canvas`, "success");
                         const stem = filename.replace(/\.json$/i, "").replace(/_graph$/i, "");
                         const nameInput = document.getElementById("save-model-name");
@@ -820,16 +908,25 @@
 
             const data = await SignalML.safeJson(res);
             if (data.graph && nnEditorInstance) {
-                nnEditorInstance.loadGraph(data.graph);
-                const paramsStr = data.total_params ? ` (${data.total_params.toLocaleString()} params)` : "";
-                SignalML.toast(`Model '${data.name}'${paramsStr} imported onto canvas`, "success");
-
+                setLoadedModelState(data.model_id || null, data);
+                if (typeof SignalML !== "undefined" && data.model_id) {
+                    SignalML.activeModel = data.model_id;
+                }
                 const nameInput = document.getElementById("save-model-name");
                 if (nameInput) nameInput.value = data.name;
+                const taskInput = document.getElementById("save-model-task");
+                if (taskInput && data.task_type) taskInput.value = data.task_type;
 
-                populateSavedModelsDropdown();
+                await nnEditorInstance.loadGraph(data.graph);
+                const paramsStr = data.total_params ? ` (${data.total_params.toLocaleString()} params)` : "";
+                SignalML.toast(`Model '${data.name}'${paramsStr} imported onto canvas`, "success");
+                await populateSavedModelsDropdown(data.model_id || null, false);
             } else {
                 SignalML.toast(`Model imported: ${data.name}`, "success");
+                if (data.model_id) {
+                    setLoadedModelState(data.model_id, data);
+                    await populateSavedModelsDropdown(data.model_id, false);
+                }
             }
         } catch (e) {
             SignalML.toast(`Model import error: ${e.message}`, "error");
@@ -862,73 +959,109 @@
         await nnEditorInstance.setDatasetContext(datasetId);
     }
 
-    async function populateSavedModelsDropdown() {
+    async function populateSavedModelsDropdown(selectModelId = null, applyUrlParam = false) {
         const sel = document.getElementById("load-saved-model-select");
-        if (!sel) return;
+        if (!sel) return [];
         try {
             const res = await fetch(`/api/models/list/${getActiveProjectId()}`);
-            if (res.ok) {
-                const models = await SignalML.safeJson(res);
-                if (Array.isArray(models)) {
-                    sel.innerHTML = `<option value="">Load saved model (${models.length})...</option>` +
-                        models.map(m => `<option value="${m.id}">${m.name} (${(m.trainable_params || 0).toLocaleString()} p)</option>`).join("");
+            if (!res.ok) return [];
+            const models = await SignalML.safeJson(res);
+            if (!Array.isArray(models)) return [];
 
-                    // Check URL query parameters (?model_id=... or ?id=...) and auto-load that model if present
-                    const urlParams = new URLSearchParams(window.location.search);
-                    const queryModelId = urlParams.get("model_id") || urlParams.get("id");
-                    if (queryModelId && models.some(m => m.id === queryModelId)) {
-                        sel.value = queryModelId;
-                        handleLoadSavedModel(queryModelId);
-                    }
+            sel.innerHTML = `<option value="">Load saved model (${models.length})...</option>` +
+                models.map(m => `<option value="${m.id}">${escapeHtml(m.name)} (${(m.trainable_params || 0).toLocaleString()} p)</option>`).join("");
+
+            if (applyUrlParam === true) {
+                const urlParams = new URLSearchParams(window.location.search);
+                const queryModelId = urlParams.get("model_id") || urlParams.get("id");
+                if (queryModelId && models.some(m => m.id === queryModelId)) {
+                    sel.value = queryModelId;
+                    await handleLoadSavedModel(queryModelId);
+                    return models;
                 }
             }
+
+            const targetId = selectModelId !== null ? selectModelId : (currentLoadedModelId || "");
+            if (targetId && models.some(m => m.id === targetId)) {
+                sel.value = targetId;
+            } else {
+                sel.value = "";
+            }
+            syncLoadedModelButtons();
+            return models;
         } catch (e) {
             console.error("Failed to populate models dropdown", e);
+            return [];
         }
     }
 
     async function handleLoadSavedModel(modelId) {
-        const updateBtn = document.getElementById("update-saved-model-btn");
-        const deleteBtn = document.getElementById("delete-saved-model-btn");
+        const sel = document.getElementById("load-saved-model-select");
         if (!modelId) {
-            if (updateBtn) { updateBtn.hidden = true; updateBtn.style.display = "none"; }
-            if (deleteBtn) { deleteBtn.hidden = true; deleteBtn.style.display = "none"; }
+            setLoadedModelState(null, null);
             return;
         }
-        if (updateBtn) { updateBtn.hidden = false; updateBtn.style.display = "inline-flex"; }
-        if (deleteBtn) { deleteBtn.hidden = false; deleteBtn.style.display = "inline-flex"; }
 
         try {
             const res = await fetch(`/api/models/${modelId}`);
-            if (res.ok) {
-                const model = await SignalML.safeJson(res);
-                if (model.graph && nnEditorInstance) {
-                    nnEditorInstance.loadGraph(model.graph);
-                    SignalML.toast(`Model '${model.name}' loaded onto canvas`, "success");
-                    const nameInput = document.getElementById("save-model-name");
-                    if (nameInput) nameInput.value = model.name;
-                    const taskInput = document.getElementById("save-model-task");
-                    if (taskInput) taskInput.value = model.task_type || "classification";
-                }
+            if (!res.ok) {
+                const err = await SignalML.safeJson(res);
+                SignalML.toast(`Failed to load model: ${err.detail || res.statusText || "Error"}`, "error");
+                if (sel) sel.value = currentLoadedModelId || "";
+                syncLoadedModelButtons();
+                return;
+            }
+
+            const model = await SignalML.safeJson(res);
+            const resolvedId = model.model_id || model.id || modelId;
+            setLoadedModelState(resolvedId, model);
+            if (typeof SignalML !== "undefined") {
+                SignalML.activeModel = resolvedId;
+            }
+
+            if (sel) sel.value = resolvedId;
+            const nameInput = document.getElementById("save-model-name");
+            if (nameInput) nameInput.value = model.name || "SignalML Deep Model";
+            const taskInput = document.getElementById("save-model-task");
+            if (taskInput) taskInput.value = model.task_type || "classification";
+            const optInput = document.getElementById("save-model-opt");
+            if (optInput && model.optimizer) optInput.value = model.optimizer;
+            const lrInput = document.getElementById("save-model-lr");
+            if (lrInput && model.learning_rate !== undefined && model.learning_rate !== null) {
+                lrInput.value = model.learning_rate;
+            }
+
+            if (model.graph && nnEditorInstance) {
+                await nnEditorInstance.loadGraph(model.graph);
+                SignalML.toast(`Model '${model.name}' loaded onto canvas`, "success");
             }
         } catch (e) {
             SignalML.toast(`Failed to load model: ${e.message}`, "error");
         }
     }
 
-    async function handleUpdateSavedModel() {
-        const sel = document.getElementById("load-saved-model-select");
-        const modelId = sel ? sel.value : null;
+    async function updateLoadedModel(modelId, opts = {}) {
         if (!modelId) {
             SignalML.toast("No saved model selected to update", "warning");
-            return;
+            return null;
         }
 
         const nameInput = document.getElementById("save-model-name");
-        const modelName = nameInput ? nameInput.value.trim() : "SignalML Model";
         const taskInput = document.getElementById("save-model-task");
-        const taskType = taskInput ? taskInput.value : "classification";
+        const optInput = document.getElementById("save-model-opt");
+        const lrInput = document.getElementById("save-model-lr");
 
+        const modelName = (opts.name !== undefined ? opts.name : (nameInput ? nameInput.value : "")).trim()
+            || (currentLoadedModelMeta && currentLoadedModelMeta.name)
+            || "SignalML Model";
+        const taskType = opts.task_type || (taskInput ? taskInput.value : null)
+            || (currentLoadedModelMeta && currentLoadedModelMeta.task_type)
+            || "classification";
+        const optimizer = opts.optimizer || (optInput ? optInput.value : null)
+            || (currentLoadedModelMeta && currentLoadedModelMeta.optimizer)
+            || "adam";
+        const rawLr = opts.learning_rate !== undefined ? opts.learning_rate : (lrInput ? lrInput.value : null);
+        const learningRate = parseFloat(rawLr) || (currentLoadedModelMeta && currentLoadedModelMeta.learning_rate) || 0.001;
         const graphData = nnEditorInstance.serializeGraph();
 
         SignalML.toast("Updating and recompiling saved model...", "info");
@@ -940,6 +1073,8 @@
                 body: JSON.stringify({
                     name: modelName,
                     task_type: taskType,
+                    optimizer: optimizer,
+                    learning_rate: learningRate,
                     graph: graphData
                 })
             });
@@ -950,17 +1085,41 @@
             }
 
             const data = await SignalML.safeJson(res);
+            setLoadedModelState(modelId, { ...data, optimizer: optimizer, learning_rate: learningRate });
+            if (typeof SignalML !== "undefined") {
+                SignalML.activeModel = modelId;
+            }
+            if (nameInput) nameInput.value = data.name || modelName;
+            if (taskInput && data.task_type) taskInput.value = data.task_type;
+            if (optInput) optInput.value = data.optimizer || optimizer;
+            if (lrInput) lrInput.value = data.learning_rate || learningRate;
+
+            if (nnEditorInstance) {
+                if (data.summary) {
+                    nnEditorInstance.applySummary(data.summary);
+                } else {
+                    await nnEditorInstance.validateGraph();
+                }
+            }
+
+            await populateSavedModelsDropdown(modelId, false);
             SignalML.toast(`Model '${data.name}' updated`, "success");
-            populateSavedModelsDropdown();
-            if (sel) sel.value = modelId;
+            return data;
         } catch (e) {
             SignalML.toast(`Model update error: ${e.message}`, "error");
+            return null;
         }
+    }
+
+    async function handleUpdateSavedModel() {
+        const sel = document.getElementById("load-saved-model-select");
+        const modelId = currentLoadedModelId || (sel ? sel.value : null);
+        return updateLoadedModel(modelId);
     }
 
     async function handleDeleteSavedModel() {
         const sel = document.getElementById("load-saved-model-select");
-        const modelId = sel ? sel.value : null;
+        const modelId = currentLoadedModelId || (sel ? sel.value : null);
         if (!modelId) {
             SignalML.toast("No model selected to delete", "warning");
             return;
@@ -979,13 +1138,13 @@
             }
 
             SignalML.toast("Saved model deleted", "success");
+            setLoadedModelState(null, null);
             if (sel) sel.value = "";
-            const updateBtn = document.getElementById("update-saved-model-btn");
-            const deleteBtn = document.getElementById("delete-saved-model-btn");
-            if (updateBtn) { updateBtn.hidden = true; updateBtn.style.display = "none"; }
-            if (deleteBtn) { deleteBtn.hidden = true; deleteBtn.style.display = "none"; }
+            if (typeof SignalML !== "undefined" && SignalML.activeModel === modelId) {
+                SignalML.activeModel = null;
+            }
 
-            populateSavedModelsDropdown();
+            await populateSavedModelsDropdown(null, false);
         } catch (e) {
             SignalML.toast(`Model deletion error: ${e.message}`, "error");
         }
@@ -1019,19 +1178,17 @@
             nnEditorInstance.graph.clear();
             if (nnEditorInstance.canvas) nnEditorInstance.canvas.setDirty(true, true);
             nnEditorInstance.clearInspector();
+            const shapesContainer = document.getElementById("shapes-summary-container");
+            if (shapesContainer) shapesContainer.innerHTML = "";
+
+            setLoadedModelState(null, null);
+            const sel = document.getElementById("load-saved-model-select");
+            if (sel) sel.value = "";
+            if (typeof SignalML !== "undefined") SignalML.activeModel = null;
+
             SignalML.toast("Canvas cleared", "info");
         }
     }
-
-    document.addEventListener("DOMContentLoaded", () => {
-        populateSavedModelsDropdown();
-        populateDatasetContextDropdown();
-        try {
-            if (new URLSearchParams(window.location.search).get("expanded") === "1") {
-                toggleExpandCanvas();
-            }
-        } catch (err) {}
-    });
 
     // Architecture Wizard Handlers
     async function openWizardModal() {
@@ -1078,6 +1235,9 @@
         } else if (type === "idec_cnn" || type === "idec_dense") {
             latentLabel.textContent = "Bottleneck (Latent Z) & clusters";
             latentInput.value = "8";
+        } else if (type === "lstm_ae") {
+            latentLabel.textContent = "Bottleneck / latent dim";
+            latentInput.value = "32";
         } else {
             latentLabel.textContent = "Bottleneck / latent dim";
             latentInput.value = "16";
@@ -1119,6 +1279,9 @@
         } else if (selectedWizardTemplate === "hybrid_cnn_tabular") {
             titleEl.textContent = "Hybrid Multi-Input 1D-CNN + Tabular Model:";
             descEl.innerHTML = `<span class="text-info">Input 1: Signal(${seq}, 1) &rarr; Conv1D(${base}) &rarr; GlobalAvgPool</span> + <span class="text-warning">Input 2: Tabular(16) &rarr; Dense(32)</span> &rarr; <span class="text-success">Concatenate &rarr; Fusion Dense(64) &rarr; Output(${latent})</span>`;
+        } else if (selectedWizardTemplate === "lstm_ae") {
+            titleEl.textContent = "LSTM Autoencoder (Sequence-to-Sequence Reconstruction):";
+            descEl.innerHTML = `Input(${seq}, 1) &rarr; LSTM(64, seq) &rarr; <span class="text-warning">LSTM(32, bottleneck)</span> &rarr; RepeatVector(${seq}) &rarr; LSTM(32, seq) &rarr; LSTM(64, seq) &rarr; TimeDistributed(Dense(1, linear)) &rarr; <span class="text-success">Output(${seq}, 1)</span>`;
         }
     }
 
@@ -1145,6 +1308,15 @@
     // Build Model Modal Handlers
     function openBuildModelModal() {
         document.getElementById("build-model-modal").style.display = "flex";
+        const updateBtn = document.getElementById("build-modal-update-btn");
+        const saveCopyBtn = document.getElementById("build-modal-save-copy-btn");
+        const createBtn = document.getElementById("build-modal-create-btn");
+        const hasLoaded = Boolean(currentLoadedModelId);
+
+        if (updateBtn) { updateBtn.hidden = !hasLoaded; updateBtn.style.display = hasLoaded ? "inline-flex" : "none"; }
+        if (saveCopyBtn) { saveCopyBtn.hidden = !hasLoaded; saveCopyBtn.style.display = hasLoaded ? "inline-flex" : "none"; }
+        if (createBtn) { createBtn.hidden = hasLoaded; createBtn.style.display = hasLoaded ? "none" : "inline-flex"; }
+
         if (nnEditorInstance && nnEditorInstance.graph && nnEditorInstance.graph._nodes) {
             const hasClustering = nnEditorInstance.graph._nodes.some(n => 
                 n.type === "keras/clustering" || n.type === "clustering" || n.type === "keras/clusteringlayer"
@@ -1167,10 +1339,11 @@
         // Can adjust loss or name defaults if needed
     }
 
-    function executeBuildAndSave() {
+    async function executeBuildAndSave(mode = "new") {
         const name = document.getElementById("save-model-name").value.trim();
         const task = document.getElementById("save-model-task").value;
         const opt = document.getElementById("save-model-opt").value;
+        const lr = parseFloat(document.getElementById("save-model-lr")?.value) || 0.001;
 
         if (!name) {
             SignalML.toast("Model name is required", "error");
@@ -1178,7 +1351,16 @@
         }
 
         closeBuildModelModal();
-        nnEditorInstance.buildAndSave(name, task, opt);
+        if (mode === "update" && currentLoadedModelId) {
+            await updateLoadedModel(currentLoadedModelId, {
+                name: name,
+                task_type: task,
+                optimizer: opt,
+                learning_rate: lr
+            });
+        } else {
+            await nnEditorInstance.buildAndSave(name, task, opt, lr);
+        }
     }
 
     // ==========================================
@@ -1464,8 +1646,8 @@
                 if (!models || models.length === 0) {
                     modelSelect.innerHTML = `<option value="">No saved models found</option>`;
                 } else {
-                    const currentLoadedModelId = document.getElementById("load-saved-model-select")?.value || null;
-                    const preferredModelId = currentLoadedModelId || SignalML.activeModel || null;
+                    const loadedId = currentLoadedModelId || document.getElementById("load-saved-model-select")?.value || null;
+                    const preferredModelId = loadedId || SignalML.activeModel || null;
 
                     sortedModels = [...models].sort((a, b) => {
                         if (preferredModelId) {
@@ -2279,6 +2461,14 @@
 
     document.addEventListener("DOMContentLoaded", () => {
         nnEditorInstance = new NNEditor("nn-canvas");
+        populateSavedModelsDropdown(null, true);
+        populateDatasetContextDropdown();
+
+        try {
+            if (new URLSearchParams(window.location.search).get("expanded") === "1") {
+                toggleExpandCanvas();
+            }
+        } catch (err) {}
 
         // Auto update wizard summary on parameter input
         ["wiz-seq-len", "wiz-base-filters", "wiz-latent-dim"].forEach(id => {
@@ -2286,7 +2476,7 @@
             if (el) el.addEventListener("input", updateWizardSummary);
         });
 
-        // Keyboard shortcuts: 'W' opens Wizard, 'Escape' closes modals
+        // Keyboard shortcuts: 'Escape' closes modals
         document.addEventListener("keydown", (e) => {
             if (e.key === "Escape") {
                 closeWizardModal();
@@ -2294,8 +2484,6 @@
                 closeCustomLayerModal();
                 closePythonExportModal();
                 closeIdecProbabilitiesModal();
-            } else if ((e.key === "w" || e.key === "W") && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
-                openWizardModal();
             }
         });
 

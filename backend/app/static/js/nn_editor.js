@@ -568,47 +568,148 @@ class NNEditor {
         }, ["modeloutput"], "Core & IO");
         registerLayer("dense", "Dense", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { units: 64, activation: "relu" }, [], "Core & IO");
         registerLayer("activation", "Activation", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { activation: "relu" }, [], "Core & IO");
+        registerLayer("embedding", "Embedding", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { input_dim: 1000, output_dim: 64 }, [], "Core & IO");
+        registerLayer("identity", "Identity", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Core & IO");
 
-        // 2. 1D Convolution
+        // 2. Parametric Activations
+        registerLayer("leaky_relu", "LeakyReLU", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { negative_slope: 0.2 }, ["leakyrelu"], "Parametric Activations");
+        registerLayer("elu", "ELU", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { alpha: 1.0 }, [], "Parametric Activations");
+        registerLayer("prelu", "PReLU", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Parametric Activations");
+        registerLayer("softmax", "Softmax", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { axis: -1 }, [], "Parametric Activations");
+
+        // 3. 1D Convolution
         registerLayer("conv1d", "Conv1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { filters: 32, kernel_size: 5, strides: 1, padding: "same", activation: "relu" }, [], "1D Convolution");
         registerLayer("conv1dtranspose", "Conv1DTranspose", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { filters: 32, kernel_size: 5, strides: 2, padding: "same", activation: "relu" }, ["deconv1d", "conv1d_transpose"], "1D Convolution");
         registerLayer("upsampling1d", "UpSampling1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { size: 2 }, [], "1D Convolution");
-        registerLayer("separable_conv1d", "SeparableConv1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { filters: 32, kernel_size: 5, padding: "same", activation: "relu" }, [], "1D Convolution");
-        registerLayer("conv2d", "Conv2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { filters: 32, kernel_size: 3, padding: "same", activation: "relu" }, [], "1D Convolution");
+        registerLayer("separable_conv1d", "SeparableConv1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { filters: 32, kernel_size: 5, strides: 1, padding: "same", activation: "relu" }, ["separableconv1d"], "1D Convolution");
+        registerLayer("depthwise_conv1d", "DepthwiseConv1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { kernel_size: 3, strides: 1, padding: "same", depth_multiplier: 1, activation: "relu" }, ["depthwiseconv1d"], "1D Convolution");
+        registerLayer("zeropadding1d", "ZeroPadding1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { padding: 1 }, ["zeropadding"], "1D Convolution");
+        registerLayer("cropping1d", "Cropping1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { cropping: "1, 1" }, [], "1D Convolution");
         registerLayer("maxpooling1d", "MaxPooling1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { pool_size: 2, padding: "same" }, ["max_pooling1d", "maxpool1d"], "1D Convolution");
         registerLayer("averagepooling1d", "AveragePooling1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { pool_size: 2, padding: "same" }, ["avgpooling1d", "avg_pooling1d", "avgpool1d"], "1D Convolution");
         registerLayer("global_maxpooling1d", "GlobalMaxPooling1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, ["globalmaxpooling1d"], "1D Convolution");
         registerLayer("global_averagepooling1d", "GlobalAveragePooling1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, ["globalaveragepooling1d", "globalavgpooling1d"], "1D Convolution");
+        registerLayer("spatial_dropout1d", "SpatialDropout1D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { rate: 0.2 }, ["spatialdropout1d"], "1D Convolution");
 
-        // 3. Recurrent & TimeDistributed
+        // 4. 2D Convolution
+        registerLayer("conv2d", "Conv2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { filters: 32, kernel_size: 3, strides: 1, padding: "same", activation: "relu" }, [], "2D Convolution");
+        registerLayer("conv2d_transpose", "Conv2DTranspose", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { filters: 32, kernel_size: 3, strides: 2, padding: "same", activation: "relu" }, ["conv2dtranspose", "deconv2d"], "2D Convolution");
+        registerLayer("separable_conv2d", "SeparableConv2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { filters: 32, kernel_size: 3, strides: 1, padding: "same", activation: "relu" }, ["separableconv2d"], "2D Convolution");
+        registerLayer("depthwise_conv2d", "DepthwiseConv2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { kernel_size: 3, strides: 1, padding: "same", depth_multiplier: 1, activation: "relu" }, ["depthwiseconv2d"], "2D Convolution");
+        registerLayer("upsampling2d", "UpSampling2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { size: 2 }, [], "2D Convolution");
+        registerLayer("zeropadding2d", "ZeroPadding2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { padding: 1 }, [], "2D Convolution");
+        registerLayer("cropping2d", "Cropping2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { cropping: "1, 1" }, [], "2D Convolution");
+        registerLayer("maxpooling2d", "MaxPooling2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { pool_size: 2, padding: "valid" }, ["max_pooling2d", "maxpool2d"], "2D Convolution");
+        registerLayer("averagepooling2d", "AveragePooling2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { pool_size: 2, padding: "valid" }, ["avgpooling2d", "avg_pooling2d", "avgpool2d"], "2D Convolution");
+        registerLayer("global_maxpooling2d", "GlobalMaxPooling2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, ["globalmaxpooling2d", "globalmaxpool2d"], "2D Convolution");
+        registerLayer("global_averagepooling2d", "GlobalAveragePooling2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, ["globalaveragepooling2d", "globalavgpooling2d", "globalavgpool2d"], "2D Convolution");
+        registerLayer("spatial_dropout2d", "SpatialDropout2D", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { rate: 0.2 }, ["spatialdropout2d"], "2D Convolution");
+
+        // 5. Recurrent & Seq2Seq
         registerLayer("lstm", "LSTM", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { units: 64, return_sequences: false, dropout: 0.0 }, [], "Recurrent");
         registerLayer("gru", "GRU", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { units: 64, return_sequences: false }, [], "Recurrent");
         registerLayer("simplernn", "SimpleRNN", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { units: 64, return_sequences: false, activation: "tanh" }, [], "Recurrent");
         registerLayer("bidirectional", "Bidirectional", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { units: 64, recurrent_type: "lstm", return_sequences: false }, [], "Recurrent");
-        registerLayer("timedistributed", "TimeDistributed", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { layer_type: "Dense", units: 32 }, ["time_distributed"], "Recurrent");
+        registerLayer("repeat_vector", "RepeatVector", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { n: 512 }, ["repeatvector"], "Recurrent");
+        registerLayer("masking", "Masking", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { mask_value: 0.0 }, [], "Recurrent");
+        registerLayer("timedistributed", "TimeDistributed", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { layer_type: "Dense", units: 32, activation: "linear" }, ["time_distributed"], "Recurrent");
 
-        // 4. Attention & Transformer
-        registerLayer("multihead_attention", "MultiHeadAttention", [{ name: "query", type: "Tensor" }, { name: "value", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { num_heads: 4, key_dim: 32, dropout: 0.1 }, ["multiheadattention"], "Attention & Transformer");
+        // 6. Attention & Transformer
+        registerLayer("multihead_attention", "MultiHeadAttention", [{ name: "query", type: "Tensor" }, { name: "value", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { num_heads: 4, key_dim: 32, dropout: 0.1 }, ["multiheadattention", "mha"], "Attention & Transformer");
+        registerLayer("attention", "Attention", [{ name: "query", type: "Tensor" }, { name: "value", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { use_scale: false, score_mode: "dot", dropout: 0.0 }, [], "Attention & Transformer");
+        registerLayer("additive_attention", "AdditiveAttention", [{ name: "query", type: "Tensor" }, { name: "value", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { use_scale: true, dropout: 0.0 }, ["additiveattention"], "Attention & Transformer");
         registerLayer("positional_encoding", "PositionalEncoding", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { d_model: 64, max_len: 2048 }, ["positionalencoding"], "Attention & Transformer");
 
-        // 5. Reshape & Regularization
+        // 7. Reshape, Noise & Regularization
         registerLayer("flatten", "Flatten", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Reshape & Regularization");
         registerLayer("reshape", "Reshape", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { target_shape: "-1, 1" }, [], "Reshape & Regularization");
+        registerLayer("permute", "Permute", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { dims: "2, 1" }, [], "Reshape & Regularization");
         registerLayer("dropout", "Dropout", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { rate: 0.2 }, [], "Reshape & Regularization");
+        registerLayer("gaussian_noise", "GaussianNoise", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { stddev: 0.1 }, ["gaussiannoise"], "Reshape & Regularization");
+        registerLayer("gaussian_dropout", "GaussianDropout", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { rate: 0.2 }, ["gaussiandropout"], "Reshape & Regularization");
         registerLayer("batchnorm", "BatchNormalization", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, ["batchnormalization", "bn"], "Reshape & Regularization");
         registerLayer("layernorm", "LayerNormalization", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, ["layernormalization", "ln"], "Reshape & Regularization");
+        registerLayer("group_norm", "GroupNormalization", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { groups: 8, axis: -1 }, ["groupnorm", "groupnormalization"], "Reshape & Regularization");
         registerLayer("unitnorm", "UnitNormalization", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, ["unitnormalization"], "Reshape & Regularization");
 
-        // 6. Merge & Arithmetic
+        // 8. Merge & Arithmetic
         registerLayer("concatenate", "Concatenate", [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { axis: -1 }, [], "Merge & Arithmetic");
         registerLayer("add", "Add", [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Merge & Arithmetic");
+        registerLayer("subtract", "Subtract", [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Merge & Arithmetic");
         registerLayer("multiply", "Multiply", [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Merge & Arithmetic");
         registerLayer("average", "Average", [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Merge & Arithmetic");
+        registerLayer("maximum", "Maximum", [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Merge & Arithmetic");
+        registerLayer("minimum", "Minimum", [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }], [{ name: "out", type: "Tensor" }], {}, [], "Merge & Arithmetic");
         registerLayer("dot", "Dot", [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { axes: -1, normalize: false }, [], "Merge & Arithmetic");
 
-        // 7. Clustering & Custom Layers
+        // 9. Clustering & Custom Layers
         registerLayer("clustering", "ClusteringLayer (IDEC)", [{ name: "in", type: "Tensor" }], [{ name: "prob", type: "Tensor" }], { n_clusters: 8, alpha: 1.0 }, ["clusteringlayer"], "Clustering & Custom");
         registerLayer("custom_layer", "Custom Layer", [{ name: "in", type: "Tensor" }], [{ name: "out", type: "Tensor" }], { class_name: "CustomSignalLayer", units: 32, activation: "relu", code: "" }, ["customlayer", "customsignallayer"], "Clustering & Custom");
+    }
+
+    isMergeNodeType(nodeType) {
+        const t = String(nodeType || "").toLowerCase().replace(/^keras\//, "").replace(/[\s_]+/g, "");
+        return ["concatenate", "add", "subtract", "multiply", "average", "maximum", "minimum", "dot"].includes(t);
+    }
+
+    normalizeKerasNodeType(rawType) {
+        let t = String(rawType || "").toLowerCase().trim();
+        if (!t.startsWith("keras/")) {
+            t = "keras/" + t;
+        }
+        const aliasMap = {
+            "keras/inputlayer": "keras/input",
+            "keras/modeloutput": "keras/output",
+            "keras/deconv1d": "keras/conv1dtranspose",
+            "keras/conv1d_transpose": "keras/conv1dtranspose",
+            "keras/separableconv1d": "keras/separable_conv1d",
+            "keras/depthwiseconv1d": "keras/depthwise_conv1d",
+            "keras/spatialdropout1d": "keras/spatial_dropout1d",
+            "keras/conv2dtranspose": "keras/conv2d_transpose",
+            "keras/deconv2d": "keras/conv2d_transpose",
+            "keras/separableconv2d": "keras/separable_conv2d",
+            "keras/depthwiseconv2d": "keras/depthwise_conv2d",
+            "keras/spatialdropout2d": "keras/spatial_dropout2d",
+            "keras/time_distributed": "keras/timedistributed",
+            "keras/repeatvector": "keras/repeat_vector",
+            "keras/batchnormalization": "keras/batchnorm",
+            "keras/bn": "keras/batchnorm",
+            "keras/layernormalization": "keras/layernorm",
+            "keras/ln": "keras/layernorm",
+            "keras/groupnorm": "keras/group_norm",
+            "keras/groupnormalization": "keras/group_norm",
+            "keras/unitnormalization": "keras/unitnorm",
+            "keras/gaussiannoise": "keras/gaussian_noise",
+            "keras/gaussiandropout": "keras/gaussian_dropout",
+            "keras/leakyrelu": "keras/leaky_relu",
+            "keras/max_pooling1d": "keras/maxpooling1d",
+            "keras/maxpool1d": "keras/maxpooling1d",
+            "keras/avgpooling1d": "keras/averagepooling1d",
+            "keras/avg_pooling1d": "keras/averagepooling1d",
+            "keras/avgpool1d": "keras/averagepooling1d",
+            "keras/globalmaxpooling1d": "keras/global_maxpooling1d",
+            "keras/globalaveragepooling1d": "keras/global_averagepooling1d",
+            "keras/globalavgpooling1d": "keras/global_averagepooling1d",
+            "keras/max_pooling2d": "keras/maxpooling2d",
+            "keras/maxpool2d": "keras/maxpooling2d",
+            "keras/avgpooling2d": "keras/averagepooling2d",
+            "keras/avg_pooling2d": "keras/averagepooling2d",
+            "keras/avgpool2d": "keras/averagepooling2d",
+            "keras/globalmaxpooling2d": "keras/global_maxpooling2d",
+            "keras/globalmaxpool2d": "keras/global_maxpooling2d",
+            "keras/globalaveragepooling2d": "keras/global_averagepooling2d",
+            "keras/globalavgpooling2d": "keras/global_averagepooling2d",
+            "keras/globalavgpool2d": "keras/global_averagepooling2d",
+            "keras/zeropadding": "keras/zeropadding1d",
+            "keras/multiheadattention": "keras/multihead_attention",
+            "keras/mha": "keras/multihead_attention",
+            "keras/additiveattention": "keras/additive_attention",
+            "keras/positionalencoding": "keras/positional_encoding",
+            "keras/clusteringlayer": "keras/clustering",
+            "keras/customsignallayer": "keras/custom_layer",
+            "keras/customlayer": "keras/custom_layer"
+        };
+        return aliasMap[t] || t;
     }
 
     applyNodeSlotDirections(node, flow) {
@@ -812,18 +913,10 @@ class NNEditor {
             }
         });
 
-        // Add Model Wizard & Graph Flow Options to Canvas Right-Click Context Menu
+        // Add Graph Flow & Snap Options to Canvas Right-Click Context Menu
         const origGetMenuOptions = this.canvas.getCanvasMenuOptions;
         this.canvas.getCanvasMenuOptions = () => {
             const opts = origGetMenuOptions ? origGetMenuOptions.call(this.canvas) : [];
-            const wizardItem = {
-                content: "Architecture wizard...",
-                callback: () => {
-                    if (typeof window.openWizardModal === "function") {
-                        window.openWizardModal();
-                    }
-                }
-            };
             const flowSubmenu = {
                 content: "Graph Flow Layout",
                 has_submenu: true,
@@ -840,7 +933,7 @@ class NNEditor {
                 content: this.snapToGrid ? "Disable Snap to Grid" : "Enable Snap to Grid (20px)",
                 callback: () => this.toggleSnap()
             };
-            return [wizardItem, flowSubmenu, snapItem, null, ...(opts || [])];
+            return [flowSubmenu, snapItem, null, ...(opts || [])];
         };
 
         // Add Port Orientation and Merge Port Management to Node Right-Click Context Menu
@@ -862,8 +955,7 @@ class NNEditor {
                 }
             };
             const customMenu = [flowSubmenu];
-            const nodeType = (node.type || "").toLowerCase();
-            const isMerge = nodeType.includes("concatenate") || nodeType.includes("add") || nodeType.includes("multiply") || nodeType.includes("average");
+            const isMerge = this.isMergeNodeType(node.type);
             if (isMerge) {
                 customMenu.push(null);
                 customMenu.push({
@@ -895,7 +987,7 @@ class NNEditor {
         const nodeType = (node.type || "").toLowerCase();
         const isInputNode = nodeType === "keras/input" || nodeType === "input" || nodeType === "keras/inputlayer" || nodeType.endsWith("input");
         const isOutputNode = nodeType === "keras/output" || nodeType === "output" || nodeType === "keras/modeloutput" || nodeType.endsWith("output");
-        const isMergeNode = nodeType.includes("concatenate") || nodeType.includes("add") || nodeType.includes("multiply") || nodeType.includes("average");
+        const isMergeNode = this.isMergeNodeType(node.type);
 
         let shapeBadgeHtml = "";
         if (node._inferredShape !== undefined || node._paramCount !== undefined) {
@@ -1219,10 +1311,11 @@ class NNEditor {
                         </div>
                     `;
                 } else {
+                    const isNum = typeof v === "number";
                     propsHtml += `
                         <div class="form-group">
                             <label class="form-label">${k}</label>
-                            <input class="form-control prop-input" data-prop="${k}" type="${typeof v === 'number' ? 'number' : 'text'}" value="${v !== undefined && v !== null ? v : ''}">
+                            <input class="form-control prop-input" data-prop="${k}" type="${isNum ? 'number' : 'text'}" ${isNum ? 'step="any"' : ''} value="${v !== undefined && v !== null ? v : ''}">
                         </div>
                     `;
                 }
@@ -1874,25 +1967,8 @@ class NNEditor {
 
         layersList.forEach((layer, idx) => {
             const nodeId = idx + 1;
-            const cname = (layer.class_name || "").toLowerCase();
-            let mappedType = cname;
-            if (cname === "inputlayer") mappedType = "input";
-            else if (cname === "timedistributed" || cname === "time_distributed") mappedType = "timedistributed";
-            else if (cname === "conv1dtranspose" || cname === "deconv1d") mappedType = "conv1dtranspose";
-            else if (cname === "average") mappedType = "average";
-            else if (cname === "dot") mappedType = "dot";
-            else if (cname === "batchnormalization") mappedType = "batchnorm";
-            else if (cname === "layernormalization") mappedType = "layernorm";
-            else if (cname === "unitnormalization") mappedType = "unitnorm";
-            else if (cname === "maxpooling1d" || cname === "max_pooling1d") mappedType = "maxpooling1d";
-            else if (cname === "averagepooling1d" || cname === "avgpooling1d") mappedType = "averagepooling1d";
-            else if (cname === "globalmaxpooling1d" || cname === "global_maxpooling1d") mappedType = "global_maxpooling1d";
-            else if (cname === "globalaveragepooling1d" || cname === "global_averagepooling1d") mappedType = "global_averagepooling1d";
-            else if (cname === "upsampling1d") mappedType = "upsampling1d";
-            else if (cname === "multiheadattention") mappedType = "multihead_attention";
-            else if (cname === "positionalencoding") mappedType = "positional_encoding";
-            else if (cname === "clusteringlayer") mappedType = "clustering";
-            else if (cname === "customsignallayer" || cname === "customlayer") mappedType = "custom_layer";
+            const normalizedFull = this.normalizeKerasNodeType(layer.class_name || "");
+            const mappedType = normalizedFull.replace(/^keras\//, "");
 
             const props = {};
             const cfg = layer.config || {};
@@ -1908,6 +1984,25 @@ class NNEditor {
             if (cfg.return_sequences !== undefined) props.return_sequences = Boolean(cfg.return_sequences);
             if (cfg.n_clusters !== undefined) props.n_clusters = Number(cfg.n_clusters);
             if (cfg.alpha !== undefined) props.alpha = Number(cfg.alpha);
+            if (cfg.n !== undefined) props.n = Number(cfg.n);
+            if (cfg.mask_value !== undefined) props.mask_value = Number(cfg.mask_value);
+            if (cfg.stddev !== undefined) props.stddev = Number(cfg.stddev);
+            if (cfg.groups !== undefined) props.groups = Number(cfg.groups);
+            if (cfg.negative_slope !== undefined) props.negative_slope = Number(cfg.negative_slope);
+            if (cfg.dims !== undefined) props.dims = Array.isArray(cfg.dims) ? cfg.dims.join(", ") : String(cfg.dims);
+            if (cfg.input_dim !== undefined) props.input_dim = Number(cfg.input_dim);
+            if (cfg.output_dim !== undefined) props.output_dim = Number(cfg.output_dim);
+            if (cfg.depth_multiplier !== undefined) props.depth_multiplier = Number(cfg.depth_multiplier);
+            if (cfg.axes !== undefined) props.axes = Number(cfg.axes);
+            if (cfg.normalize !== undefined) props.normalize = Boolean(cfg.normalize);
+            if (cfg.use_scale !== undefined) props.use_scale = Boolean(cfg.use_scale);
+            if (cfg.score_mode !== undefined) props.score_mode = String(cfg.score_mode);
+            if (cfg.cropping !== undefined) props.cropping = Array.isArray(cfg.cropping) ? cfg.cropping.flat().join(", ") : String(cfg.cropping);
+            if (mappedType === "timedistributed" && cfg.layer && cfg.layer.config) {
+                props.layer_type = cfg.layer.class_name || "Dense";
+                if (cfg.layer.config.units !== undefined) props.units = Number(cfg.layer.config.units);
+                if (cfg.layer.config.activation !== undefined) props.activation = typeof cfg.layer.config.activation === "string" ? cfg.layer.config.activation : (cfg.layer.config.activation?.name || "linear");
+            }
             if (mappedType === "input") {
                 const shape = cfg.batch_shape || cfg.input_shape || cfg.shape;
                 if (Array.isArray(shape)) {
@@ -1920,13 +2015,14 @@ class NNEditor {
             const row = Math.floor(idx / 4);
             const pos = [120 + col * 260, 100 + row * 180];
 
-            const isMultiInput = ["concatenate", "add", "multiply", "average", "dot", "multihead_attention"].includes(mappedType);
+            const isAttention = ["multihead_attention", "attention", "additive_attention"].includes(mappedType);
+            const isMerge = this.isMergeNodeType(mappedType);
             let nodeInputs = [];
             if (mappedType === "input") {
                 nodeInputs = [];
-            } else if (mappedType === "multihead_attention") {
+            } else if (isAttention) {
                 nodeInputs = [{ name: "query", type: "Tensor" }, { name: "value", type: "Tensor" }];
-            } else if (isMultiInput) {
+            } else if (isMerge) {
                 nodeInputs = [{ name: "in1", type: "Tensor" }, { name: "in2", type: "Tensor" }];
             } else {
                 nodeInputs = [{ name: "in", type: "Tensor" }];
@@ -2061,27 +2157,7 @@ class NNEditor {
             const grid = (this.canvas && this.canvas.snap_grid_size) || 20;
             for (let n of graphData.nodes) {
                 if (!n.type) continue;
-                let t = String(n.type).toLowerCase().trim();
-                if (!t.startsWith("keras/")) {
-                    t = "keras/" + t;
-                }
-                // Handle aliases
-                if (t === "keras/inputlayer") t = "keras/input";
-                else if (t === "keras/modeloutput") t = "keras/output";
-                else if (t === "keras/deconv1d") t = "keras/conv1dtranspose";
-                else if (t === "keras/time_distributed") t = "keras/timedistributed";
-                else if (t === "keras/batchnormalization" || t === "keras/bn") t = "keras/batchnorm";
-                else if (t === "keras/layernormalization" || t === "keras/ln") t = "keras/layernorm";
-                else if (t === "keras/unitnormalization") t = "keras/unitnorm";
-                else if (t === "keras/max_pooling1d" || t === "keras/maxpool1d") t = "keras/maxpooling1d";
-                else if (t === "keras/avgpooling1d" || t === "keras/avg_pooling1d" || t === "keras/avgpool1d") t = "keras/averagepooling1d";
-                else if (t === "keras/globalmaxpooling1d") t = "keras/global_maxpooling1d";
-                else if (t === "keras/globalaveragepooling1d" || t === "keras/globalavgpooling1d") t = "keras/global_averagepooling1d";
-                else if (t === "keras/multiheadattention") t = "keras/multihead_attention";
-                else if (t === "keras/positionalencoding") t = "keras/positional_encoding";
-                else if (t === "keras/clusteringlayer") t = "keras/clustering";
-                else if (t === "keras/customsignallayer" || t === "keras/customlayer") t = "keras/custom_layer";
-                n.type = t;
+                n.type = this.normalizeKerasNodeType(n.type);
 
                 if (!n.pos || !Array.isArray(n.pos)) {
                     n.pos = [100 + Math.random() * 200, 100 + Math.random() * 200];
@@ -2110,7 +2186,7 @@ class NNEditor {
         if (this.canvas) {
             this.canvas.setDirty(true, true);
         }
-        this.validateGraph();
+        return this.validateGraph();
     }
 
     serializeGraph() {
@@ -2131,6 +2207,32 @@ class NNEditor {
         return serialized;
     }
 
+    applySummary(summary) {
+        if (!summary) return;
+        if (Array.isArray(summary.layers) && this.graph) {
+            summary.layers.forEach(l => {
+                const node = this.graph.getNodeById(Number(l.node_id)) || this.graph.getNodeById(l.node_id);
+                if (node) {
+                    node._inferredShape = l.output_shape;
+                    node._paramCount = l.params;
+                    const shapeStr = Array.isArray(l.output_shape)
+                        ? "(" + l.output_shape.map(d => (d === null || d === -1) ? "?" : d).join(", ") + ")"
+                        : "";
+                    if (node.outputs && node.outputs.length > 0 && shapeStr) {
+                        node.outputs[0].label = shapeStr;
+                    }
+                }
+            });
+            if (this.canvas) this.canvas.setDirty(true, true);
+        }
+
+        if (this.selectedNode) {
+            this.updateInspector(this.selectedNode);
+        }
+
+        this.renderShapesSummary(summary);
+    }
+
     async validateGraph() {
         const payload = { graph: this.serializeGraph() };
         const SML = (typeof window !== "undefined" && window.SignalML) || (typeof SignalML !== "undefined" ? SignalML : {
@@ -2146,31 +2248,11 @@ class NNEditor {
             const data = await SML.safeJson(res);
             if (data.valid) {
                 this.toast(`Valid Keras Architecture! Total params: ${data.summary.total_params.toLocaleString()}`, "success");
-                
-                if (data.summary && Array.isArray(data.summary.layers) && this.graph) {
-                    data.summary.layers.forEach(l => {
-                        const node = this.graph.getNodeById(Number(l.node_id)) || this.graph.getNodeById(l.node_id);
-                        if (node) {
-                            node._inferredShape = l.output_shape;
-                            node._paramCount = l.params;
-                            const shapeStr = Array.isArray(l.output_shape)
-                                ? "(" + l.output_shape.map(d => (d === null || d === -1) ? "?" : d).join(", ") + ")"
-                                : "";
-                            if (node.outputs && node.outputs.length > 0 && shapeStr) {
-                                node.outputs[0].label = shapeStr;
-                            }
-                        }
-                    });
-                    if (this.canvas) this.canvas.setDirty(true, true);
-                }
-
-                if (this.selectedNode) {
-                    this.updateInspector(this.selectedNode);
-                }
-
-                this.renderShapesSummary(data.summary);
+                this.applySummary(data.summary);
+                return data;
             } else {
                 SML.toast(`Validation Error: ${data.error || data.detail || "Validation Error"}`, "error");
+                return data;
             }
         } catch (e) {
             SML.toast(`Network Error: ${e.message}`, "error");
@@ -2179,17 +2261,19 @@ class NNEditor {
 
     renderShapesSummary(summary) {
         const container = document.getElementById("shapes-summary-container");
-        if (!container) return;
+        if (!container || !summary) return;
+        const layersList = Array.isArray(summary.layers) ? summary.layers : [];
+        const totalParams = Number(summary.total_params || 0).toLocaleString();
 
         let html = `
             <div class="tile mt-3">
                 <div class="row-between mb-2">
                     <strong class="text-sm">Inferred Layer Shapes</strong>
-                    <span class="shape-badge">${summary.total_params.toLocaleString()} Params</span>
+                    <span class="shape-badge">${totalParams} Params</span>
                 </div>
                 <div class="max-h-xs scroll-y">
         `;
-        for (let l of summary.layers) {
+        for (let l of layersList) {
             html += `
                 <div class="row-between text-xs py-1 border-b">
                     <span>${l.layer_type} (<span class="mono">${l.node_id}</span>)</span>
@@ -2201,7 +2285,7 @@ class NNEditor {
         container.innerHTML = html;
     }
 
-    async buildAndSave(name = "Keras Signal Model", taskType = "classification", optimizer = "adam") {
+    async buildAndSave(name = "Keras Signal Model", taskType = "classification", optimizer = "adam", learningRate = 0.001) {
         const graphData = this.serializeGraph();
         const activeProjectId = this.getActiveProjectId();
         const SML = (typeof window !== "undefined" && window.SignalML) || (typeof SignalML !== "undefined" ? SignalML : {
@@ -2214,6 +2298,7 @@ class NNEditor {
             name: name,
             task_type: taskType,
             optimizer: optimizer,
+            learning_rate: Number(learningRate) || 0.001,
             graph: graphData
         };
 
@@ -2227,8 +2312,15 @@ class NNEditor {
                 const data = await SML.safeJson(res);
                 this.toast(`Model '${name}' compiled and saved successfully!`, "success");
                 SML.activeModel = data.model_id;
+                if (data.summary) {
+                    this.applySummary(data.summary);
+                }
+                if (typeof window.setLoadedModelState === "function") {
+                    window.setLoadedModelState(data.model_id, { ...data, optimizer: optimizer, learning_rate: payload.learning_rate });
+                }
                 if (typeof window.populateSavedModelsDropdown === "function") {
-                    await window.populateSavedModelsDropdown();
+                    await window.populateSavedModelsDropdown(data.model_id, false);
+                } else {
                     const sel = document.getElementById("load-saved-model-select");
                     if (sel && data.model_id) {
                         sel.value = data.model_id;
@@ -3069,6 +3161,75 @@ class NNEditor {
             nFusion.connect(0, nDropFinal, 0);
             nDropFinal.connect(0, nFinal, 0);
             nFinal.connect(0, nOutput, 0);
+
+        } else if (type === "lstm_ae") {
+            // LSTM Autoencoder (Sequence-to-Sequence Reconstruction):
+            // Input(seqLen, 1) -> LSTM(64, return_sequences=true) -> LSTM(32, return_sequences=false)
+            // -> RepeatVector(n=seqLen) -> LSTM(32, return_sequences=true) -> LSTM(64, return_sequences=true)
+            // -> TimeDistributed(Dense(1, activation="linear")) -> Output(activation="linear", target_source="reconstruction", loss="mse")
+            const nInput = LiteGraph.createNode("keras/input");
+            nInput.pos = [80, 200];
+            nInput.title = "Signal Input";
+            nInput.properties.shape = `${seqLen}, 1`;
+            this.graph.add(nInput);
+
+            const nEnc1 = LiteGraph.createNode("keras/lstm");
+            nEnc1.pos = [300, 200];
+            nEnc1.title = "Encoder LSTM 1";
+            nEnc1.properties.units = 64;
+            nEnc1.properties.return_sequences = true;
+            this.graph.add(nEnc1);
+
+            const nEnc2 = LiteGraph.createNode("keras/lstm");
+            nEnc2.pos = [540, 200];
+            nEnc2.title = "Encoder LSTM 2 (Bottleneck)";
+            nEnc2.properties.units = 32;
+            nEnc2.properties.return_sequences = false;
+            this.graph.add(nEnc2);
+
+            const nRepeat = LiteGraph.createNode("keras/repeat_vector");
+            nRepeat.pos = [780, 200];
+            nRepeat.title = "RepeatVector";
+            nRepeat.properties.n = seqLen;
+            this.graph.add(nRepeat);
+
+            const nDec1 = LiteGraph.createNode("keras/lstm");
+            nDec1.pos = [1020, 200];
+            nDec1.title = "Decoder LSTM 1";
+            nDec1.properties.units = 32;
+            nDec1.properties.return_sequences = true;
+            this.graph.add(nDec1);
+
+            const nDec2 = LiteGraph.createNode("keras/lstm");
+            nDec2.pos = [1260, 200];
+            nDec2.title = "Decoder LSTM 2";
+            nDec2.properties.units = 64;
+            nDec2.properties.return_sequences = true;
+            this.graph.add(nDec2);
+
+            const nTimeDist = LiteGraph.createNode("keras/timedistributed");
+            nTimeDist.pos = [1500, 200];
+            nTimeDist.title = "TimeDistributed Dense";
+            nTimeDist.properties.layer_type = "Dense";
+            nTimeDist.properties.units = 1;
+            nTimeDist.properties.activation = "linear";
+            this.graph.add(nTimeDist);
+
+            const nOutput = LiteGraph.createNode("keras/output");
+            nOutput.pos = [1740, 200];
+            nOutput.title = "Reconstruction Output";
+            nOutput.properties.activation = "linear";
+            nOutput.properties.target_source = "reconstruction";
+            nOutput.properties.loss = "mse";
+            this.graph.add(nOutput);
+
+            nInput.connect(0, nEnc1, 0);
+            nEnc1.connect(0, nEnc2, 0);
+            nEnc2.connect(0, nRepeat, 0);
+            nRepeat.connect(0, nDec1, 0);
+            nDec1.connect(0, nDec2, 0);
+            nDec2.connect(0, nTimeDist, 0);
+            nTimeDist.connect(0, nOutput, 0);
         }
 
         setTimeout(() => {
