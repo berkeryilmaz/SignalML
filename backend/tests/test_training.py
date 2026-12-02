@@ -1018,4 +1018,102 @@ class ScaleShiftSignalLayer(layers.Layer):
     assert "text/csv" in csv_resp.headers["content-type"]
 
 
+def test_lstm_ae_built_from_keras_builder_trains_with_loss_and_accuracy(tmp_path):
+    """
+    Integrated cross-branch test: builds a 3D LSTM-AE via KerasModelBuilder (using
+    keras/repeat_vector + keras/timedistributed + keras/output reconstruction), compiles
+    with task_type='reconstruction', and trains via TrainingService.start_training.
+    """
+    np.random.seed(123)
+    n_samples, seq_len = 24, 24
+    t = np.linspace(0, 2 * np.pi, seq_len, dtype=np.float32)
+    X = np.array(
+        [(1.0 + 0.5 * np.sin(t)) if i % 2 == 0 else (-1.0 + 0.5 * np.cos(t)) for i in range(n_samples)],
+        dtype=np.float32,
+    )
+    csv_path = tmp_path / "integrated_lstm_ae.csv"
+    df = pd.DataFrame(X)
+    df["label"] = [i % 2 for i in range(n_samples)]
+    df.to_csv(csv_path, index=False)
+
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+    ds_record = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Integrated LSTM AE Signals",
+        source_path=csv_path,
+        has_header=True,
+        label_col="label",
+    )
+
+    graph = {
+        "nodes": [
+            {"id": "1", "type": "keras/input", "properties": {"shape": f"{seq_len}, 1"}},
+            {"id": "2", "type": "keras/lstm", "properties": {"units": 16, "return_sequences": True}},
+            {"id": "3", "type": "keras/lstm", "properties": {"units": 8, "return_sequences": False}},
+            {"id": "4", "type": "keras/repeat_vector", "properties": {"n": seq_len}},
+            {"id": "5", "type": "keras/lstm", "properties": {"units": 8, "return_sequences": True}},
+            {"id": "6", "type": "keras/lstm", "properties": {"units": 16, "return_sequences": True}},
+            {"id": "7", "type": "keras/timedistributed", "properties": {"units": 1, "activation": "linear"}},
+            {"id": "8", "type": "keras/output", "properties": {"activation": "linear", "target_source": "reconstruction", "loss": "mse"}},
+        ],
+        "links": [
+            ["l1", "1", 0, "2", 0],
+            ["l2", "2", 0, "3", 0],
+            ["l3", "3", 0, "4", 0],
+            ["l4", "4", 0, "5", 0],
+            ["l5", "5", 0, "6", 0],
+            ["l6", "6", 0, "7", 0],
+            ["l7", "7", 0, "8", 0],
+        ],
+    }
+
+    model, summary = KerasModelBuilder.build_model(graph)
+    compiled = KerasModelBuilder.compile_model(
+        model,
+        optimizer="adam",
+        learning_rate=0.02,
+        task_type="reconstruction",
+    )
+    model_path = tmp_path / "integrated_lstm_ae.keras"
+    compiled.save(str(model_path))
+
+    model_id = "integrated-lstm-ae-01"
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO models (
+                id, project_id, name, task_type, graph_json, summary_json,
+                weights_path, trainable_params, non_trainable_params, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            """,
+            (model_id, proj_id, "Integrated LSTM AE", "reconstruction", json.dumps(graph), json.dumps(summary), str(model_path), summary["trainable_params"], 0),
+        )
+        conn.commit()
+
+    job = TrainingService.start_training(
+        project_id=proj_id,
+        model_id=model_id,
+        dataset_id=ds_record["id"],
+        config={
+            "epochs": 4,
+            "batch_size": 8,
+            "learning_rate": 0.02,
+            "optimizer": "adam",
+            "val_split": 0.25,
+            "early_stopping": False,
+        },
+    )
+    if job.thread is not None:
+        job.thread.join(timeout=60.0)
+
+    assert job.status == "completed", f"Integrated LSTM-AE failed: {job.error_message}"
+    for key in ("loss", "val_loss", "accuracy", "val_accuracy"):
+        assert key in job.history and len(job.history[key]) == 4
+        assert all(v is not None and np.isfinite(v) for v in job.history[key])
+    assert job.history["loss"][-1] < job.history["loss"][0]
+    assert max(job.history["accuracy"]) > 0.0
+
+
+
 
