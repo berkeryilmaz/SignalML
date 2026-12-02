@@ -13,8 +13,8 @@ router = APIRouter(prefix="/api/clustering", tags=["Clustering & PCA"], default_
 @router.post("/run", response_class=SafeJSONResponse)
 def run_clustering(payload: ClusteringRequest):
     """
-    Executes K-Means, DBSCAN, HDBSCAN, or OPTICS clustering along with 2D/3D PCA.
-    Returns 3D scatter plot coordinates, cluster distribution, soft probabilities, and evaluation metrics.
+    Executes K-Means, DBSCAN, HDBSCAN, OPTICS, or IDEC clustering along with 2D/3D dimensionality reduction (PCA, t-SNE, UMAP).
+    Returns 2D/3D scatter plot coordinates, cluster distribution, soft probabilities, and evaluation metrics.
     """
     # Look up project_id from source
     with get_db_connection() as conn:
@@ -47,6 +47,12 @@ def run_clustering(payload: ClusteringRequest):
             standardize=payload.standardize,
             random_state=payload.random_state,
             compute_pca=payload.compute_pca,
+            reduction_method=payload.reduction_method,
+            tsne_perplexity=payload.tsne_perplexity,
+            tsne_max_iter=payload.tsne_max_iter,
+            umap_n_neighbors=payload.umap_n_neighbors,
+            umap_min_dist=payload.umap_min_dist,
+            reduction_metric=payload.reduction_metric,
             include_ground_truth=payload.include_ground_truth,
             exclude_noise_silhouette=payload.exclude_noise_silhouette,
             model_id=payload.model_id,
