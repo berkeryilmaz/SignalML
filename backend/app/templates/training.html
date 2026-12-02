@@ -21,12 +21,7 @@
     <div class="stack-lg">
         <!-- Training Setup Panel -->
         <div class="card">
-            <div class="card-title row-between">
-                <span>Training Configuration</span>
-                <a href="/nn-builder" class="btn btn-secondary btn-xs">
-                    {{ icon('wand-sparkles', 'icon-xs') }} <span>Architecture wizard</span>
-                </a>
-            </div>
+            <div class="card-title">Training Configuration</div>
             <div class="form-group">
                 <label class="form-label">Target model</label>
                 <select id="train-model-select" class="form-control"></select>
@@ -146,12 +141,12 @@
             </div>
             <div class="card">
                 <div class="card-title">Training Loss</div>
-                <div class="stat-val mono" id="train-stat-loss">0.0000</div>
+                <div class="stat-val mono" id="train-stat-loss">—</div>
                 <div class="stat-desc">Current Loss</div>
             </div>
             <div class="card">
                 <div class="card-title">Validation Loss</div>
-                <div class="stat-val mono" id="train-stat-val-loss">0.0000</div>
+                <div class="stat-val mono" id="train-stat-val-loss">—</div>
                 <div class="stat-desc">Generalization Loss</div>
             </div>
             <div class="card">

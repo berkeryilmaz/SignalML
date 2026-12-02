@@ -104,6 +104,47 @@ class TrainingMonitor {
         return [];
     }
 
+    setStatVal(id, val) {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+    }
+
+    resetUI(totalEpochs = 0) {
+        this.setStatVal("train-stat-epoch", `0 / ${totalEpochs || 0}`);
+        this.setStatVal("train-stat-status", "PENDING");
+        this.setStatVal("train-stat-loss", "—");
+        this.setStatVal("train-stat-val-loss", "—");
+        this.setStatVal("train-stat-accuracy", "—");
+        this.setStatVal("train-stat-acc-label", "Model Accuracy");
+        this.setStatVal("train-stat-elapsed", "0.0s");
+
+        const errBanner = document.getElementById("train-error-banner");
+        if (errBanner) {
+            errBanner.hidden = true;
+            errBanner.style.display = "none";
+            errBanner.innerHTML = "";
+        }
+
+        const evalContainer = document.getElementById("evaluation-results-container");
+        if (evalContainer) {
+            evalContainer.innerHTML = "";
+        }
+
+        if (this.chart && Array.isArray(this.chart.series)) {
+            if (this.chart.series[2] && this.chart.series[2].name !== "Training Accuracy") {
+                this.chart.series[2].update({ name: "Training Accuracy" }, false);
+            }
+            if (this.chart.series[3] && this.chart.series[3].name !== "Validation Accuracy") {
+                this.chart.series[3].update({ name: "Validation Accuracy" }, false);
+            }
+            if (this.chart.yAxis && this.chart.yAxis[1]) {
+                this.chart.yAxis[1].update({ title: { text: "Accuracy" }, max: 1.0 }, false);
+            }
+            this.chart.series.forEach(s => s.setData([], false));
+            this.chart.redraw();
+        }
+    }
+
     async startJob(config) {
         try {
             const res = await fetch("/api/training/start", {
@@ -120,6 +161,7 @@ class TrainingMonitor {
 
             const data = await SignalML.safeJson(res);
             this.activeJobId = data.job_id;
+            this.resetUI(data.total_epochs || config.epochs || 0);
             if (config.resume) {
                 SignalML.toast("Resuming training job...", "info");
             } else {
@@ -180,13 +222,24 @@ class TrainingMonitor {
     }
 
     updateUI(status) {
-        // Update pills
-        const setVal = (id, val) => {
-            const el = document.getElementById(id);
-            if (el) el.textContent = val;
-        };
+        const setVal = (id, val) => this.setStatVal(id, val);
+        const hist = status.history || {};
+        const lossData = hist.loss || [];
+        const valLossData = hist.val_loss || [];
 
-        setVal("train-stat-epoch", `${status.current_epoch} / ${status.total_epochs}`);
+        const currEp = Number(status.current_epoch || 0);
+        const totEp = Number(status.total_epochs || 0);
+        const currBatch = Number(status.current_batch || 0);
+        const totBatch = status.total_batches ? Number(status.total_batches) : null;
+        const isRunningBatch = status.status === "running" && currBatch > 0 && (lossData.length === 0 || currEp < totEp);
+
+        if (isRunningBatch) {
+            const activeEp = lossData.length === 0 ? 1 : currEp + 1;
+            const batchTxt = totBatch ? `${currBatch}/${totBatch}` : `${currBatch}`;
+            setVal("train-stat-epoch", `Epoch ${activeEp} / ${totEp} (Batch ${batchTxt})`);
+        } else {
+            setVal("train-stat-epoch", `${currEp} / ${totEp}`);
+        }
         setVal("train-stat-status", (status.status || "IDLE").toUpperCase());
         setVal("train-stat-elapsed", `${(status.elapsed_seconds || 0).toFixed(1)}s`);
 
@@ -203,10 +256,6 @@ class TrainingMonitor {
                 errBanner.style.display = "none";
             }
         }
-
-        const hist = status.history || {};
-        const lossData = hist.loss || [];
-        const valLossData = hist.val_loss || [];
 
         let accData = this.extractAccuracySeries(hist, false);
         let valAccData = this.extractAccuracySeries(hist, true);
@@ -260,14 +309,22 @@ class TrainingMonitor {
         setVal("train-stat-acc-label", metricLabel);
 
         const sanitizeNum = (v) => (typeof v === "number" && !isNaN(v) && isFinite(v)) ? v : null;
+        const hasLiveLoss = typeof status.live_loss === "number" && isFinite(status.live_loss);
 
-        if (lossData.length > 0) {
+        if (isRunningBatch && hasLiveLoss) {
+            setVal("train-stat-loss", status.live_loss.toFixed(4));
+        } else if (lossData.length > 0) {
             const lastL = lossData[lossData.length - 1];
             setVal("train-stat-loss", (typeof lastL === "number" && isFinite(lastL)) ? lastL.toFixed(4) : "Diverged");
+        } else {
+            setVal("train-stat-loss", "—");
         }
+
         if (valLossData.length > 0) {
             const lastVL = valLossData[valLossData.length - 1];
             setVal("train-stat-val-loss", (typeof lastVL === "number" && isFinite(lastVL)) ? lastVL.toFixed(4) : "—");
+        } else {
+            setVal("train-stat-val-loss", "—");
         }
 
         // Update Highcharts Series safely (all 4 series)
@@ -278,7 +335,7 @@ class TrainingMonitor {
         this.chart.redraw();
 
         // Render evaluation results if finished
-        if (status.evaluation) {
+        if (status.evaluation && Object.keys(status.evaluation).length > 0) {
             this.renderEvaluation(status.evaluation);
         }
     }
@@ -379,14 +436,11 @@ class TrainingMonitor {
                 `;
             }
 
-            // Action Buttons to Clustering and NN Builder
+            // Action Button to Clustering
             html += `
                 <div class="cluster mt-3">
                     <a href="/clustering" class="btn btn-primary">
                         ${iconFn("orbit")} <span>Inspect in Clustering &amp; 3D PCA</span>
-                    </a>
-                    <a href="/nn-builder" class="btn btn-secondary">
-                        ${iconFn("wand-sparkles")} <span>Architecture wizard</span>
                     </a>
                 </div>
             `;
@@ -399,20 +453,31 @@ class TrainingMonitor {
                     </div>
                 </div>
             `;
-        } else if (evalData.rmse !== undefined && evalData.rmse !== null) {
+        } else if ((evalData.r2 !== undefined && evalData.r2 !== null) || (evalData.rmse !== undefined && evalData.rmse !== null)) {
+            const r2Num = evalData.r2 !== undefined && evalData.r2 !== null ? Number(evalData.r2) : NaN;
+            const hasR2 = Number.isFinite(r2Num);
+            const boundedR2 = hasR2 ? Math.max(0, Math.min(1, r2Num)) : null;
             html += `
                 <div class="grid-cards mb-4">
                     <div class="card">
+                        <div class="card-title">MSE</div>
+                        <div class="stat-val mono">${evalData.mse !== undefined ? evalData.mse : "—"}</div>
+                        <div class="stat-desc">Mean Squared Error</div>
+                    </div>
+                    <div class="card">
                         <div class="card-title">RMSE</div>
-                        <div class="stat-val mono">${evalData.rmse}</div>
+                        <div class="stat-val mono">${evalData.rmse !== undefined ? evalData.rmse : "—"}</div>
+                        <div class="stat-desc">Root Mean Squared Error</div>
                     </div>
                     <div class="card">
                         <div class="card-title">MAE</div>
-                        <div class="stat-val mono">${evalData.mae}</div>
+                        <div class="stat-val mono">${evalData.mae !== undefined ? evalData.mae : "—"}</div>
+                        <div class="stat-desc">Mean Absolute Error</div>
                     </div>
                     <div class="card">
-                        <div class="card-title">R&sup2; Score</div>
-                        <div class="stat-val mono">${evalData.r2}</div>
+                        <div class="card-title">R&sup2; (Reconstruction Accuracy)</div>
+                        <div class="stat-val mono text-success">${boundedR2 !== null ? (boundedR2 * 100).toFixed(2) + "%" : "—"}</div>
+                        <div class="stat-desc">${hasR2 ? `R&sup2; Score: ${r2Num.toFixed(4)}` : "Explained Variance"}</div>
                     </div>
                 </div>
             `;

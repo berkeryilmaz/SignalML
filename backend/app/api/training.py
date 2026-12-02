@@ -7,7 +7,7 @@ from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, HTTPException, Query, Response
 from app.core.config import resolve_storage_path
 from app.core.database import get_db_connection
-from app.services.training_service import TrainingService, TrainingJob
+from app.services.training_service import TrainingService, TrainingJob, _build_custom_objects
 from app.services.data_manager import DataManager
 from app.services.keras_model_builder import ClusteringLayer
 from app.schemas.training import TrainingConfig, TrainingJobStatus
@@ -98,6 +98,9 @@ def get_training_status(job_id: str):
             "status": r["status"],
             "current_epoch": len(history.get("loss", [])) if "loss" in history else 0,
             "total_epochs": config.get("epochs", 0),
+            "current_batch": 0,
+            "total_batches": None,
+            "live_loss": None,
             "history": history,
             "evaluation": evaluation,
             "error": r.get("error_message"),
@@ -166,7 +169,7 @@ def export_predictions_csv(
         raise HTTPException(status_code=404, detail=f"Model weights file not found on disk: {model_record.get('weights_path')}")
 
     try:
-        model = keras.models.load_model(str(weights_path), custom_objects={"ClusteringLayer": ClusteringLayer})
+        model = keras.models.load_model(str(weights_path), custom_objects=_build_custom_objects(model_record))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to load model: {str(e)}")
 

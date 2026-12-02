@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Union
 import numpy as np
+import tensorflow as tf
 import keras
 from sklearn.model_selection import train_test_split
 from sklearn.cluster import KMeans
@@ -21,7 +22,12 @@ from sklearn.metrics import (
 from app.core.config import MODELS_DIR, CHECKPOINTS_DIR, DATASETS_DIR, resolve_storage_path
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
-from app.services.keras_model_builder import KerasModelBuilder, ClusteringLayer
+from app.services.keras_model_builder import (
+    KerasModelBuilder,
+    ClusteringLayer,
+    PositionalEncoding,
+    CustomSignalLayer,
+)
 from datetime import datetime, timezone
 
 
@@ -36,6 +42,123 @@ def _sanitize_json_floats(obj: Any) -> Any:
     return obj
 
 
+def _build_custom_objects(model_record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Builds custom_objects mapping including built-in and user-defined custom_layer classes."""
+    custom_objects: Dict[str, Any] = {
+        "ClusteringLayer": ClusteringLayer,
+        "PositionalEncoding": PositionalEncoding,
+        "CustomSignalLayer": CustomSignalLayer,
+    }
+    if not model_record:
+        return custom_objects
+
+    raw_graph = model_record.get("graph_json")
+    if not raw_graph:
+        return custom_objects
+
+    try:
+        graph_data = json.loads(raw_graph) if isinstance(raw_graph, str) else raw_graph
+    except Exception:
+        return custom_objects
+
+    if not isinstance(graph_data, dict):
+        return custom_objects
+
+    nodes = graph_data.get("nodes", [])
+    if isinstance(nodes, dict):
+        nodes = list(nodes.values())
+
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        if KerasModelBuilder.clean_node_type(node.get("type", "")) not in ("customlayer", "customsignallayer"):
+            continue
+        code = (node.get("properties") or {}).get("code")
+        if not code:
+            continue
+        scope: Dict[str, Any] = {
+            "keras": keras,
+            "layers": keras.layers,
+            "ops": keras.ops,
+            "tf": tf,
+            "np": np,
+        }
+        try:
+            exec(code, scope)
+        except Exception:
+            continue
+        for name, obj in scope.items():
+            if isinstance(obj, type) and issubclass(obj, keras.layers.Layer):
+                custom_objects[name] = obj
+                custom_objects[obj.__name__] = obj
+
+    return custom_objects
+
+
+def _loss_to_str(loss_obj: Any) -> str:
+    """Extracts a lowercase descriptive string from a Keras loss string, object, list, or dict."""
+    if loss_obj is None:
+        return ""
+    if isinstance(loss_obj, (list, tuple)):
+        return " ".join(_loss_to_str(item) for item in loss_obj)
+    if isinstance(loss_obj, dict):
+        return " ".join(_loss_to_str(v) for v in loss_obj.values())
+    if isinstance(loss_obj, str):
+        return loss_obj.lower()
+    parts = [getattr(loss_obj, "name", "") or "", loss_obj.__class__.__name__, str(loss_obj)]
+    return " ".join(str(p) for p in parts).lower()
+
+
+def _compute_r2_accuracy(loss_val: Any, target_var: Optional[float]) -> Optional[float]:
+    """Computes bounded R^2 reconstruction accuracy in [0.0, 1.0] from loss and target variance."""
+    if loss_val is None or target_var is None:
+        return None
+    try:
+        loss_f = float(loss_val)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(loss_f):
+        return None
+    if target_var > 1e-12:
+        recon_acc = float(np.clip(1.0 - (loss_f / target_var), 0.0, 1.0))
+    else:
+        recon_acc = 1.0 if loss_f < 1e-9 else 0.0
+    return round(recon_acc, 4)
+
+
+def _align_target_to_shape(raw_arr: Any, out_shape: Any) -> np.ndarray:
+    """Converts raw target array to float32, cleans NaNs/Infs, and aligns rank/dims to out_shape."""
+    y_arr = np.nan_to_num(np.array(raw_arr, dtype=np.float32), copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    if len(out_shape) == 3:
+        if y_arr.ndim == 2:
+            y_arr = np.expand_dims(y_arr, axis=-1)
+        elif y_arr.ndim == 1:
+            y_arr = y_arr.reshape(len(y_arr), 1, 1)
+        if out_shape[1] is not None and y_arr.shape[1] != out_shape[1]:
+            if y_arr.shape[1] > out_shape[1]:
+                y_arr = y_arr[:, :out_shape[1], :]
+            else:
+                y_arr = np.pad(y_arr, ((0, 0), (0, out_shape[1] - y_arr.shape[1]), (0, 0)))
+        if out_shape[2] is not None and y_arr.shape[2] != out_shape[2]:
+            if y_arr.shape[2] > out_shape[2]:
+                y_arr = y_arr[:, :, :out_shape[2]]
+            elif y_arr.shape[2] == 1 and out_shape[2] > 1:
+                y_arr = np.repeat(y_arr, out_shape[2], axis=-1)
+            else:
+                y_arr = np.pad(y_arr, ((0, 0), (0, 0), (0, out_shape[2] - y_arr.shape[2])))
+    elif len(out_shape) == 2:
+        if y_arr.ndim > 2:
+            y_arr = y_arr.reshape(len(y_arr), -1)
+        elif y_arr.ndim == 1:
+            y_arr = y_arr.reshape(-1, 1)
+        if out_shape[1] is not None and y_arr.shape[1] != out_shape[1]:
+            if y_arr.shape[1] > out_shape[1]:
+                y_arr = y_arr[:, :out_shape[1]]
+            else:
+                y_arr = np.pad(y_arr, ((0, 0), (0, out_shape[1] - y_arr.shape[1])))
+    return y_arr
+
+
 class TrainingJob:
     def __init__(self, job_id: str, project_id: str, model_id: str, dataset_id: str, config: Dict[str, Any]):
         self.job_id = job_id
@@ -47,6 +170,9 @@ class TrainingJob:
         self.status = "pending"  # pending, running, completed, stopped, failed
         self.current_epoch = 0
         self.total_epochs = config.get("epochs", 20)
+        self.current_batch = 0
+        self.total_batches: Optional[int] = None
+        self.live_loss: Optional[float] = None
         self.history: Dict[str, List[Optional[float]]] = {}
         self.evaluation: Optional[Dict[str, Any]] = None
         self.error_message: Optional[str] = None
@@ -65,6 +191,9 @@ class TrainingJob:
             "status": self.status,
             "current_epoch": self.current_epoch,
             "total_epochs": self.total_epochs,
+            "current_batch": self.current_batch,
+            "total_batches": self.total_batches,
+            "live_loss": _sanitize_json_floats(self.live_loss),
             "history": _sanitize_json_floats(self.history),
             "evaluation": _sanitize_json_floats(self.evaluation),
             "error": self.error_message,
@@ -89,13 +218,42 @@ class CancelCallback(keras.callbacks.Callback):
         job: TrainingJob,
         epoch_offset: int = 0,
         y_train_var: Optional[float] = None,
-        y_val_var: Optional[float] = None
+        y_val_var: Optional[float] = None,
+        is_regression_task: bool = False,
     ):
         super().__init__()
         self.job = job
         self.epoch_offset = epoch_offset
         self.y_train_var = y_train_var
         self.y_val_var = y_val_var
+        self.is_regression_task = is_regression_task
+
+    def on_epoch_begin(self, epoch, logs=None):
+        self.job.current_batch = 0
+        steps = self.params.get("steps") if isinstance(self.params, dict) else None
+        if steps is not None:
+            self.job.total_batches = int(steps)
+
+    def on_train_batch_end(self, batch, logs=None):
+        logs = logs or {}
+        self.job.current_batch = int(batch) + 1
+        steps = self.params.get("steps") if isinstance(self.params, dict) else None
+        if steps is not None:
+            self.job.total_batches = int(steps)
+
+        loss_val = logs.get("loss")
+        if loss_val is not None:
+            try:
+                loss_f = float(loss_val)
+                if np.isfinite(loss_f):
+                    self.job.live_loss = round(loss_f, 6)
+            except (TypeError, ValueError):
+                pass
+
+        self.job.elapsed_seconds = time.time() - self.job.start_time
+        if self.job.cancel_requested.is_set():
+            self.model.stop_training = True
+            self.job.status = "stopped"
 
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}
@@ -106,16 +264,14 @@ class CancelCallback(keras.callbacks.Callback):
         # In reconstruction / regression models where native classification accuracy doesn't exist,
         # compute Explained Variance (R^2 reconstruction accuracy) bounded between 0.0 and 1.0 (0% - 100%)
         # so the accuracy curve reflects true reconstruction fidelity instead of an error metric.
-        if "accuracy" not in logs and "acc" not in logs:
-            train_mse = logs.get("loss")
-            if train_mse is not None and self.y_train_var is not None and self.y_train_var > 1e-9:
-                recon_acc = float(np.clip(1.0 - (train_mse / self.y_train_var), 0.0, 1.0))
-                logs["accuracy"] = round(recon_acc, 4)
+        if self.is_regression_task or ("accuracy" not in logs and "acc" not in logs):
+            train_acc = _compute_r2_accuracy(logs.get("loss"), self.y_train_var)
+            if train_acc is not None:
+                logs["accuracy"] = train_acc
 
-            val_mse = logs.get("val_loss")
-            if val_mse is not None and self.y_val_var is not None and self.y_val_var > 1e-9:
-                val_recon_acc = float(np.clip(1.0 - (val_mse / self.y_val_var), 0.0, 1.0))
-                logs["val_accuracy"] = round(val_recon_acc, 4)
+            val_acc = _compute_r2_accuracy(logs.get("val_loss"), self.y_val_var)
+            if val_acc is not None:
+                logs["val_accuracy"] = val_acc
 
         has_diverged = False
         for k, v in logs.items():
@@ -413,8 +569,22 @@ class TrainingService:
         aligned_inputs = [t[:min_n] for t in input_tensors]
 
         # Target Output Preparation
+        task_type = (model_record or {}).get("task_type", "")
         model_outputs = model.outputs if isinstance(model.outputs, list) else [model.output]
         output_tensors = []
+
+        def _select_signal_for_output(entry: Dict[str, Any], out_shape: Any) -> np.ndarray:
+            if entry is primary_entry and aligned_inputs:
+                for inp_arr in aligned_inputs:
+                    if inp_arr.ndim == len(out_shape):
+                        return inp_arr[:min_n]
+                return aligned_inputs[0][:min_n]
+            sig = entry["X_seq"] if entry["X_seq"] is not None else (
+                entry["data"] if entry["data"] is not None else entry["X_tabular"]
+            )
+            if sig is None and aligned_inputs:
+                sig = aligned_inputs[0]
+            return sig[:min_n]
 
         for j, out_t in enumerate(model_outputs):
             out_shape = out_t.shape
@@ -446,23 +616,8 @@ class TrainingService:
                 output_tensors.append(y_arr)
 
             elif t_source == "reconstruction":
-                base_sig = ds_seq if ds_seq is not None else ds_data
-                if base_sig is None:
-                    base_sig = aligned_inputs[0]
-                y_arr = np.array(base_sig[:min_n], dtype=np.float32)
-                if len(out_shape) == 3:
-                    if y_arr.ndim == 2:
-                        y_arr = np.expand_dims(y_arr, axis=-1)
-                    if out_shape[1] is not None and y_arr.shape[1] != out_shape[1]:
-                        y_arr = y_arr[:, :out_shape[1], :] if y_arr.shape[1] > out_shape[1] else np.pad(y_arr, ((0, 0), (0, out_shape[1] - y_arr.shape[1]), (0, 0)))
-                    if out_shape[2] is not None and y_arr.shape[2] != out_shape[2]:
-                        y_arr = y_arr[:, :, :out_shape[2]] if y_arr.shape[2] > out_shape[2] else np.repeat(y_arr, out_shape[2], axis=-1)
-                elif len(out_shape) == 2:
-                    if y_arr.ndim > 2:
-                        y_arr = y_arr.reshape(len(y_arr), -1)
-                    if out_shape[1] is not None and y_arr.shape[1] != out_shape[1]:
-                        y_arr = y_arr[:, :out_shape[1]] if y_arr.shape[1] > out_shape[1] else np.pad(y_arr, ((0, 0), (0, out_shape[1] - y_arr.shape[1])))
-                output_tensors.append(y_arr)
+                base_sig = _select_signal_for_output(out_entry, out_shape)
+                output_tensors.append(_align_target_to_shape(base_sig, out_shape))
 
             elif t_source in ("label_class", "regression"):
                 if ds_labels is not None:
@@ -476,17 +631,21 @@ class TrainingService:
                 output_tensors.append(None)
 
             else:
-                if ds_labels is not None and len(out_shape) == 2:
+                matches_3d_input = (
+                    len(out_shape) == 3
+                    and any(
+                        len(s) == 3 and (s[1] is None or out_shape[1] is None or s[1] == out_shape[1])
+                        for s in shapes_to_process
+                    )
+                )
+                if task_type == "reconstruction" or len(out_shape) == 3 or matches_3d_input:
+                    base_sig = _select_signal_for_output(out_entry, out_shape)
+                    y_arr = _align_target_to_shape(base_sig, out_shape)
+                elif ds_labels is not None and len(out_shape) == 2:
                     y_arr = np.array(ds_labels[:min_n], dtype=np.float32)
                 else:
-                    base_sig = ds_seq if ds_seq is not None else (ds_data if ds_data is not None else aligned_inputs[0])
-                    y_arr = np.array(base_sig[:min_n], dtype=np.float32)
-                    if len(out_shape) == 3 and y_arr.ndim == 2:
-                        y_arr = np.expand_dims(y_arr, axis=-1)
-                    if len(out_shape) == 3 and out_shape[1] is not None and y_arr.shape[1] != out_shape[1]:
-                        y_arr = y_arr[:, :out_shape[1], :] if y_arr.shape[1] > out_shape[1] else np.pad(y_arr, ((0, 0), (0, out_shape[1] - y_arr.shape[1]), (0, 0)))
-                    if len(out_shape) == 3 and out_shape[2] is not None and y_arr.shape[2] != out_shape[2]:
-                        y_arr = y_arr[:, :, :out_shape[2]] if y_arr.shape[2] > out_shape[2] else np.repeat(y_arr, out_shape[2], axis=-1)
+                    base_sig = _select_signal_for_output(out_entry, out_shape)
+                    y_arr = _align_target_to_shape(base_sig, out_shape)
                 output_tensors.append(y_arr)
 
         raw_sample_ids = primary_entry["sample_ids"]
@@ -535,7 +694,7 @@ class TrainingService:
             if not weights_path or not weights_path.exists():
                 raise FileNotFoundError(f"Model file not found: {model_record.get('weights_path')}")
 
-            model = keras.models.load_model(str(weights_path), custom_objects={"ClusteringLayer": ClusteringLayer})
+            model = keras.models.load_model(str(weights_path), custom_objects=_build_custom_objects(model_record))
 
             is_resumed = bool(job.config.get("resume", False))
             epoch_offset = 0
@@ -871,55 +1030,129 @@ class TrainingService:
                 job.evaluation = evaluation_results
 
             else:
-                # Standard Classification / Regression Pipeline (supports single or multi-input X)
+                # Standard Classification / Regression / Reconstruction Pipeline (supports single or multi-input X)
                 if y is None:
                     y = X.copy() if not isinstance(X, list) else X[0].copy()
-                    task_type = "regression"
+                    if task_type not in ("reconstruction", "regression"):
+                        task_type = "regression"
 
-                if isinstance(y, list):
-                    # Multi-output model (e.g. Dual Model Output nodes)
-                    n_samples = len(X[0]) if isinstance(X, list) else len(X)
-                    if val_split > 0.0 and n_samples > 4:
-                        indices = np.arange(n_samples)
-                        train_idx, val_idx = train_test_split(indices, test_size=val_split, shuffle=shuffle, random_state=seed)
-                        if isinstance(X, list):
-                            X_train = [arr[train_idx] for arr in X]
-                            X_val = [arr[val_idx] for arr in X]
-                        else:
-                            X_train = X[train_idx]
-                            X_val = X[val_idx]
+                X_val = None
+                y_train = None
+                y_val = None
+                validation_data = None
+
+                n_samples = len(X[0]) if isinstance(X, list) else len(X)
+                if val_split > 0.0 and n_samples > 4:
+                    indices = np.arange(n_samples)
+                    train_idx, val_idx = train_test_split(
+                        indices, test_size=val_split, shuffle=shuffle, random_state=seed
+                    )
+                    if isinstance(X, list):
+                        X_train = [arr[train_idx] for arr in X]
+                        X_val = [arr[val_idx] for arr in X]
+                    else:
+                        X_train = X[train_idx]
+                        X_val = X[val_idx]
+
+                    if isinstance(y, list):
                         y_train = [arr[train_idx] if arr is not None else None for arr in y]
                         y_val = [arr[val_idx] if arr is not None else None for arr in y]
-                        validation_data = (X_val, y_val)
                     else:
-                        X_train, y_train = X, y
-                        validation_data = None
-                else:
-                    n_samples = len(X[0]) if isinstance(X, list) else len(X)
-                    if val_split > 0.0 and n_samples > 4:
-                        indices = np.arange(n_samples)
-                        train_idx, val_idx = train_test_split(indices, test_size=val_split, shuffle=shuffle, random_state=seed)
-                        if isinstance(X, list):
-                            X_train = [arr[train_idx] for arr in X]
-                            X_val = [arr[val_idx] for arr in X]
-                        else:
-                            X_train = X[train_idx]
-                            X_val = X[val_idx]
                         y_train = y[train_idx] if y is not None else None
                         y_val = y[val_idx] if y is not None else None
-                        validation_data = (X_val, y_val)
-                    else:
-                        X_train, y_train = X, y
-                        validation_data = None
+                    validation_data = (X_val, y_val)
+                else:
+                    X_train, y_train = X, y
 
                 if y_train is not None:
-                    y_tr_arr = y_train[0] if isinstance(y_train, list) else y_train
+                    y_tr_arr = (
+                        next((arr for arr in y_train if isinstance(arr, np.ndarray) and arr.size > 0), None)
+                        if isinstance(y_train, list)
+                        else y_train
+                    )
                     if isinstance(y_tr_arr, np.ndarray) and y_tr_arr.size > 0:
                         callbacks[0].y_train_var = float(np.var(y_tr_arr))
                 if y_val is not None:
-                    y_vl_arr = y_val[0] if isinstance(y_val, list) else y_val
+                    y_vl_arr = (
+                        next((arr for arr in y_val if isinstance(arr, np.ndarray) and arr.size > 0), None)
+                        if isinstance(y_val, list)
+                        else y_val
+                    )
                     if isinstance(y_vl_arr, np.ndarray) and y_vl_arr.size > 0:
                         callbacks[0].y_val_var = float(np.var(y_vl_arr))
+
+                # Resolve loss, task type mode, and metrics before always recompiling (preserving weights)
+                existing_loss = getattr(model, "loss", None)
+                existing_loss_str = _loss_to_str(existing_loss)
+                requested_loss = job.config.get("loss")
+                if requested_loss is not None and str(requested_loss).strip().lower() != "auto":
+                    loss_name = requested_loss
+                elif existing_loss is not None:
+                    if isinstance(existing_loss, list):
+                        loss_name = list(existing_loss)
+                    elif isinstance(existing_loss, dict):
+                        loss_name = dict(existing_loss)
+                    else:
+                        loss_name = existing_loss
+                    if task_type == "reconstruction" and "cross" in existing_loss_str:
+                        loss_name = "mse"
+                elif task_type in ("reconstruction", "regression"):
+                    loss_name = "mse"
+                else:
+                    loss_name = None
+
+                loss_str_combined = f"{existing_loss_str} {_loss_to_str(loss_name)}"
+                is_recon_or_reg = (
+                    task_type in ("reconstruction", "regression")
+                    or any(
+                        tok in loss_str_combined
+                        for tok in ("mse", "mae", "mean_squared", "mean_absolute", "huber")
+                    )
+                )
+                callbacks[0].is_regression_task = is_recon_or_reg
+
+                raw_metrics = job.config.get("metrics")
+                if is_recon_or_reg:
+                    filtered = [
+                        m for m in (raw_metrics or [])
+                        if str(m).strip().lower() not in (
+                            "accuracy", "acc", "categorical_accuracy",
+                            "sparse_categorical_accuracy", "binary_accuracy"
+                        )
+                    ]
+                    selected_metrics = filtered if filtered else ["mae"]
+                else:
+                    selected_metrics = list(raw_metrics) if raw_metrics else None
+
+                n_outputs = len(outputs)
+                if selected_metrics is None:
+                    compile_metrics = None
+                elif n_outputs > 1:
+                    compile_metrics = (
+                        {k: list(selected_metrics) for k in loss_name}
+                        if isinstance(loss_name, dict)
+                        else [list(selected_metrics) for _ in range(n_outputs)]
+                    )
+                else:
+                    compile_metrics = selected_metrics
+
+                loss_weights_cfg = None
+                if (requested_loss is None or str(requested_loss).strip().lower() == "auto") and isinstance(loss_name, (list, dict)):
+                    try:
+                        compile_cfg = model.get_compile_config() if hasattr(model, "get_compile_config") else None
+                        if isinstance(compile_cfg, dict) and compile_cfg.get("loss_weights") is not None:
+                            loss_weights_cfg = compile_cfg["loss_weights"]
+                    except Exception:
+                        pass
+
+                model = KerasModelBuilder.compile_model(
+                    model,
+                    optimizer=opt_name,
+                    learning_rate=lr,
+                    loss=loss_name,
+                    metrics=compile_metrics,
+                    loss_weights=loss_weights_cfg,
+                )
 
                 if job.config.get("early_stopping", False):
                     patience = int(job.config.get("patience", 5))
@@ -929,18 +1162,6 @@ class TrainingService:
                         patience=patience,
                         restore_best_weights=True
                     ))
-
-                # Compile if optimizer not present or if frozen_layers specified
-                if frozen_layers or not getattr(model, "optimizer", None):
-                    loss_name = job.config.get("loss")
-                    metrics = job.config.get("metrics")
-                    model = KerasModelBuilder.compile_model(
-                        model,
-                        optimizer=opt_name,
-                        learning_rate=lr,
-                        loss=loss_name,
-                        metrics=metrics
-                    )
 
                 model.fit(
                     X_train,
@@ -960,8 +1181,9 @@ class TrainingService:
                 eval_y = y_val if validation_data is not None else y_train
 
                 y_pred = model.predict(eval_X, verbose=0)
+                eval_task_type = "regression" if is_recon_or_reg else task_type
                 try:
-                    evaluation_results = cls._compute_evaluation_metrics(eval_y, y_pred, task_type)
+                    evaluation_results = cls._compute_evaluation_metrics(eval_y, y_pred, eval_task_type)
                 except Exception as e:
                     evaluation_results = {"info": f"Multi-output evaluation completed: {str(e)}"}
                 job.evaluation = evaluation_results
