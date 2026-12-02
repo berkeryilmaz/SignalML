@@ -206,6 +206,21 @@ def export_predictions_csv(
 
     task_type = model_record.get("task_type", "classification")
 
+    # Normalize y safely for multi-output models (list of targets) and avoid treating unlabeled signal X as ground_truth
+    y_gt = y
+    if isinstance(y_gt, list):
+        # Pick the first 1D/scalar ground-truth target if present; ignore multi-dim reconstruction targets
+        y_gt = next((arr for arr in y_gt if arr is not None and hasattr(arr, "ndim") and (arr.ndim == 1 or (arr.ndim == 2 and arr.shape[1] == 1))), None)
+    if y_gt is not None and task_type in ("classification", "idec_clustering"):
+        # If dataset has no stored labels and prepare_model_inputs synthesized y from raw signal X, suppress bogus ground_truth
+        try:
+            _, raw_ds_labels, _ = DataManager.load_dataset_arrays(dataset_id)
+            if raw_ds_labels is None:
+                y_gt = None
+        except Exception:
+            pass
+    y = y_gt
+
     output = io.StringIO()
     writer = csv.writer(output)
 

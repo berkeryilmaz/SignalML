@@ -2239,7 +2239,7 @@
         });
     }
 
-    function downloadIdecProbabilitiesCSV() {
+    async function downloadIdecProbabilitiesCSV() {
         const modelSelect = document.getElementById("idec-model-select");
         const datasetSelect = document.getElementById("idec-dataset-select");
         const nClustersInput = document.getElementById("idec-n-clusters-input");
@@ -2251,11 +2251,27 @@
             return;
         }
 
-        let url = `/api/models/${modelId}/idec_probabilities/${datasetId}/export_csv`;
+        const params = new URLSearchParams();
         const k = nClustersInput && nClustersInput.value ? parseInt(nClustersInput.value, 10) : null;
         if (k && k > 1) {
-            url += `?n_clusters=${k}`;
+            params.set("n_clusters", String(k));
         }
+
+        try {
+            const extraRes = await fetch(`/api/data/${datasetId}/extra_columns`);
+            if (extraRes.ok) {
+                const extraData = await extraRes.json();
+                const cols = Array.isArray(extraData.extra_columns) ? extraData.extra_columns : [];
+                if (cols.length > 0) {
+                    params.set("extra_cols", cols.join(","));
+                }
+            }
+        } catch (e) {
+            // Proceed without extra_cols if metadata lookup fails
+        }
+
+        const qs = params.toString();
+        const url = `/api/models/${modelId}/idec_probabilities/${datasetId}/export_csv${qs ? `?${qs}` : ""}`;
 
         window.location.href = url;
         SignalML.toast("Downloading IDEC cluster probabilities CSV...", "success");

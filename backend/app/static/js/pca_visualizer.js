@@ -26,6 +26,8 @@ class PCAVisualizer {
         this.uniqueGroundTruths = [];
         this.onGroundTruthToggle = null;
         this.onColorModeChange = null;
+        this.hiddenSeriesKeys = new Set();
+        this.legendHitboxes3d = [];
 
         this.init();
 
@@ -133,6 +135,7 @@ class PCAVisualizer {
         this.variance2d = data.explained_variance_2d || [];
         this.variance3d = data.explained_variance_3d || [];
         this.distribution = data.cluster_distribution || {};
+        this.hiddenSeriesKeys.clear();
 
         this.updateGroundTruthMetadata();
 
@@ -265,6 +268,13 @@ class PCAVisualizer {
     render2D() {
         if (!this.points || this.points.length === 0) return;
 
+        if (this.chart2d && typeof this.chart2d.destroy === "function") {
+            try {
+                this.chart2d.destroy();
+            } catch (e) {}
+            this.chart2d = null;
+        }
+
         const self = this;
         let seriesList = [];
 
@@ -275,8 +285,8 @@ class PCAVisualizer {
                 const gtVal = this.isValidScalarGroundTruth(pt.ground_truth) ? String(pt.ground_truth) : "Unlabeled";
                 if (!gtMap[gtVal]) gtMap[gtVal] = [];
                 gtMap[gtVal].push({
-                    x: pt.x,
-                    y: pt.y,
+                    x: Number(pt.x) || 0,
+                    y: Number(pt.y) || 0,
                     sample_id: pt.sample_id,
                     input_id: pt.input_id,
                     cluster: pt.cluster,
@@ -284,21 +294,26 @@ class PCAVisualizer {
                 });
             }
 
-            seriesList = Object.keys(gtMap).sort().map(gtKey => ({
-                name: `GT: ${gtKey} (${gtMap[gtKey].length})`,
-                color: this.getGroundTruthColor(gtKey),
-                gtKey: gtKey,
-                data: gtMap[gtKey]
-            }));
+            seriesList = Object.keys(gtMap).sort().map(gtKey => {
+                const seriesKey = `gt:${gtKey}`;
+                return {
+                    name: `GT: ${gtKey} (${gtMap[gtKey].length})`,
+                    color: this.getGroundTruthColor(gtKey),
+                    gtKey: gtKey,
+                    seriesKey: seriesKey,
+                    visible: !this.hiddenSeriesKeys.has(seriesKey),
+                    data: gtMap[gtKey]
+                };
+            });
         } else {
-            // Group points by cluster
+            // Group points by cluster (sorted numerically to match 3D legend order)
             const clustersMap = {};
             for (let pt of this.points) {
                 const cid = pt.cluster;
                 if (!clustersMap[cid]) clustersMap[cid] = [];
                 clustersMap[cid].push({
-                    x: pt.x,
-                    y: pt.y,
+                    x: Number(pt.x) || 0,
+                    y: Number(pt.y) || 0,
                     sample_id: pt.sample_id,
                     input_id: pt.input_id,
                     cluster: pt.cluster,
@@ -306,13 +321,16 @@ class PCAVisualizer {
                 });
             }
 
-            seriesList = Object.keys(clustersMap).map(cid => {
+            seriesList = Object.keys(clustersMap).sort((a, b) => Number(a) - Number(b)).map(cid => {
                 const clusterNum = Number(cid);
+                const seriesKey = `cluster:${clusterNum}`;
                 const name = clusterNum === -1 ? "Noise (Outliers)" : `Cluster ${clusterNum}`;
                 return {
                     name: `${name} (${clustersMap[cid].length})`,
                     color: this.getClusterColor(clusterNum),
                     clusterId: clusterNum,
+                    seriesKey: seriesKey,
+                    visible: !this.hiddenSeriesKeys.has(seriesKey),
                     data: clustersMap[cid]
                 };
             });
@@ -321,7 +339,8 @@ class PCAVisualizer {
         this.chart2d = Highcharts.chart("pca-2d-canvas", {
             chart: {
                 type: "scatter",
-                zoomType: "xy"
+                zoomType: "xy",
+                animation: false
             },
             title: { text: null },
             xAxis: {
@@ -349,12 +368,14 @@ class PCAVisualizer {
                     if (self.showGroundTruth && self.isValidScalarGroundTruth(this.point.ground_truth)) {
                         s += `Ground Truth: ${self.formatGroundTruth(this.point.ground_truth)}<br/>`;
                     }
-                    s += `<span style="color: var(--accent); font-size: 10px;">Click to view group waveforms</span>`;
+                    s += `<span style="color: var(--accent); font-size: 10px;">Click point to view group waveforms</span>`;
                     return s;
                 }
             },
             plotOptions: {
                 scatter: {
+                    turboThreshold: 0,
+                    animation: false,
                     marker: {
                         radius: 4,
                         states: { hover: { enabled: true } }
@@ -362,16 +383,22 @@ class PCAVisualizer {
                     point: {
                         events: {
                             click: function() {
-                                if (self.onClusterClick) {
-                                    self.onClusterClick(this.series.userOptions.clusterId);
+                                const cid = this.cluster !== undefined ? this.cluster : this.series.userOptions.clusterId;
+                                if (self.onClusterClick && cid !== undefined) {
+                                    self.onClusterClick(cid);
                                 }
                             }
                         }
                     },
                     events: {
                         legendItemClick: function() {
-                            if (self.onClusterClick) {
-                                self.onClusterClick(this.userOptions.clusterId);
+                            const key = this.userOptions.seriesKey;
+                            if (key) {
+                                if (this.visible) {
+                                    self.hiddenSeriesKeys.add(key);
+                                } else {
+                                    self.hiddenSeriesKeys.delete(key);
+                                }
                             }
                             return true;
                         }
@@ -401,6 +428,15 @@ class PCAVisualizer {
 
         let dragMoved = false;
         this.canvas3d.addEventListener("mousedown", (e) => {
+            const rect = this.canvas3d.getBoundingClientRect();
+            const mx = e.clientX - rect.left;
+            const my = e.clientY - rect.top;
+            if (this.get3DLegendHit(mx, my)) {
+                this.isDragging = false;
+                dragMoved = false;
+                this.handle3DClick(e);
+                return;
+            }
             this.isDragging = true;
             dragMoved = false;
             this.lastMouseX = e.clientX;
@@ -594,7 +630,18 @@ class PCAVisualizer {
 
         const projected = [];
         const clusterCounts = {};
+        const isGtMode = this.colorBy === "ground_truth" && this.uniqueGroundTruths.length > 0;
         for (let pt of this.points) {
+            const cid = pt.cluster;
+            clusterCounts[cid] = (clusterCounts[cid] || 0) + 1;
+
+            const ptSeriesKey = isGtMode
+                ? `gt:${this.isValidScalarGroundTruth(pt.ground_truth) ? String(pt.ground_truth) : "Unlabeled"}`
+                : `cluster:${Number(cid)}`;
+            if (this.hiddenSeriesKeys.has(ptSeriesKey)) {
+                continue;
+            }
+
             const nx = ((Number(pt.x) || 0) - meanX) / maxSpan;
             const ny = ((Number(pt.y) || 0) - meanY) / maxSpan;
             const nz = ((Number(pt.z) || 0) - meanZ) / maxSpan;
@@ -606,8 +653,6 @@ class PCAVisualizer {
                 sy: proj.sy,
                 depth: proj.depth
             });
-            const cid = pt.cluster;
-            clusterCounts[cid] = (clusterCounts[cid] || 0) + 1;
         }
 
         // Sort back-to-front by depth for proper painter's algorithm occlusion
@@ -618,7 +663,7 @@ class PCAVisualizer {
             const radius = Math.max(3.5, Math.min(6.0, 4.5 + p.depth * 1.0));
             ctx.beginPath();
             ctx.arc(p.sx, p.sy, radius, 0, Math.PI * 2);
-            const ptColor = (this.colorBy === "ground_truth" && this.uniqueGroundTruths.length > 0)
+            const ptColor = isGtMode
                 ? this.getGroundTruthColor(p.pt.ground_truth)
                 : this.getClusterColor(p.pt.cluster);
             ctx.fillStyle = ptColor;
@@ -628,37 +673,59 @@ class PCAVisualizer {
             ctx.stroke();
         }
 
-        // 4. Draw compact legend in top-left corner
+        // 4. Draw interactive toggleable legend in top-left corner
+        this.legendHitboxes3d = [];
         ctx.save();
         ctx.font = '500 11px "Inter", sans-serif';
         let legendY = 22;
-        if (this.colorBy === "ground_truth" && this.uniqueGroundTruths.length > 0) {
+        const drawLegendItem = (label, color, key) => {
+            const isHidden = this.hiddenSeriesKeys.has(key);
+            const textWidth = ctx.measureText(label).width;
+            this.legendHitboxes3d.push({
+                x: 12,
+                y: legendY - 12,
+                w: 24 + textWidth,
+                h: 16,
+                key: key
+            });
+
+            ctx.save();
+            if (isHidden) ctx.globalAlpha = 0.35;
+            ctx.beginPath();
+            ctx.arc(20, legendY - 4, 4.5, 0, Math.PI * 2);
+            ctx.fillStyle = color;
+            ctx.fill();
+            ctx.fillStyle = isHidden
+                ? (palette ? palette.textMuted : "#777b84")
+                : (palette ? palette.textSecondary : "#b0b4ba");
+            ctx.fillText(label, 30, legendY);
+            if (isHidden) {
+                ctx.beginPath();
+                ctx.moveTo(30, legendY - 3.5);
+                ctx.lineTo(30 + textWidth, legendY - 3.5);
+                ctx.strokeStyle = palette ? palette.textMuted : "#777b84";
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            }
+            ctx.restore();
+            legendY += 18;
+        };
+
+        if (isGtMode) {
             const gtCounts = {};
             for (let pt of this.points) {
                 const k = this.isValidScalarGroundTruth(pt.ground_truth) ? String(pt.ground_truth) : "Unlabeled";
                 gtCounts[k] = (gtCounts[k] || 0) + 1;
             }
             for (const gtKey of Object.keys(gtCounts).sort()) {
-                ctx.beginPath();
-                ctx.arc(20, legendY - 4, 4.5, 0, Math.PI * 2);
-                ctx.fillStyle = this.getGroundTruthColor(gtKey);
-                ctx.fill();
-                ctx.fillStyle = palette ? palette.textSecondary : "#b0b4ba";
-                ctx.fillText(`GT: ${gtKey} (${gtCounts[gtKey]})`, 30, legendY);
-                legendY += 18;
+                drawLegendItem(`GT: ${gtKey} (${gtCounts[gtKey]})`, this.getGroundTruthColor(gtKey), `gt:${gtKey}`);
             }
         } else {
             const clusterKeys = Object.keys(clusterCounts).sort((a, b) => Number(a) - Number(b));
             for (const cidKey of clusterKeys) {
                 const cid = Number(cidKey);
                 const label = cid === -1 ? `Noise (${clusterCounts[cidKey]})` : `Cluster ${cid} (${clusterCounts[cidKey]})`;
-                ctx.beginPath();
-                ctx.arc(20, legendY - 4, 4.5, 0, Math.PI * 2);
-                ctx.fillStyle = this.getClusterColor(cid);
-                ctx.fill();
-                ctx.fillStyle = palette ? palette.textSecondary : "#b0b4ba";
-                ctx.fillText(label, 30, legendY);
-                legendY += 18;
+                drawLegendItem(label, this.getClusterColor(cid), `cluster:${cid}`);
             }
         }
         ctx.restore();
@@ -666,11 +733,34 @@ class PCAVisualizer {
         this.projectedPoints = projected;
     }
 
+    get3DLegendHit(mx, my) {
+        if (!this.legendHitboxes3d) return null;
+        for (const box of this.legendHitboxes3d) {
+            if (mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h) {
+                return box;
+            }
+        }
+        return null;
+    }
+
     handle3DClick(e) {
-        if (!this.projectedPoints || !this.onClusterClick) return;
+        if (!this.canvas3d) return;
         const rect = this.canvas3d.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
+
+        const legendHit = this.get3DLegendHit(mx, my);
+        if (legendHit) {
+            if (this.hiddenSeriesKeys.has(legendHit.key)) {
+                this.hiddenSeriesKeys.delete(legendHit.key);
+            } else {
+                this.hiddenSeriesKeys.add(legendHit.key);
+            }
+            this.render3D();
+            return;
+        }
+
+        if (!this.projectedPoints || !this.onClusterClick) return;
         for (let i = this.projectedPoints.length - 1; i >= 0; i--) {
             const p = this.projectedPoints[i];
             if (Math.hypot(p.sx - mx, p.sy - my) < 8) {
@@ -681,10 +771,22 @@ class PCAVisualizer {
     }
 
     check3DHover(e) {
-        if (!this.projectedPoints) return;
+        if (!this.canvas3d) return;
         const rect = this.canvas3d.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
+        const tooltip = document.getElementById("pca-tooltip");
+
+        if (this.get3DLegendHit(mx, my)) {
+            this.canvas3d.style.cursor = "pointer";
+            if (tooltip) {
+                tooltip.classList.add("is-hidden");
+                tooltip.style.display = "none";
+            }
+            return;
+        }
+
+        if (!this.projectedPoints) return;
 
         let hit = null;
         for (let i = this.projectedPoints.length - 1; i >= 0; i--) {
@@ -695,7 +797,6 @@ class PCAVisualizer {
             }
         }
 
-        const tooltip = document.getElementById("pca-tooltip");
         if (hit && tooltip) {
             this.canvas3d.style.cursor = "pointer";
             tooltip.classList.remove("is-hidden");

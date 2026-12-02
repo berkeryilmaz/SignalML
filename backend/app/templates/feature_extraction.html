@@ -423,12 +423,19 @@
             if (res.ok) {
                 const data = await SignalML.safeJson(res);
                 const lSel = document.getElementById("feat-layer-select");
+                const prevLayerName = lSel ? lSel.value : "";
                 const layers = data.layers || [];
+
+                const defaultLayerName = (prevLayerName && layers.some(l => l.name === prevLayerName))
+                    ? prevLayerName
+                    : (layers.length > 1 ? layers[layers.length - 1].name : (layers[0] ? layers[0].name : ""));
 
                 lSel.innerHTML = layers.length > 0
                     ? layers.map(l => {
                         const displayName = l.custom_name || l.name;
-                        return `<option value="${l.name}">${escapeHtml(displayName)} (${escapeHtml(l.class_name)}) &rarr; ${escapeHtml(JSON.stringify(l.output_shape))}</option>`;
+                        const uniqueTag = (l.name && l.name !== displayName) ? ` [${l.name}]` : "";
+                        const selectedAttr = l.name === defaultLayerName ? 'selected' : '';
+                        return `<option value="${l.name}" ${selectedAttr}>#${l.index} ${escapeHtml(displayName)}${escapeHtml(uniqueTag)} (${escapeHtml(l.class_name)}) &rarr; ${escapeHtml(JSON.stringify(l.output_shape))}</option>`;
                     }).join("")
                     : `<option value="">No layers found in model</option>`;
 

@@ -225,6 +225,7 @@ class ClusteringService:
         random_state: int = 42,
         compute_pca: bool = True,
         include_ground_truth: bool = True,
+        exclude_noise_silhouette: bool = True,
         # IDEC parameters
         model_id: Optional[str] = None,
         epochs: int = 15,
@@ -241,6 +242,8 @@ class ClusteringService:
         if params is not None:
             if "include_ground_truth" in params:
                 include_ground_truth = bool(params["include_ground_truth"])
+            if "exclude_noise_silhouette" in params:
+                exclude_noise_silhouette = bool(params["exclude_noise_silhouette"])
             if "model_id" in params and not model_id:
                 model_id = params["model_id"]
             if "n_clusters" in params:
@@ -431,6 +434,12 @@ class ClusteringService:
                     from app.services.training_service import TrainingService
                     prep_idec = TrainingService.prepare_model_inputs(model, ds_id_for_idec, model_record=model_record)
                     X_input = prep_idec.X
+                    # Align X_input length to num_samples if feature extraction used sample_limit
+                    if isinstance(X_input, list):
+                        if len(X_input) > 0 and len(X_input[0]) > num_samples:
+                            X_input = [arr[:num_samples] for arr in X_input]
+                    elif X_input is not None and len(X_input) > num_samples:
+                        X_input = X_input[:num_samples]
                 except Exception:
                     X_input = None
 
@@ -652,6 +661,7 @@ class ClusteringService:
             raise ValueError(f"Unsupported clustering algorithm: {algorithm}")
 
         params["standardize"] = bool(standardize)
+        params["exclude_noise_silhouette"] = bool(exclude_noise_silhouette)
 
         # Compute cluster distribution
         unique_labels, counts = np.unique(cluster_labels, return_counts=True)
@@ -715,18 +725,18 @@ class ClusteringService:
         # Silhouette score and cluster quality metrics
         eval_features = Z if algo_lower == "idec" and Z is not None else X_proc
         non_noise_mask = cluster_labels != -1
+        has_noise = bool(np.any(~non_noise_mask))
         valid_labels = cluster_labels[non_noise_mask]
         num_unique_valid = len(np.unique(valid_labels))
 
+        sil_excl: Optional[float] = None
         if num_unique_valid >= 2 and np.sum(non_noise_mask) > num_unique_valid:
             try:
                 sil = silhouette_score(eval_features[non_noise_mask], valid_labels)
                 if sil is not None and np.isfinite(sil):
-                    metrics["silhouette_score"] = float(round(float(sil), 4))
-                else:
-                    metrics["silhouette_score"] = None
+                    sil_excl = float(round(float(sil), 4))
             except Exception:
-                metrics["silhouette_score"] = None
+                sil_excl = None
 
             if algo_lower == "idec":
                 try:
@@ -742,8 +752,23 @@ class ClusteringService:
                         metrics["calinski_harabasz_score"] = float(round(float(ch), 4))
                 except Exception:
                     pass
+
+        if has_noise:
+            sil_incl: Optional[float] = None
+            num_unique_all = len(np.unique(cluster_labels))
+            if num_unique_all >= 2 and num_samples > num_unique_all:
+                try:
+                    sil_all = silhouette_score(eval_features, cluster_labels)
+                    if sil_all is not None and np.isfinite(sil_all):
+                        sil_incl = float(round(float(sil_all), 4))
+                except Exception:
+                    sil_incl = None
         else:
-            metrics["silhouette_score"] = None
+            sil_incl = sil_excl
+
+        metrics["silhouette_score_excl_noise"] = sil_excl
+        metrics["silhouette_score_incl_noise"] = sil_incl
+        metrics["silhouette_score"] = sil_excl if exclude_noise_silhouette else sil_incl
 
         if ground_truth is not None and len(ground_truth) == num_samples:
             gt_unique = len(np.unique(ground_truth))
@@ -1137,13 +1162,35 @@ class ClusteringService:
 
         extra_dict = {}
         extra_cols_to_use = []
-        if extra_columns and dataset_id:
-            try:
-                extra_dict = DataManager.load_extra_columns(dataset_id, selected_columns=extra_columns, expected_count=num_samples)
-                extra_cols_to_use = [c for c in extra_columns if c in extra_dict]
-            except Exception:
-                extra_dict = {}
-                extra_cols_to_use = []
+        if extra_columns:
+            # If clustering was run on extracted features, read self-contained extra_columns_json from feature .npz first
+            if c_data.get("source_type") in ("features", "feature") and c_data.get("source_id"):
+                try:
+                    with get_db_connection() as conn:
+                        frow = conn.execute("SELECT file_path FROM features WHERE id = ?", (c_data["source_id"],)).fetchone()
+                    if frow:
+                        ffp = resolve_storage_path(frow["file_path"])
+                        if ffp and ffp.exists():
+                            with np.load(str(ffp), allow_pickle=False) as fnpz:
+                                if "extra_columns_json" in fnpz:
+                                    parsed_extra = json.loads(str(fnpz["extra_columns_json"].item()))
+                                    if isinstance(parsed_extra, dict):
+                                        for col in extra_columns:
+                                            if col in parsed_extra and isinstance(parsed_extra[col], list) and len(parsed_extra[col]) == num_samples:
+                                                extra_dict[col] = [str(v) for v in parsed_extra[col]]
+                except Exception:
+                    pass
+
+            missing_extra = [c for c in extra_columns if c not in extra_dict]
+            if missing_extra and dataset_id:
+                try:
+                    fallback_extra = DataManager.load_extra_columns(dataset_id, selected_columns=missing_extra, expected_count=num_samples)
+                    for col, vals in fallback_extra.items():
+                        if col not in extra_dict:
+                            extra_dict[col] = vals
+                except Exception:
+                    pass
+            extra_cols_to_use = [c for c in extra_columns if c in extra_dict]
 
         inc_gt = True if include_ground_truth is None else bool(include_ground_truth)
         ground_truth = ClusteringService._sanitize_ground_truth(raw_gt, num_samples, include_ground_truth=inc_gt)

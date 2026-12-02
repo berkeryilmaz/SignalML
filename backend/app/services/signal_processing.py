@@ -802,12 +802,16 @@ def handle_missing(
     return np.nan_to_num(arr, nan=fill_value)
 
 
-def run_pipeline(signals: np.ndarray, steps: List[Dict[str, Any]]) -> np.ndarray:
+def run_pipeline_with_indices(
+    signals: np.ndarray,
+    steps: List[Dict[str, Any]]
+) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Sequentially applies a list of transformation steps to the signals array.
-    Each step is a dict: {"name": str, "params": dict}.
+    Sequentially applies a list of transformation steps to the signals array
+    and returns both the transformed array and the 1D array of original row indices kept.
     """
     arr = ensure_2d_array(signals)
+    kept_indices = np.arange(arr.shape[0], dtype=int)
 
     for step in steps:
         name = step.get("name", "").lower()
@@ -926,8 +930,28 @@ def run_pipeline(signals: np.ndarray, steps: List[Dict[str, Any]]) -> np.ndarray
         elif name == "handle_missing":
             strat = params.get("strategy", "interpolate")
             fval = float(params.get("fill_value", 0.0))
-            arr = handle_missing(arr, strategy=strat, fill_value=fval)
+            if strat == "drop":
+                tmp = ensure_2d_array(arr).copy()
+                tmp[~np.isfinite(tmp)] = np.nan
+                valid_rows = ~np.isnan(tmp).any(axis=1)
+                if valid_rows.any():
+                    arr = tmp[valid_rows]
+                    kept_indices = kept_indices[valid_rows]
+                else:
+                    arr = np.zeros((1, tmp.shape[1]), dtype=np.float32)
+                    kept_indices = np.array([], dtype=int)
+            else:
+                arr = handle_missing(arr, strategy=strat, fill_value=fval)
 
+    return arr, kept_indices
+
+
+def run_pipeline(signals: np.ndarray, steps: List[Dict[str, Any]]) -> np.ndarray:
+    """
+    Sequentially applies a list of transformation steps to the signals array.
+    Each step is a dict: {"name": str, "params": dict}.
+    """
+    arr, _ = run_pipeline_with_indices(signals, steps)
     return arr
 
 

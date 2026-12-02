@@ -145,19 +145,38 @@ def export_features_csv(
 
     extra_dict: Dict[str, List[str]] = {}
     selected_extra_cols: List[str] = []
-    if extra_cols and record.get("dataset_id"):
+    if extra_cols:
         requested_cols = [c.strip() for c in extra_cols.split(",") if c.strip()]
         if requested_cols:
+            # First try reading extra_columns_json stored directly in the feature .npz (self-contained 1-to-1 alignment)
             try:
-                extra_dict = DataManager.load_extra_columns(
-                    record["dataset_id"],
-                    selected_columns=requested_cols,
-                    expected_count=num_samples
-                )
-                selected_extra_cols = [c for c in requested_cols if c in extra_dict]
+                import json as _json
+                fp = resolve_storage_path(record.get("file_path"))
+                if fp and fp.exists():
+                    with np.load(str(fp), allow_pickle=False) as fnpz:
+                        if "extra_columns_json" in fnpz:
+                            parsed_extra = _json.loads(str(fnpz["extra_columns_json"].item()))
+                            if isinstance(parsed_extra, dict):
+                                for col in requested_cols:
+                                    if col in parsed_extra and isinstance(parsed_extra[col], list) and len(parsed_extra[col]) == num_samples:
+                                        extra_dict[col] = [str(v) for v in parsed_extra[col]]
             except Exception:
-                extra_dict = {}
-                selected_extra_cols = []
+                pass
+
+            missing_cols = [c for c in requested_cols if c not in extra_dict]
+            if missing_cols and record.get("dataset_id"):
+                try:
+                    fallback_extra = DataManager.load_extra_columns(
+                        record["dataset_id"],
+                        selected_columns=missing_cols,
+                        expected_count=num_samples
+                    )
+                    for col, vals in fallback_extra.items():
+                        if col not in extra_dict:
+                            extra_dict[col] = vals
+                except Exception:
+                    pass
+            selected_extra_cols = [c for c in requested_cols if c in extra_dict]
 
     layer_prefix = (record.get("layer_id") or "feat").replace(" ", "_")
 

@@ -1296,7 +1296,7 @@ def get_idec_probabilities(
     bottleneck_layer = details["bottleneck_layer"]
     recon_preds = details["recon_preds"]
 
-    n_samples = len(X)
+    n_samples = len(X[0]) if isinstance(X, list) else len(X)
     n_clusters_out = int(Q.shape[1])
     assigned_clusters = np.argmax(Q, axis=1)
     confidences = np.max(Q, axis=1)

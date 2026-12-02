@@ -180,7 +180,11 @@
             <div class="stat">
                 <div class="stat-label">Silhouette Score</div>
                 <div class="stat-value num" id="metric-silhouette">—</div>
-                <div class="stat-meta">Cluster separation (-1 to +1)</div>
+                <div class="stat-meta" id="metric-silhouette-meta">Excl. noise (-1) · -1 to +1</div>
+                <label class="check text-xs text-secondary mt-2" title="Exclude noise/outlier points (cluster -1) when computing Silhouette Score">
+                    <input type="checkbox" id="cluster-exclude-noise-silhouette" checked onchange="onExcludeNoiseSilhouetteChange()">
+                    <span>Exclude noise (-1)</span>
+                </label>
             </div>
             <div class="stat">
                 <div class="stat-label">Cluster Count</div>
@@ -367,6 +371,7 @@
 <script>
     let pcaVis = null;
     let currentClusteringId = null;
+    let currentMetrics = null;
     let activeClusterLabel = null;
     let clusterGroupChart = null;
     let cachedGroupData = null;
@@ -627,10 +632,25 @@
         downloadClusteringCSV(currentClusteringId);
     }
 
-    function downloadClusteringCSV(clusteringId) {
+    async function downloadClusteringCSV(clusteringId) {
         if (!clusteringId) return;
         const includeGt = document.getElementById("export-csv-include-gt") ? document.getElementById("export-csv-include-gt").checked : false;
-        const selectedCols = getSelectedExtraCols();
+        let selectedCols = [];
+        if (clusteringId === currentClusteringId) {
+            selectedCols = getSelectedExtraCols();
+        } else {
+            try {
+                const res = await fetch(`/api/clustering/detail/${clusteringId}`);
+                if (res.ok) {
+                    const detail = await SignalML.safeJson(res);
+                    if (Array.isArray(detail.available_extra_columns)) {
+                        selectedCols = detail.available_extra_columns;
+                    }
+                }
+            } catch (e) {
+                selectedCols = [];
+            }
+        }
         let url = `/api/clustering/${clusteringId}/export_csv?include_ground_truth=${includeGt}`;
         if (selectedCols.length > 0) {
             url += `&extra_cols=${encodeURIComponent(selectedCols.join(','))}`;
@@ -648,13 +668,15 @@
 
         const algo = document.getElementById("cluster-algo").value;
         const includeGt = document.getElementById("cluster-include-gt") ? document.getElementById("cluster-include-gt").checked : true;
+        const excludeNoiseSilhouette = document.getElementById("cluster-exclude-noise-silhouette") ? document.getElementById("cluster-exclude-noise-silhouette").checked : true;
         const payload = {
             source_type: srcType,
             source_id: srcId,
             algorithm: algo,
             standardize: document.getElementById("cluster-standardize").value === "true",
             compute_pca: true,
-            include_ground_truth: includeGt
+            include_ground_truth: includeGt,
+            exclude_noise_silhouette: excludeNoiseSilhouette
         };
 
         if (algo === "kmeans") {
@@ -708,8 +730,8 @@
             }
 
             // Update stats
-            const sil = data.metrics ? data.metrics.silhouette_score : null;
-            document.getElementById("metric-silhouette").textContent = (sil !== null && sil !== undefined) ? sil.toFixed(4) : "N/A";
+            currentMetrics = data.metrics || null;
+            updateSilhouetteDisplay();
 
             const dist = data.cluster_distribution || {};
             const numClusters = Object.keys(dist).length;
@@ -1270,6 +1292,56 @@
                 gtCheck.checked = Boolean(p.include_ground_truth);
             }
         }
+
+        // 6. Silhouette Noise Exclusion Setting
+        const exclNoiseCheck = document.getElementById("cluster-exclude-noise-silhouette");
+        if (exclNoiseCheck) {
+            exclNoiseCheck.checked = (p.exclude_noise_silhouette !== undefined && p.exclude_noise_silhouette !== null)
+                ? Boolean(p.exclude_noise_silhouette)
+                : true;
+        }
+    }
+
+    function updateSilhouetteDisplay() {
+        const valEl = document.getElementById("metric-silhouette");
+        const metaEl = document.getElementById("metric-silhouette-meta");
+        const exclNoiseCheck = document.getElementById("cluster-exclude-noise-silhouette");
+        const excludeNoise = exclNoiseCheck ? exclNoiseCheck.checked : true;
+
+        if (!currentMetrics) {
+            if (valEl) valEl.textContent = "—";
+            if (metaEl) metaEl.textContent = excludeNoise ? "Excl. noise (-1) · -1 to +1" : "Incl. noise (-1) · -1 to +1";
+            return;
+        }
+
+        let sil = null;
+        let missingInclMetric = false;
+        if (excludeNoise) {
+            sil = (currentMetrics.silhouette_score_excl_noise !== undefined)
+                ? currentMetrics.silhouette_score_excl_noise
+                : currentMetrics.silhouette_score;
+        } else {
+            if (Object.prototype.hasOwnProperty.call(currentMetrics, "silhouette_score_incl_noise")) {
+                sil = currentMetrics.silhouette_score_incl_noise;
+            } else {
+                missingInclMetric = true;
+            }
+        }
+
+        if (valEl) {
+            valEl.textContent = (sil !== null && sil !== undefined) ? Number(sil).toFixed(4) : "N/A";
+        }
+        if (metaEl) {
+            if (missingInclMetric) {
+                metaEl.textContent = "Re-run to compute with noise (-1)";
+            } else {
+                metaEl.textContent = excludeNoise ? "Excl. noise (-1) · -1 to +1" : "Incl. noise (-1) · -1 to +1";
+            }
+        }
+    }
+
+    function onExcludeNoiseSilhouetteChange() {
+        updateSilhouetteDisplay();
     }
 
     async function loadClusteringRun(clusteringId, silent = false) {
@@ -1285,19 +1357,19 @@
             currentClusteringId = data.clustering_id;
             enableExportButton(true);
 
+            // Populate Clustering settings panel from saved run configuration before fallback extra-col lookup
+            const hasQueryFeature = silent && new URLSearchParams(window.location.search).has("feature_id");
+            await applyClusteringSettingsFromRun(data, hasQueryFeature);
+
             if (Array.isArray(data.available_extra_columns)) {
                 renderExtraColumns(data.available_extra_columns);
             } else {
                 await updateExtraColumnsForSelectedSource();
             }
 
-            // Populate Clustering settings panel from saved run configuration
-            const hasQueryFeature = silent && new URLSearchParams(window.location.search).has("feature_id");
-            await applyClusteringSettingsFromRun(data, hasQueryFeature);
-
             // Update stats
-            const sil = data.metrics ? data.metrics.silhouette_score : null;
-            document.getElementById("metric-silhouette").textContent = (sil !== null && sil !== undefined) ? sil.toFixed(4) : "N/A";
+            currentMetrics = data.metrics || null;
+            updateSilhouetteDisplay();
 
             const dist = data.cluster_distribution || {};
             const numClusters = Object.keys(dist).length;

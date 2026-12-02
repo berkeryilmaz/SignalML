@@ -11,6 +11,7 @@ from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
 from app.services.signal_processing import (
     run_pipeline,
+    run_pipeline_with_indices,
     export_signals,
     to_fixed_length
 )
@@ -172,8 +173,9 @@ def apply_and_save_pipeline(payload: SignalProcessRequest):
         raise HTTPException(status_code=404, detail=str(e))
 
     steps = [s.model_dump() for s in payload.pipeline]
+    orig_rows = data.shape[0]
     try:
-        processed_data = run_pipeline(data, steps)
+        processed_data, kept_indices = run_pipeline_with_indices(data, steps)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Pipeline processing failed: {str(e)}")
 
@@ -184,13 +186,26 @@ def apply_and_save_pipeline(payload: SignalProcessRequest):
     dest_path = DATASETS_DIR / project_id / f"{new_id}.npz"
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
+    has_valid_indices = (
+        kept_indices is not None
+        and len(kept_indices) == processed_data.shape[0]
+        and (len(kept_indices) == 0 or int(np.max(kept_indices)) < orig_rows)
+    )
+
     save_dict = {"data": processed_data}
     if labels is not None:
-        save_dict["labels"] = labels
+        if has_valid_indices and len(labels) == orig_rows:
+            save_dict["labels"] = labels[kept_indices]
+        elif len(labels) == processed_data.shape[0]:
+            save_dict["labels"] = labels
 
     sids = None
     try:
-        sids = DataManager.load_sample_ids(payload.dataset_id, expected_count=processed_data.shape[0])
+        full_sids = DataManager.load_sample_ids(payload.dataset_id, expected_count=orig_rows)
+        if full_sids and has_valid_indices and len(full_sids) == orig_rows:
+            sids = [full_sids[int(idx)] for idx in kept_indices]
+        elif full_sids and len(full_sids) == processed_data.shape[0]:
+            sids = full_sids
         if sids:
             save_dict["sample_ids"] = np.array(sids, dtype=str)
     except Exception:
@@ -198,7 +213,20 @@ def apply_and_save_pipeline(payload: SignalProcessRequest):
 
     extra_cols = {}
     try:
-        extra_cols = DataManager.load_extra_columns(payload.dataset_id, expected_count=processed_data.shape[0])
+        full_extra = DataManager.load_extra_columns(payload.dataset_id, expected_count=orig_rows)
+        if full_extra:
+            if has_valid_indices:
+                extra_cols = {
+                    k: [v[int(idx)] for idx in kept_indices]
+                    for k, v in full_extra.items()
+                    if len(v) == orig_rows
+                }
+            else:
+                extra_cols = {
+                    k: v[:processed_data.shape[0]]
+                    for k, v in full_extra.items()
+                    if len(v) >= processed_data.shape[0]
+                }
         if extra_cols:
             save_dict["extra_columns_json"] = np.array(json.dumps(extra_cols))
     except Exception:
@@ -254,30 +282,62 @@ def export_signal_dataset(payload: SignalExportRequest):
         raise HTTPException(status_code=404, detail=str(e))
 
     # Apply pipeline if provided
+    orig_rows = data.shape[0]
+    kept_indices = np.arange(orig_rows, dtype=int)
     if payload.pipeline:
         steps = [s.model_dump() for s in payload.pipeline]
-        data = run_pipeline(data, steps)
+        data, kept_indices = run_pipeline_with_indices(data, steps)
 
     if payload.target_length is not None and payload.target_length > 0:
         data = to_fixed_length(data, payload.target_length)
 
     num_rows = data.shape[0]
+    has_valid_indices = (
+        kept_indices is not None
+        and len(kept_indices) == num_rows
+        and (len(kept_indices) == 0 or int(np.max(kept_indices)) < orig_rows)
+    )
+
+    if labels is not None:
+        if has_valid_indices and len(labels) == orig_rows:
+            labels = labels[kept_indices]
+        elif len(labels) != num_rows:
+            labels = None
 
     sample_ids = None
     if payload.include_id:
         try:
-            sample_ids = DataManager.load_sample_ids(payload.dataset_id, expected_count=num_rows)
+            full_sids = DataManager.load_sample_ids(payload.dataset_id, expected_count=orig_rows)
+            if full_sids and has_valid_indices and len(full_sids) == orig_rows:
+                sample_ids = [full_sids[int(idx)] for idx in kept_indices]
+            elif full_sids and len(full_sids) == num_rows:
+                sample_ids = full_sids
+            else:
+                sample_ids = [str(i) for i in range(num_rows)]
         except Exception:
             sample_ids = [str(i) for i in range(num_rows)]
 
     extra_cols_dict = None
     if payload.extra_columns:
         try:
-            extra_cols_dict = DataManager.load_extra_columns(
+            full_extra = DataManager.load_extra_columns(
                 payload.dataset_id,
                 selected_columns=payload.extra_columns,
-                expected_count=num_rows
+                expected_count=orig_rows
             )
+            if full_extra:
+                if has_valid_indices:
+                    extra_cols_dict = {
+                        k: [v[int(idx)] for idx in kept_indices]
+                        for k, v in full_extra.items()
+                        if len(v) == orig_rows
+                    }
+                else:
+                    extra_cols_dict = {
+                        k: v[:num_rows]
+                        for k, v in full_extra.items()
+                        if len(v) >= num_rows
+                    }
         except Exception:
             extra_cols_dict = None
 

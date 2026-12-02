@@ -35,7 +35,8 @@ class FeatureExtractor:
             raise FeatureExtractionError(f"Model weights file not found on disk: {weights_path}")
 
         try:
-            model = keras.models.load_model(str(weights_path))
+            from app.services.keras_model_builder import ClusteringLayer
+            model = keras.models.load_model(str(weights_path), custom_objects={"ClusteringLayer": ClusteringLayer})
         except Exception as e:
             raise FeatureExtractionError(f"Failed to load Keras model: {str(e)}")
 
@@ -59,15 +60,21 @@ class FeatureExtractor:
 
         layers_info = []
         for i, layer in enumerate(model.layers):
+            shape_list = []
             try:
-                out_shape = layer.output_shape
-                # Convert shape to serializable list
-                if isinstance(out_shape, tuple):
-                    shape_list = [dim if dim is not None else -1 for dim in out_shape]
-                elif isinstance(out_shape, list) and len(out_shape) > 0:
-                    shape_list = [dim if dim is not None else -1 for dim in out_shape[0]]
-                else:
-                    shape_list = []
+                out_shape = None
+                if hasattr(layer, "output") and layer.output is not None:
+                    out_obj = layer.output
+                    if isinstance(out_obj, (list, tuple)) and len(out_obj) > 0:
+                        out_shape = getattr(out_obj[0], "shape", None)
+                    else:
+                        out_shape = getattr(out_obj, "shape", None)
+                if out_shape is None and hasattr(layer, "output_shape"):
+                    out_shape = layer.output_shape
+                    if isinstance(out_shape, list) and len(out_shape) > 0:
+                        out_shape = out_shape[0]
+                if out_shape is not None:
+                    shape_list = [int(dim) if dim is not None else -1 for dim in tuple(out_shape)]
             except Exception:
                 shape_list = []
 

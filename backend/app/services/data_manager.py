@@ -311,8 +311,9 @@ class DataManager:
         label_col: Optional[str] = None,
         exclude_cols: Optional[Union[List[str], str]] = None,
         transpose: bool = False,
-        missing_strategy: Optional[str] = "zero"
-    ) -> Tuple[np.ndarray, Optional[np.ndarray], List[str]]:
+        missing_strategy: Optional[str] = "zero",
+        return_row_mask: bool = False
+    ):
         """
         Loads data from CSV, TXT, TSV, JSON, JSONL, NPY, or NPZ into numpy arrays.
         Supports auto-detecting delimiters, comma decimals, excluding non-signal columns,
@@ -321,6 +322,7 @@ class DataManager:
             X: 2D numpy array of float32 features/signals (num_samples, seq_len)
             y: 1D numpy array of labels (if label_col is specified and present), else None
             columns: list of feature column names
+            (optional) kept_indices: 1D int array of original row indices kept when return_row_mask=True
         """
         ext = file_path.suffix.lower()
 
@@ -331,7 +333,10 @@ class DataManager:
                     data = data.reshape(1, -1)
                 labels = None
                 cols = [f"sample_{i}" for i in range(data.shape[1])]
-                return data.astype(np.float32), labels, cols
+                out_data = data.astype(np.float32)
+                if return_row_mask:
+                    return out_data, labels, cols, np.arange(out_data.shape[0], dtype=int)
+                return out_data, labels, cols
             else:
                 with np.load(str(file_path), allow_pickle=False) as npz:
                     keys = list(npz.keys())
@@ -344,7 +349,10 @@ class DataManager:
                         l_key = "y" if "y" in keys else "labels"
                         labels = npz[l_key]
                     cols = [f"sample_{i}" for i in range(data.shape[1])]
-                    return data.astype(np.float32), labels, cols
+                    out_data = data.astype(np.float32)
+                    if return_row_mask:
+                        return out_data, labels, cols, np.arange(out_data.shape[0], dtype=int)
+                    return out_data, labels, cols
 
         elif ext in (".json", ".jsonl"):
             if ext == ".jsonl":
@@ -443,14 +451,16 @@ class DataManager:
 
         # Convert remaining data to numeric
         numeric_df = df.apply(pd.to_numeric, errors="coerce")
+        kept_indices = np.arange(len(df), dtype=int)
 
         # Handle missing values according to strategy
         if missing_strategy == "drop":
-            valid_mask = ~numeric_df.isna().any(axis=1)
-            if labels is not None:
-                labels = labels[valid_mask.to_numpy()]
-            numeric_df = numeric_df.dropna().reset_index(drop=True)
-            df = df.iloc[valid_mask.to_numpy()].reset_index(drop=True)
+            valid_mask = (~numeric_df.isna().any(axis=1)).to_numpy()
+            kept_indices = kept_indices[valid_mask]
+            if labels is not None and len(labels) == len(valid_mask):
+                labels = labels[valid_mask]
+            numeric_df = numeric_df.iloc[valid_mask].reset_index(drop=True)
+            df = df.iloc[valid_mask].reset_index(drop=True)
         elif missing_strategy == "mean":
             numeric_df = numeric_df.fillna(numeric_df.mean())
         elif missing_strategy == "ffill":
@@ -464,9 +474,16 @@ class DataManager:
             if r0_nan_ratio > 0.6 and r1_nan_ratio < 0.3:
                 cols = [str(c) for c in df.iloc[0]]
                 df = df.iloc[1:].reset_index(drop=True)
+                kept_indices = kept_indices[1:]
+                if labels is not None and len(labels) == len(kept_indices) + 1:
+                    labels = labels[1:]
                 numeric_df = df.apply(pd.to_numeric, errors="coerce")
                 if missing_strategy == "drop":
-                    numeric_df = numeric_df.dropna().reset_index(drop=True)
+                    valid_mask2 = (~numeric_df.isna().any(axis=1)).to_numpy()
+                    kept_indices = kept_indices[valid_mask2]
+                    if labels is not None and len(labels) == len(valid_mask2):
+                        labels = labels[valid_mask2]
+                    numeric_df = numeric_df.iloc[valid_mask2].reset_index(drop=True)
 
         data = numeric_df.to_numpy(dtype=np.float32)
 
@@ -474,6 +491,7 @@ class DataManager:
         if transpose or (data.ndim == 2 and data.shape[1] == 1 and data.shape[0] > 10):
             data = data.T
             cols = [f"sample_{i}" for i in range(data.shape[1])]
+            kept_indices = np.arange(data.shape[0], dtype=int)
         elif not cols or len(cols) != (data.shape[1] if data.ndim > 1 else len(data)):
             cols = [str(c) for c in df.columns]
 
@@ -484,6 +502,8 @@ class DataManager:
         # Ensure all data values are finite floats
         data = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
+        if return_row_mask:
+            return data, labels, cols, kept_indices
         return data, labels, cols
 
     @staticmethod
@@ -576,12 +596,19 @@ class DataManager:
                     for col in df_head.columns:
                         if col == id_col_cand:
                             continue
-                        if (seq_col_set and col not in seq_col_set) or (col in auto_exclude_for_raw):
+                        is_non_numeric_meta = False
+                        if col != label_col and not pd.api.types.is_numeric_dtype(df_head[col]):
+                            non_null_s = df_head[col].dropna().astype(str).str.replace(",", ".").str.strip()
+                            if len(non_null_s) > 0 and pd.to_numeric(non_null_s, errors="coerce").isna().all():
+                                is_non_numeric_meta = True
+                                if col not in auto_exclude_for_raw and len(df_head.columns) - len(auto_exclude_for_raw) > 1:
+                                    auto_exclude_for_raw.append(col)
+                        if (seq_col_set and col not in seq_col_set) or (col in auto_exclude_for_raw) or is_non_numeric_meta:
                             extra_columns_dict[col] = ["" if pd.isna(v) else str(v) for v in df_head[col].tolist()]
                 except Exception:
                     pass
 
-            data, labels, cols = DataManager.load_raw_data(
+            data, labels, cols, kept_indices = DataManager.load_raw_data(
                 source_path,
                 delimiter=delimiter,
                 has_header=has_header,
@@ -589,14 +616,26 @@ class DataManager:
                 label_col=label_col,
                 exclude_cols=auto_exclude_for_raw if auto_exclude_for_raw else exclude_cols,
                 transpose=transpose,
-                missing_strategy=missing_strategy
+                missing_strategy=missing_strategy,
+                return_row_mask=True
             )
+
+            # Align extracted_sample_ids and extra_columns_dict to the exact rows kept by load_raw_data
+            if kept_indices is not None and not transpose:
+                if extracted_sample_ids is not None and len(kept_indices) <= len(extracted_sample_ids):
+                    if len(kept_indices) == 0 or int(np.max(kept_indices)) < len(extracted_sample_ids):
+                        extracted_sample_ids = extracted_sample_ids[kept_indices]
+                for k_col in list(extra_columns_dict.keys()):
+                    vals_list = extra_columns_dict[k_col]
+                    if len(kept_indices) <= len(vals_list):
+                        if len(kept_indices) == 0 or int(np.max(kept_indices)) < len(vals_list):
+                            extra_columns_dict[k_col] = [vals_list[int(idx)] for idx in kept_indices]
 
             # Missing value handling
             if missing_strategy == "drop":
                 valid_mask = np.all(np.isfinite(data), axis=1)
                 data = data[valid_mask]
-                if labels is not None:
+                if labels is not None and len(labels) == len(valid_mask):
                     labels = labels[valid_mask]
                 if extracted_sample_ids is not None and len(extracted_sample_ids) == len(valid_mask):
                     extracted_sample_ids = extracted_sample_ids[valid_mask]
@@ -765,10 +804,13 @@ class DataManager:
 
                 # 1. ID Column Extraction (Never feed ID into training features!)
                 id_col_name = None
+                extra_id_cols = []
                 for col_name, c_cfg in col_configs.items():
                     if c_cfg.get("role") == "id" and col_name in df.columns:
-                        id_col_name = col_name
-                        break
+                        if id_col_name is None:
+                            id_col_name = col_name
+                        else:
+                            extra_id_cols.append(col_name)
 
                 if id_col_name is None:
                     for col in df.columns:
@@ -815,6 +857,8 @@ class DataManager:
                         parsed_exclude = list(exclude_cols)
 
                 ignore_cols = set(str(c) for c in parsed_exclude)
+                for col_name in extra_id_cols:
+                    ignore_cols.add(str(col_name))
                 for col_name, c_cfg in col_configs.items():
                     if c_cfg.get("role") == "ignore":
                         ignore_cols.add(str(col_name))
@@ -822,6 +866,35 @@ class DataManager:
                 cols_to_drop = [c for c in ignore_cols if c in df.columns]
                 if cols_to_drop:
                     df = df.drop(columns=cols_to_drop)
+
+                # If missing_strategy == "drop", drop rows with NaN in active input columns uniformly across df, sample_ids, out_series, and df_full_for_extra
+                if missing_strategy == "drop" and len(df) > 0 and len(df.columns) > 0:
+                    seq_col_names_all = {c for g in seq_groups for c in g.get("columns", []) if c in df.columns}
+                    numeric_check_cols = []
+                    for col in df.columns:
+                        c_cfg = col_configs.get(col, {})
+                        c_type = c_cfg.get("type")
+                        if col in seq_col_names_all or c_type in ("numeric", "sequence"):
+                            numeric_check_cols.append(col)
+                        elif not c_type:
+                            s_test = pd.to_numeric(df[col].astype(str).str.replace(",", "."), errors="coerce")
+                            if float(s_test.notna().mean()) >= 0.8:
+                                numeric_check_cols.append(col)
+                    if numeric_check_cols:
+                        valid_mask_np = np.ones(len(df), dtype=bool)
+                        for col in numeric_check_cols:
+                            col_s = df[col]
+                            if not pd.api.types.is_numeric_dtype(col_s):
+                                col_s = col_s.astype(str).str.replace(",", ".").str.strip()
+                            vals_num = pd.to_numeric(col_s, errors="coerce").to_numpy()
+                            valid_mask_np &= np.isfinite(vals_num)
+                        if not valid_mask_np.all():
+                            df = df.iloc[valid_mask_np].reset_index(drop=True)
+                            df_full_for_extra = df_full_for_extra.iloc[valid_mask_np].reset_index(drop=True)
+                            sample_ids = sample_ids[valid_mask_np]
+                            if out_series is not None:
+                                out_series = out_series.iloc[valid_mask_np].reset_index(drop=True)
+                            num_rows = len(df)
 
                 # 4. Sequential / 1D-Signal Inputs
                 stack_mode = (parsed_schema_config.get("sequence_stack_mode") or "multichannel").lower()
