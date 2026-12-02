@@ -10,7 +10,7 @@ class TrainingConfig(BaseModel):
     learning_rate: float = Field(default=0.001, gt=0.0)
     optimizer: str = Field(default="adam")  # adam, sgd, rmsprop, adamw
     loss: Optional[str] = None  # auto-detected if None
-    metrics: List[str] = Field(default_factory=lambda: ["accuracy"])
+    metrics: Optional[List[str]] = Field(default=None)
     val_split: float = Field(default=0.2, ge=0.0, le=0.5)
     shuffle: bool = Field(default=True)
     early_stopping: bool = Field(default=True)
@@ -32,6 +32,9 @@ class TrainingJobStatus(BaseModel):
     status: str  # pending, running, completed, stopped, failed
     current_epoch: int = 0
     total_epochs: int = 0
+    current_batch: int = 0
+    total_batches: Optional[int] = None
+    live_loss: Optional[float] = None
     history: Dict[str, List[float]] = Field(default_factory=dict)
     elapsed_seconds: float = 0.0
     error: Optional[str] = None

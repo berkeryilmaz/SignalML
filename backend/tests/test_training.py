@@ -661,3 +661,361 @@ def test_separate_datasets_per_input_and_output_training(tmp_path):
     assert len(job.history["loss"]) == 3
 
 
+def test_lstm_autoencoder_training_loss_and_accuracy(tmp_path):
+    """
+    Builds a genuine 3D LSTM Autoencoder directly with Keras layers, saves it,
+    trains via TrainingService.start_training with val_split=0.25, and verifies
+    decreasing MSE loss, bounded R^2 accuracy > 0.0, and intra-epoch progress fields.
+    """
+    import keras
+    from keras import layers
+
+    keras.utils.set_random_seed(42)
+    np.random.seed(42)
+
+    n_samples, seq_len = 32, 32
+    t = np.linspace(0, 2 * np.pi, seq_len, dtype=np.float32)
+    X = np.zeros((n_samples, seq_len), dtype=np.float32)
+    y_labels = np.zeros(n_samples, dtype=np.int32)
+    for i in range(n_samples):
+        if i % 2 == 0:
+            X[i] = 1.0 + 0.8 * np.sin(t)
+            y_labels[i] = 0
+        else:
+            X[i] = -1.0 + 0.8 * np.cos(t)
+            y_labels[i] = 1
+
+    csv_path = tmp_path / "lstm_ae_signals.csv"
+    df = pd.DataFrame(X)
+    df["label"] = y_labels
+    df.to_csv(csv_path, index=False)
+
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+    ds_record = DataManager.register_dataset(
+        project_id=proj_id,
+        name="LSTM AE Synthetic Signals",
+        source_path=csv_path,
+        has_header=True,
+        label_col="label",
+    )
+
+    inp = keras.Input(shape=(32, 1), name="signal_input")
+    x = layers.LSTM(16, return_sequences=True, name="enc_lstm_1")(inp)
+    x = layers.LSTM(8, name="enc_lstm_2")(x)
+    x = layers.RepeatVector(32, name="repeat_vec")(x)
+    x = layers.LSTM(8, return_sequences=True, name="dec_lstm_1")(x)
+    x = layers.LSTM(16, return_sequences=True, name="dec_lstm_2")(x)
+    out = layers.TimeDistributed(layers.Dense(1, activation="linear"), name="recon_out")(x)
+    lstm_ae = keras.Model(inputs=inp, outputs=out, name="LSTM_Autoencoder")
+    # Deliberately compile with wrong metrics=['accuracy'] and low lr to confirm TrainingService recompiles properly
+    lstm_ae.compile(optimizer=keras.optimizers.Adam(learning_rate=1e-5), loss="mse", metrics=["accuracy"])
+
+    model_dir = tmp_path / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    model_path = model_dir / "lstm_ae.keras"
+    lstm_ae.save(str(model_path))
+
+    model_id = "lstm-ae-test-model-01"
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO models (
+                id, project_id, name, task_type, graph_json, summary_json,
+                weights_path, trainable_params, non_trainable_params, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            """,
+            (model_id, proj_id, "LSTM Autoencoder", "reconstruction", "{}", "{}", str(model_path), int(lstm_ae.count_params()), 0),
+        )
+        conn.commit()
+
+    job = TrainingService.start_training(
+        project_id=proj_id,
+        model_id=model_id,
+        dataset_id=ds_record["id"],
+        config={
+            "epochs": 4,
+            "batch_size": 8,
+            "learning_rate": 0.02,
+            "optimizer": "adam",
+            "val_split": 0.25,
+            "shuffle": True,
+            "early_stopping": False,
+        },
+    )
+    if job.thread is not None:
+        job.thread.join(timeout=60.0)
+
+    assert job.status == "completed", f"LSTM-AE training failed: {job.error_message}"
+    assert len(job.history["loss"]) == 4
+    assert len(job.history["val_loss"]) == 4
+    assert len(job.history["accuracy"]) == 4
+    assert len(job.history["val_accuracy"]) == 4
+    assert job.history["loss"][-1] < job.history["loss"][0]
+    assert max(job.history["accuracy"]) > 0.0
+    assert all(0.0 <= a <= 1.0 for a in job.history["accuracy"])
+    assert all(0.0 <= a <= 1.0 for a in job.history["val_accuracy"])
+
+    # Verify intra-epoch progress fields are populated and serialized
+    status_dict = job.to_dict()
+    assert status_dict["current_batch"] > 0
+    assert status_dict["total_batches"] == 3
+    assert status_dict["live_loss"] is not None
+    assert job.evaluation is not None
+    assert "mse" in job.evaluation and "r2" in job.evaluation
+
+
+def test_training_with_zero_val_split(tmp_path):
+    """Verifies val_split=0.0 completes without UnboundLocalError and populates loss & accuracy."""
+    np.random.seed(42)
+    X = (np.linspace(0.0, 2.0, 16, dtype=np.float32)[None, :] + np.random.randn(20, 16).astype(np.float32) * 0.2)
+    y_labels = np.array([i % 2 for i in range(20)], dtype=np.int32)
+
+    csv_path = tmp_path / "zero_val_split.csv"
+    df = pd.DataFrame(X)
+    df["label"] = y_labels
+    df.to_csv(csv_path, index=False)
+
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+    ds_record = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Zero Val Split Dataset",
+        source_path=csv_path,
+        has_header=True,
+        label_col="label",
+    )
+
+    graph = {
+        "nodes": [
+            {"id": "1", "type": "input", "properties": {"shape": "16"}},
+            {"id": "2", "type": "dense", "properties": {"units": 8, "activation": "relu"}},
+            {"id": "3", "type": "dense", "properties": {"units": 16, "activation": "linear"}},
+        ],
+        "links": [
+            ["l1", "1", 0, "2", 0],
+            ["l2", "2", 0, "3", 0],
+        ],
+    }
+    model, summary = KerasModelBuilder.build_model(graph)
+    compiled = KerasModelBuilder.compile_model(model, optimizer="adam", learning_rate=0.02, loss="mse")
+
+    model_path = tmp_path / "zero_val_ae.keras"
+    compiled.save(str(model_path))
+
+    model_id = "zero-val-split-model-01"
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO models (
+                id, project_id, name, task_type, graph_json, summary_json,
+                weights_path, trainable_params, non_trainable_params, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            """,
+            (model_id, proj_id, "Zero Val AE", "reconstruction", json.dumps(graph), json.dumps(summary), str(model_path), summary["trainable_params"], 0),
+        )
+        conn.commit()
+
+    # Also verify prepare_model_inputs targets X (shape (20, 16)) rather than ds_labels for 2D reconstruction
+    prep = TrainingService.prepare_model_inputs(model, ds_record["id"], model_record={"task_type": "reconstruction"})
+    assert prep.y.shape == (20, 16)
+
+    job = TrainingService.start_training(
+        project_id=proj_id,
+        model_id=model_id,
+        dataset_id=ds_record["id"],
+        config={
+            "epochs": 4,
+            "batch_size": 8,
+            "learning_rate": 0.02,
+            "val_split": 0.0,
+            "early_stopping": False,
+        },
+    )
+    if job.thread is not None:
+        job.thread.join(timeout=30.0)
+
+    assert job.status == "completed", f"Zero val_split training failed: {job.error_message}"
+    assert "loss" in job.history and len(job.history["loss"]) == 4
+    assert "accuracy" in job.history and len(job.history["accuracy"]) == 4
+    assert all(0.0 <= a <= 1.0 for a in job.history["accuracy"])
+
+
+def test_reconstruction_training_with_frozen_layers_keeps_r2_accuracy(tmp_path):
+    """Verifies frozen layers / recompilation never overwrites R^2 reconstruction accuracy with 0.0."""
+    import keras
+    from keras import layers
+
+    keras.utils.set_random_seed(42)
+    np.random.seed(42)
+
+    n_samples, seq_len = 24, 16
+    t = np.linspace(0, 2 * np.pi, seq_len, dtype=np.float32)
+    X = np.array([1.5 * np.sin(t) + (0.5 if i % 2 == 0 else -0.5) for i in range(n_samples)], dtype=np.float32)
+
+    csv_path = tmp_path / "frozen_recon.csv"
+    pd.DataFrame(X).to_csv(csv_path, index=False)
+
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+    ds_record = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Frozen Recon Dataset",
+        source_path=csv_path,
+        has_header=True,
+    )
+
+    inp = keras.Input(shape=(seq_len, 1), name="sig_in")
+    x = layers.Conv1D(4, 3, padding="same", activation="relu", name="frozen_conv")(inp)
+    out = layers.TimeDistributed(layers.Dense(1, activation="linear"), name="trainable_head")(x)
+    model = keras.Model(inputs=inp, outputs=out, name="FrozenReconModel")
+    # Save with classification accuracy metric to ensure recompilation strips it
+    model.compile(optimizer="adam", loss="mse", metrics=["accuracy"])
+
+    frozen_weights_before = [w.copy() for w in model.get_layer("frozen_conv").get_weights()]
+    head_weights_before = [w.copy() for w in model.get_layer("trainable_head").get_weights()]
+
+    model_path = tmp_path / "frozen_recon.keras"
+    model.save(str(model_path))
+
+    model_id = "frozen-recon-model-01"
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO models (
+                id, project_id, name, task_type, graph_json, summary_json,
+                weights_path, trainable_params, non_trainable_params, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            """,
+            (model_id, proj_id, "Frozen Recon AE", "reconstruction", "{}", "{}", str(model_path), int(model.count_params()), 0),
+        )
+        conn.commit()
+
+    job = TrainingService.start_training(
+        project_id=proj_id,
+        model_id=model_id,
+        dataset_id=ds_record["id"],
+        config={
+            "epochs": 5,
+            "batch_size": 8,
+            "learning_rate": 0.05,
+            "optimizer": "adam",
+            "metrics": ["accuracy"],
+            "val_split": 0.25,
+            "frozen_layers": ["frozen_conv"],
+            "early_stopping": False,
+        },
+    )
+    if job.thread is not None:
+        job.thread.join(timeout=30.0)
+
+    assert job.status == "completed", f"Frozen recon training failed: {job.error_message}"
+    assert len(job.history["loss"]) == 5
+    assert len(job.history["accuracy"]) == 5
+    assert len(job.history["val_accuracy"]) == 5
+    assert max(job.history["accuracy"]) > 0.0
+    assert job.history["accuracy"][-1] > 0.0
+
+    reloaded = keras.models.load_model(str(model_path))
+    frozen_weights_after = reloaded.get_layer("frozen_conv").get_weights()
+    head_weights_after = reloaded.get_layer("trainable_head").get_weights()
+    for wb, wa in zip(frozen_weights_before, frozen_weights_after):
+        assert np.allclose(wb, wa), "Frozen layer weights must remain unchanged"
+    assert not all(np.allclose(wb, wa) for wb, wa in zip(head_weights_before, head_weights_after)), "Trainable layer weights must update"
+
+
+def test_training_config_defaults_and_custom_layer_loading(tmp_path):
+    """Verifies TrainingConfig.metrics defaults to None and custom_layer models load in training & predict_csv."""
+    from app.schemas.training import TrainingConfig
+
+    cfg = TrainingConfig(model_id="m1", dataset_id="d1")
+    assert cfg.metrics is None
+
+    custom_code = '''
+import keras
+from keras import layers
+
+class ScaleShiftSignalLayer(layers.Layer):
+    def __init__(self, factor=1.5, **kwargs):
+        super().__init__(**kwargs)
+        self.factor = float(factor)
+
+    def build(self, input_shape):
+        self.bias = self.add_weight(shape=(int(input_shape[-1]),), initializer="zeros", trainable=True, name="bias")
+        super().build(input_shape)
+
+    def call(self, inputs):
+        return inputs * self.factor + self.bias
+
+    def compute_output_shape(self, input_shape):
+        return input_shape
+
+    def get_config(self):
+        cfg = super().get_config()
+        cfg.update({"factor": self.factor})
+        return cfg
+'''
+    graph = {
+        "nodes": [
+            {"id": "1", "type": "input", "properties": {"shape": "8"}},
+            {"id": "2", "type": "custom_layer", "properties": {"class_name": "ScaleShiftSignalLayer", "factor": 2.0, "code": custom_code}},
+            {"id": "3", "type": "dense", "properties": {"units": 8, "activation": "linear"}},
+        ],
+        "links": [
+            ["l1", "1", 0, "2", 0],
+            ["l2", "2", 0, "3", 0],
+        ],
+    }
+
+    np.random.seed(42)
+    X = np.random.randn(16, 8).astype(np.float32)
+    csv_path = tmp_path / "custom_layer_ds.csv"
+    pd.DataFrame(X).to_csv(csv_path, index=False)
+
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+    ds_record = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Custom Layer DS",
+        source_path=csv_path,
+        has_header=True,
+    )
+
+    model, summary = KerasModelBuilder.build_model(graph)
+    compiled = KerasModelBuilder.compile_model(model, optimizer="adam", learning_rate=0.01, loss="mse")
+    model_path = tmp_path / "custom_layer_model.keras"
+    compiled.save(str(model_path))
+
+    model_id = "custom-layer-model-01"
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO models (
+                id, project_id, name, task_type, graph_json, summary_json,
+                weights_path, trainable_params, non_trainable_params, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+            """,
+            (model_id, proj_id, "Custom Layer AE", "reconstruction", json.dumps(graph), json.dumps(summary), str(model_path), summary["trainable_params"], 0),
+        )
+        conn.commit()
+
+    job = TrainingService.start_training(
+        project_id=proj_id,
+        model_id=model_id,
+        dataset_id=ds_record["id"],
+        config={"epochs": 2, "batch_size": 8, "learning_rate": 0.01, "val_split": 0.25},
+    )
+    if job.thread is not None:
+        job.thread.join(timeout=30.0)
+
+    assert job.status == "completed", f"Custom layer training failed: {job.error_message}"
+    assert len(job.history["loss"]) == 2
+    assert len(job.history["accuracy"]) == 2
+
+    client = TestClient(app)
+    csv_resp = client.get(f"/api/training/predict_csv/{model_id}/{ds_record['id']}")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+
+
+
