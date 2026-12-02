@@ -13,12 +13,13 @@ class DatasetCreateConfig(BaseModel):
     schema_config: Optional[Union[str, Dict[str, Any]]] = None
     missing_strategy: Optional[str] = "zero"
     split_config: Optional[Dict[str, Any]] = None
+    column_splits: Optional[Union[str, List[Dict[str, Any]]]] = None
 
 
 class ColumnSchemaItem(BaseModel):
     name: str
     inferred_type: str = "numeric"  # numeric | categorical | sequence
-    inferred_role: str = "input"    # id | input | output | ignore
+    inferred_role: str = "input"    # id | input | output | ignore | export_only
     unique_count: int = 0
     sample_values: List[Any] = []
 
@@ -68,6 +69,7 @@ class DatasetPreview(BaseModel):
     has_labels: Optional[bool] = None
     schema_config: Optional[Dict[str, Any]] = None
     sample_waveforms: Optional[List[Dict[str, Any]]] = None
+    export_only_columns: Optional[List[str]] = None
 
 
 class RawPreviewRequest(BaseModel):
@@ -80,6 +82,7 @@ class RawPreviewRequest(BaseModel):
     exclude_cols: Optional[List[str]] = None
     label_col: Optional[str] = None
     transpose: bool = False
+    column_splits: Optional[List[Dict[str, Any]]] = None
 
 
 class DataFolderItem(BaseModel):

@@ -85,6 +85,175 @@ class DataManager:
         return [str(c).strip() for c in exclude_cols if str(c).strip()]
 
     @staticmethod
+    def _parse_column_splits(
+        column_splits: Optional[Union[str, List[Dict[str, Any]]]]
+    ) -> List[Dict[str, Any]]:
+        """Parses column_splits from JSON string or list of rule dicts."""
+        if column_splits is None:
+            return []
+        if isinstance(column_splits, str):
+            s = column_splits.strip()
+            if not s:
+                return []
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [r for r in parsed if isinstance(r, dict)]
+                if isinstance(parsed, dict):
+                    return [parsed]
+            except Exception:
+                return []
+            return []
+        if isinstance(column_splits, list):
+            return [r for r in column_splits if isinstance(r, dict)]
+        if isinstance(column_splits, dict):
+            return [column_splits]
+        return []
+
+    @staticmethod
+    def _resolve_column_splits_aliases(
+        column_splits: List[Dict[str, Any]],
+        alias_map: Dict[str, str]
+    ) -> List[Dict[str, Any]]:
+        """Resolves source_col names in split rules through alias_map (e.g. '0' <-> 'sample_0')."""
+        if not column_splits:
+            return []
+        resolved: List[Dict[str, Any]] = []
+        for rule in column_splits:
+            r_copy = dict(rule)
+            src = r_copy.get("source_col")
+            if src is not None:
+                src_str = str(src)
+                r_copy["source_col"] = alias_map.get(src_str, src_str)
+            resolved.append(r_copy)
+        return resolved
+
+    @staticmethod
+    def apply_column_splits(
+        df: pd.DataFrame,
+        column_splits: Optional[Union[str, List[Dict[str, Any]]]]
+    ) -> Tuple[pd.DataFrame, List[str], List[str]]:
+        """
+        Splits delimited text columns into multiple new columns while strictly preserving
+        row index and length. Returns (updated_df, created_col_names, export_only_created_cols).
+        """
+        rules = DataManager._parse_column_splits(column_splits)
+        updated_df = df.copy()
+        if not rules:
+            return updated_df, [], []
+
+        created_col_names: List[str] = []
+        export_only_created_cols: List[str] = []
+        num_rx = re.compile(r"-?\d+(?:\.\d+)?")
+
+        for rule in rules:
+            raw_source = rule.get("source_col")
+            if raw_source is None:
+                continue
+            source_col = str(raw_source)
+            if source_col not in updated_df.columns:
+                continue
+
+            raw_targets = rule.get("targets")
+            targets: List[Dict[str, Any]] = []
+            if isinstance(raw_targets, list) and raw_targets:
+                for t in raw_targets:
+                    if isinstance(t, dict):
+                        targets.append(t)
+                    elif t is not None:
+                        targets.append({"name": str(t)})
+            elif isinstance(rule.get("new_columns"), list) and rule.get("new_columns"):
+                for nc in rule["new_columns"]:
+                    if isinstance(nc, dict):
+                        targets.append(nc)
+                    elif nc is not None:
+                        targets.append({"name": str(nc)})
+
+            if not targets:
+                continue
+
+            raw_delim = rule.get("delimiter", "_")
+            delimiter = "_" if raw_delim is None else str(raw_delim)
+            use_regex = bool(rule.get("use_regex", False))
+            keep_source = bool(rule.get("keep_source", True))
+            export_only = bool(rule.get("export_only", True))
+
+            compiled_rx = None
+            if use_regex and delimiter != "":
+                try:
+                    compiled_rx = re.compile(delimiter)
+                except re.error as exc:
+                    raise ValueError(f"Invalid split regex '{delimiter}': {exc}") from exc
+
+            per_target_values: List[List[str]] = [[] for _ in targets]
+            for val in updated_df[source_col].tolist():
+                if val is None or pd.isna(val):
+                    for idx in range(len(targets)):
+                        per_target_values[idx].append("")
+                    continue
+
+                text = str(val).strip()
+                if compiled_rx is not None:
+                    parts = compiled_rx.split(text)
+                elif delimiter != "":
+                    parts = text.split(delimiter)
+                else:
+                    parts = [text]
+
+                for idx, t_cfg in enumerate(targets):
+                    part_val = parts[idx].strip() if idx < len(parts) else ""
+                    strip_prefix = str(t_cfg.get("strip_prefix") or "")
+                    if strip_prefix and part_val.startswith(strip_prefix):
+                        part_val = part_val[len(strip_prefix):].strip()
+                    strip_suffix = str(t_cfg.get("strip_suffix") or "")
+                    if strip_suffix and part_val.endswith(strip_suffix):
+                        part_val = part_val[:len(part_val) - len(strip_suffix)].strip()
+                    if t_cfg.get("extract_number"):
+                        match = num_rx.search(part_val)
+                        part_val = match.group(0) if match else ""
+                    per_target_values[idx].append(part_val)
+
+            col_list = [str(c) for c in updated_df.columns]
+            insert_pos = col_list.index(source_col) + 1 if source_col in col_list else len(col_list)
+            existing_cols = set(col_list)
+            replaced_source_in_place = False
+
+            for idx, t_cfg in enumerate(targets):
+                base_name = str(t_cfg.get("name") or "").strip()
+                if not base_name:
+                    continue
+
+                target_name = base_name
+                if target_name == source_col and not keep_source and not replaced_source_in_place:
+                    updated_df[source_col] = pd.Series(
+                        per_target_values[idx], index=updated_df.index, dtype=object
+                    )
+                    replaced_source_in_place = True
+                else:
+                    if target_name in existing_cols:
+                        suffix_k = 1
+                        while f"{target_name}_{suffix_k}" in existing_cols:
+                            suffix_k += 1
+                        target_name = f"{target_name}_{suffix_k}"
+                    existing_cols.add(target_name)
+                    col_series = pd.Series(
+                        per_target_values[idx], index=updated_df.index, dtype=object
+                    )
+                    pos = min(insert_pos, len(updated_df.columns))
+                    updated_df.insert(pos, target_name, col_series)
+                    insert_pos += 1
+
+                if target_name not in created_col_names:
+                    created_col_names.append(target_name)
+                if export_only and target_name not in export_only_created_cols:
+                    export_only_created_cols.append(target_name)
+
+            if not keep_source and not replaced_source_in_place and source_col in updated_df.columns:
+                updated_df = updated_df.drop(columns=[source_col])
+
+        return updated_df, created_col_names, export_only_created_cols
+
+    @staticmethod
     def _read_bin_array(file_path: Path) -> Tuple[np.ndarray, Optional[np.ndarray], List[str]]:
         """Reads a flat float32 .bin signal file or raises a clear error on invalid layout."""
         file_size = file_path.stat().st_size
@@ -541,6 +710,29 @@ class DataManager:
         df = DataManager._read_tabular_dataframe(
             file_path, delimiter=delimiter, has_header=has_header, encoding=encoding
         )
+        return DataManager._process_tabular_df_to_raw(
+            df,
+            has_header=has_header,
+            label_col=label_col,
+            exclude_cols=exclude_cols,
+            transpose=transpose,
+            missing_strategy=missing_strategy,
+            return_row_mask=return_row_mask
+        )
+
+    @staticmethod
+    def _process_tabular_df_to_raw(
+        df: pd.DataFrame,
+        has_header: bool = False,
+        label_col: Optional[str] = None,
+        exclude_cols: Optional[Union[List[str], str]] = None,
+        transpose: bool = False,
+        missing_strategy: Optional[str] = "zero",
+        return_row_mask: bool = False
+    ):
+        """Converts an already-loaded tabular DataFrame into numeric raw arrays with optional row mask."""
+        df = df.copy()
+        df.columns = [str(c) for c in df.columns]
 
         labels = None
         # Handle label column extraction if specified
@@ -650,7 +842,8 @@ class DataManager:
         transpose: bool = False,
         schema_config: Optional[Union[str, Dict[str, Any]]] = None,
         missing_strategy: Optional[str] = "zero",
-        split_config: Optional[Union[str, Dict[str, Any]]] = None
+        split_config: Optional[Union[str, Dict[str, Any]]] = None,
+        column_splits: Optional[Union[str, List[Dict[str, Any]]]] = None
     ) -> Dict[str, Any]:
         """
         Parses source data, saves it persistently in storage/datasets, computes metadata,
@@ -666,6 +859,10 @@ class DataManager:
                     parsed_schema_config = None
             elif isinstance(schema_config, dict):
                 parsed_schema_config = schema_config
+
+        parsed_column_splits = DataManager._parse_column_splits(column_splits)
+        if not parsed_column_splits and isinstance(parsed_schema_config, dict):
+            parsed_column_splits = DataManager._parse_column_splits(parsed_schema_config.get("column_splits"))
 
         parsed_split_config = None
         if split_config:
@@ -695,57 +892,87 @@ class DataManager:
         effective_label_col = label_col
 
         if parsed_schema_config is None:
-            # Backward-compatible loading: first inspect tabular file for ID and extra columns if has_header
+            # Backward-compatible loading: first inspect tabular file for ID, split columns, and extra columns
             extracted_sample_ids = None
             extra_columns_dict: Dict[str, List[str]] = {}
+            export_only_cols: List[str] = []
             auto_exclude_for_raw = DataManager._parse_exclude_cols(exclude_cols)
+            df_loaded_a: Optional[pd.DataFrame] = None
 
             ext_check = source_path.suffix.lower()
-            if ext_check not in (".npy", ".npz", ".bin") and not transpose and (has_header or ext_check in (".json", ".jsonl")):
+            if ext_check not in (".npy", ".npz", ".bin") and not transpose and (has_header or ext_check in (".json", ".jsonl") or parsed_column_splits):
                 try:
-                    if ext_check in (".json", ".jsonl"):
-                        df_head = DataManager._read_json_dataframe(source_path, encoding=encoding)
-                    else:
-                        df_head = DataManager._read_delimited_dataframe(
-                            source_path, delimiter=delimiter, has_header=True, encoding=encoding
-                        )
+                    df_head = DataManager._read_tabular_dataframe(
+                        source_path, delimiter=delimiter, has_header=has_header, encoding=encoding
+                    )
+                    if parsed_column_splits:
+                        pre_cols_a = [str(c) for c in df_head.columns]
+                        alias_a: Dict[str, str] = {c: c for c in pre_cols_a}
+                        if not has_header:
+                            for idx_c, actual_c in enumerate(pre_cols_a):
+                                alias_a[f"sample_{idx_c}"] = actual_c
+                        resolved_a = DataManager._resolve_column_splits_aliases(parsed_column_splits, alias_a)
+                        df_head, _, export_only_cols = DataManager.apply_column_splits(df_head, resolved_a)
+
+                    df_loaded_a = df_head
+                    export_only_a_set = set(export_only_cols)
                     seq_groups_detected = DataManager.detect_sequence_groups(list(df_head.columns))
                     seq_col_set = {c for g in seq_groups_detected for c in g.get("columns", [])}
                     id_col_cand = None
                     for col in df_head.columns:
-                        if col.lower().strip() in ("id", "_id", "input_id", "input id", "uid", "sample_id", "sampleid", "patient_id", "record_id", "signal_id"):
+                        if col in export_only_a_set:
+                            continue
+                        if str(col).lower().strip() in ("id", "_id", "input_id", "input id", "uid", "sample_id", "sampleid", "patient_id", "record_id", "signal_id"):
                             id_col_cand = col
                             break
                     if id_col_cand and id_col_cand in df_head.columns and len(df_head.columns) > 1:
                         extracted_sample_ids = np.array([str(v) for v in df_head[id_col_cand].tolist()], dtype=str)
                         if id_col_cand not in auto_exclude_for_raw and id_col_cand != label_col:
                             auto_exclude_for_raw.append(id_col_cand)
+                    for eo_col in export_only_cols:
+                        if eo_col in df_head.columns and eo_col != label_col and eo_col not in auto_exclude_for_raw:
+                            auto_exclude_for_raw.append(eo_col)
                     for col in df_head.columns:
                         if col == id_col_cand:
                             continue
                         is_non_numeric_meta = False
-                        if col != label_col and not pd.api.types.is_numeric_dtype(df_head[col]):
+                        if col != label_col and col not in export_only_a_set and not pd.api.types.is_numeric_dtype(df_head[col]):
                             non_null_s = df_head[col].dropna()
                             if len(non_null_s) > 0 and DataManager._to_numeric_with_comma_decimal(non_null_s).isna().all():
                                 is_non_numeric_meta = True
                                 if col not in auto_exclude_for_raw and len(df_head.columns) - len(auto_exclude_for_raw) > 1:
                                     auto_exclude_for_raw.append(col)
-                        if (seq_col_set and col not in seq_col_set) or (col in auto_exclude_for_raw) or is_non_numeric_meta:
+                        if (col in export_only_a_set) or (seq_col_set and col not in seq_col_set) or (col in auto_exclude_for_raw) or is_non_numeric_meta:
                             extra_columns_dict[col] = ["" if pd.isna(v) else str(v) for v in df_head[col].tolist()]
+                except ValueError:
+                    if parsed_column_splits:
+                        raise
                 except Exception:
-                    pass
+                    if parsed_column_splits:
+                        raise
 
-            data, labels, cols, kept_indices = DataManager.load_raw_data(
-                source_path,
-                delimiter=delimiter,
-                has_header=has_header,
-                encoding=encoding,
-                label_col=label_col,
-                exclude_cols=auto_exclude_for_raw if auto_exclude_for_raw else exclude_cols,
-                transpose=transpose,
-                missing_strategy=missing_strategy,
-                return_row_mask=True
-            )
+            if df_loaded_a is not None:
+                data, labels, cols, kept_indices = DataManager._process_tabular_df_to_raw(
+                    df_loaded_a,
+                    has_header=has_header,
+                    label_col=label_col,
+                    exclude_cols=auto_exclude_for_raw if auto_exclude_for_raw else exclude_cols,
+                    transpose=transpose,
+                    missing_strategy=missing_strategy,
+                    return_row_mask=True
+                )
+            else:
+                data, labels, cols, kept_indices = DataManager.load_raw_data(
+                    source_path,
+                    delimiter=delimiter,
+                    has_header=has_header,
+                    encoding=encoding,
+                    label_col=label_col,
+                    exclude_cols=auto_exclude_for_raw if auto_exclude_for_raw else exclude_cols,
+                    transpose=transpose,
+                    missing_strategy=missing_strategy,
+                    return_row_mask=True
+                )
 
             # Align extracted_sample_ids and extra_columns_dict to the exact rows kept by load_raw_data
             if kept_indices is not None and not transpose:
@@ -790,7 +1017,8 @@ class DataManager:
 
             save_dict = {
                 "data": data,
-                "sample_ids": sample_ids
+                "sample_ids": sample_ids,
+                "export_only_columns_json": np.array(json.dumps(export_only_cols))
             }
             if extra_columns_dict:
                 save_dict["extra_columns_json"] = np.array(json.dumps(extra_columns_dict))
@@ -824,6 +1052,8 @@ class DataManager:
                 "columns": cols,
                 "excluded_columns": parsed_excluded,
                 "extra_columns": list(extra_columns_dict.keys()),
+                "export_only_columns": export_only_cols,
+                "column_splits": parsed_column_splits or [],
                 "missing_values": missing_count,
                 "missing_strategy": missing_strategy or "zero",
                 "has_labels": labels is not None,
@@ -839,6 +1069,7 @@ class DataManager:
         else:
             # Multi-Modal Automated Preprocessing pipeline
             ext = source_path.suffix.lower()
+            export_only_cols: List[str] = []
             if ext in (".npy", ".npz", ".bin"):
                 data, labels, cols = DataManager.load_raw_data(
                     source_path,
@@ -896,16 +1127,21 @@ class DataManager:
                     df = df.reset_index(drop=True)
                     is_array_like_cols = True
 
+                pre_cols = [str(c) for c in df.columns]
+                pre_alias_map: Dict[str, str] = {c: c for c in pre_cols}
+                if is_array_like_cols:
+                    for i, actual_col in enumerate(pre_cols):
+                        pre_alias_map[str(i)] = actual_col
+                resolved_splits = DataManager._resolve_column_splits_aliases(parsed_column_splits, pre_alias_map)
+                df, split_created_cols, export_only_created_cols = DataManager.apply_column_splits(df, resolved_splits)
+
                 num_rows = len(df)
                 raw_columns = list(df.columns)
                 df_full_for_extra = df.copy()
                 extra_columns_dict: Dict[str, List[str]] = {}
 
                 # Build column alias map so headerless/transposed references ("0" or "sample_0") both resolve cleanly
-                col_alias_map: Dict[str, str] = {c: c for c in raw_columns}
-                if is_array_like_cols:
-                    for i, actual_col in enumerate(raw_columns):
-                        col_alias_map[str(i)] = actual_col
+                col_alias_map: Dict[str, str] = {**pre_alias_map, **{c: c for c in raw_columns}}
                 orig_index_map: Dict[str, str] = {str(i): actual_col for i, actual_col in enumerate(raw_columns)}
 
                 raw_col_configs = parsed_schema_config.get("columns", {})
@@ -915,6 +1151,17 @@ class DataManager:
                 for k, cfg in raw_col_configs.items():
                     resolved_k = col_alias_map.get(str(k), str(k))
                     col_configs[resolved_k] = cfg
+
+                # Collect ordered export_only columns (auto from splits unless overridden, plus explicit role="export_only")
+                export_only_set = set()
+                for eo_c in export_only_created_cols:
+                    eo_cfg = col_configs.get(eo_c, {})
+                    if not isinstance(eo_cfg, dict) or not eo_cfg.get("role") or eo_cfg.get("role") == "export_only":
+                        export_only_set.add(eo_c)
+                for col_name, c_cfg in col_configs.items():
+                    if isinstance(c_cfg, dict) and c_cfg.get("role") == "export_only" and col_name in raw_columns:
+                        export_only_set.add(col_name)
+                export_only_cols = [c for c in raw_columns if c in export_only_set]
 
                 raw_seq_groups = parsed_schema_config.get("sequence_groups", [])
                 seq_groups: List[Dict[str, Any]] = []
@@ -946,6 +1193,11 @@ class DataManager:
 
                 if id_col_name is None:
                     for col in df.columns:
+                        if col in export_only_set:
+                            continue
+                        col_role = (col_configs.get(col) or {}).get("role") if isinstance(col_configs.get(col), dict) else None
+                        if col_role in ("ignore", "output", "export_only"):
+                            continue
                         c_low = str(col).lower().strip()
                         if c_low in ("id", "_id", "input_id", "input id", "uid", "sample_id", "sampleid", "patient_id", "record_id", "signal_id"):
                             id_col_name = col
@@ -983,19 +1235,21 @@ class DataManager:
                     if not effective_label_col:
                         effective_label_col = out_col_name
 
-                # 3. Excluded / Ignored Columns
+                # 3. Excluded / Ignored / Export-Only Columns
                 parsed_exclude = [col_alias_map.get(c, c) for c in DataManager._parse_exclude_cols(exclude_cols)]
 
                 ignore_cols = set(str(c) for c in parsed_exclude)
                 for col_name in extra_id_cols:
                     ignore_cols.add(str(col_name))
                 for col_name, c_cfg in col_configs.items():
-                    if c_cfg.get("role") == "ignore":
+                    if isinstance(c_cfg, dict) and c_cfg.get("role") == "ignore":
                         ignore_cols.add(str(col_name))
 
-                cols_to_drop = [c for c in ignore_cols if c in df.columns]
-                if cols_to_drop:
-                    df = df.drop(columns=cols_to_drop)
+                cols_to_drop = [c for c in ignore_cols if c in df.columns and c not in export_only_set]
+                export_only_to_drop = [c for c in export_only_cols if c in df.columns]
+                all_non_ml_drop = list(dict.fromkeys(cols_to_drop + export_only_to_drop))
+                if all_non_ml_drop:
+                    df = df.drop(columns=all_non_ml_drop)
 
                 # If missing_strategy == "drop", drop rows with NaN in active input columns uniformly across df, sample_ids, out_series, and df_full_for_extra
                 if missing_strategy == "drop" and len(df) > 0 and len(df.columns) > 0:
@@ -1289,7 +1543,7 @@ class DataManager:
 
                 cols = raw_columns
 
-                # Collect non-sequence extra columns from the main table (e.g., Source, excluded/ignored columns, metadata, target)
+                # Collect non-sequence & export_only extra columns from the main table (e.g., Source, split metadata, excluded/ignored columns, target)
                 seq_used_set = set(pipeline_state.get("sequence_columns", []))
                 if not seq_used_set:
                     detected_grps = DataManager.detect_sequence_groups(raw_columns)
@@ -1297,7 +1551,12 @@ class DataManager:
                 for col_c in raw_columns:
                     if col_c == id_col_name:
                         continue
-                    if (seq_used_set and col_c not in seq_used_set) or (col_c in ignore_cols) or (col_c == out_col_name):
+                    if (
+                        (col_c in export_only_set)
+                        or (seq_used_set and col_c not in seq_used_set)
+                        or (col_c in ignore_cols)
+                        or (col_c == out_col_name)
+                    ):
                         if col_c in df_full_for_extra.columns:
                             extra_columns_dict[col_c] = [
                                 "" if pd.isna(v) else str(v)
@@ -1311,7 +1570,8 @@ class DataManager:
 
             save_dict = {
                 "data": data,
-                "sample_ids": sample_ids.astype(str)
+                "sample_ids": sample_ids.astype(str),
+                "export_only_columns_json": np.array(json.dumps(export_only_cols))
             }
             if 'extra_columns_dict' in locals() and extra_columns_dict:
                 save_dict["extra_columns_json"] = np.array(json.dumps(extra_columns_dict))
@@ -1341,6 +1601,8 @@ class DataManager:
                 "columns": cols,
                 "excluded_columns": cols_to_drop if 'cols_to_drop' in locals() else [],
                 "extra_columns": list(extra_columns_dict.keys()) if ('extra_columns_dict' in locals() and extra_columns_dict) else [],
+                "export_only_columns": export_only_cols,
+                "column_splits": parsed_column_splits or [],
                 "missing_values": missing_count,
                 "has_labels": labels is not None,
                 "stats": summary_stats,
@@ -1650,6 +1912,101 @@ class DataManager:
         return list(extra.keys())
 
     @staticmethod
+    def get_export_only_columns(dataset_id: str) -> List[str]:
+        """
+        Walks dataset lineage chain and returns the first non-empty ordered list
+        of export_only column names from metadata or .npz['export_only_columns_json'].
+        """
+        if not dataset_id:
+            return []
+        chain = DataManager.resolve_dataset_chain(dataset_id)
+        for ds_id in chain:
+            rec = DataManager.get_dataset(ds_id)
+            if not rec:
+                continue
+            meta = rec.get("metadata") or {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except Exception:
+                    meta = {}
+            meta_cols = meta.get("export_only_columns") if isinstance(meta, dict) else None
+            if isinstance(meta_cols, list) and meta_cols:
+                cleaned = [str(c).strip() for c in meta_cols if str(c).strip()]
+                if cleaned:
+                    return list(dict.fromkeys(cleaned))
+
+            file_path = resolve_storage_path(rec.get("file_path"))
+            if not file_path or not file_path.exists():
+                cand = DATASETS_DIR / rec.get("project_id", "") / f"{ds_id}.npz"
+                if cand.exists():
+                    file_path = cand
+            if file_path and file_path.exists():
+                try:
+                    with np.load(str(file_path), allow_pickle=False) as npz:
+                        if "export_only_columns_json" in npz:
+                            raw_json = str(npz["export_only_columns_json"].item())
+                            parsed = json.loads(raw_json)
+                            if isinstance(parsed, list) and parsed:
+                                cleaned = [str(c).strip() for c in parsed if str(c).strip()]
+                                if cleaned:
+                                    return list(dict.fromkeys(cleaned))
+                except Exception:
+                    pass
+        return []
+
+    @staticmethod
+    def resolve_export_columns(
+        dataset_id: Optional[str],
+        requested_extra_cols: Optional[List[str]] = None,
+        expected_count: Optional[int] = None,
+        feature_npz_path: Optional[Path] = None
+    ) -> Tuple[List[str], Dict[str, List[str]]]:
+        """
+        Resolves the ordered deduplicated union of export_only columns and user-requested
+        extra columns, reading from feature_npz_path['extra_columns_json'] first and filling
+        missing columns via DataManager.load_extra_columns.
+        """
+        export_only = DataManager.get_export_only_columns(dataset_id) if dataset_id else []
+        req_cols = [str(c).strip() for c in (requested_extra_cols or []) if str(c).strip()]
+        merged_cols = list(dict.fromkeys(export_only + req_cols))
+        if not merged_cols:
+            return [], {}
+
+        extra_dict: Dict[str, List[str]] = {}
+        if feature_npz_path is not None:
+            fp = Path(feature_npz_path)
+            if fp.exists():
+                try:
+                    with np.load(str(fp), allow_pickle=False) as fnpz:
+                        if "extra_columns_json" in fnpz:
+                            parsed_extra = json.loads(str(fnpz["extra_columns_json"].item()))
+                            if isinstance(parsed_extra, dict):
+                                for col in merged_cols:
+                                    if col in parsed_extra and isinstance(parsed_extra[col], list):
+                                        vals = parsed_extra[col]
+                                        if expected_count is None or len(vals) == expected_count:
+                                            extra_dict[col] = ["" if v is None else str(v) for v in vals]
+                except Exception:
+                    pass
+
+        missing_cols = [c for c in merged_cols if c not in extra_dict]
+        if missing_cols and dataset_id:
+            try:
+                fallback_extra = DataManager.load_extra_columns(
+                    dataset_id,
+                    selected_columns=missing_cols,
+                    expected_count=expected_count
+                )
+                for col, vals in fallback_extra.items():
+                    if col not in extra_dict:
+                        extra_dict[col] = vals
+            except Exception:
+                pass
+
+        return [c for c in merged_cols if c in extra_dict], extra_dict
+
+    @staticmethod
     def load_dataset_tensors(dataset_id: str) -> Dict[str, Any]:
         """
         Loads all multi-modal tensors and arrays from the registered dataset .npz file:
@@ -1842,15 +2199,16 @@ class DataManager:
             if len(meta_cols_str) == total_cols:
                 return meta_cols_str
 
-            # Try filtering out non-feature columns (excluded, extra, id, output)
+            # Try filtering out non-feature columns (excluded, extra, export_only, id, output)
             drop_names = set(str(c) for c in (metadata.get("excluded_columns") or []))
             drop_names.update(str(c) for c in (metadata.get("extra_columns") or []))
+            drop_names.update(str(c) for c in (metadata.get("export_only_columns") or []))
             if metadata.get("label_col"):
                 drop_names.add(str(metadata["label_col"]))
             sc_cols = (metadata.get("schema_config") or {}).get("columns") or {}
             if isinstance(sc_cols, dict):
                 for c_name, c_cfg in sc_cols.items():
-                    if isinstance(c_cfg, dict) and c_cfg.get("role") in ("id", "output", "ignore"):
+                    if isinstance(c_cfg, dict) and c_cfg.get("role") in ("id", "output", "ignore", "export_only"):
                         drop_names.add(str(c_name))
             filtered = [c for c in meta_cols_str if c not in drop_names]
             if len(filtered) == total_cols:
@@ -1946,6 +2304,8 @@ class DataManager:
             "max_rows": max_rows,
             "columns": cols,
             "excluded_columns": metadata.get("excluded_columns", []),
+            "export_only_columns": metadata.get("export_only_columns", []),
+            "column_splits": metadata.get("column_splits", []),
             "preview_rows": preview_data,
             "preview_labels": preview_labels,
             "summary_stats": stats,
@@ -1969,10 +2329,12 @@ class DataManager:
         suggested_id_cols: Optional[List[str]] = None,
         label_col: Optional[str] = None,
         excluded_cols: Optional[List[str]] = None,
-        suggested_groups: Optional[List[Dict[str, Any]]] = None
+        suggested_groups: Optional[List[Dict[str, Any]]] = None,
+        export_only_cols: Optional[List[str]] = None
     ) -> List[Dict[str, Any]]:
         suggested_id_set = set(str(c) for c in (suggested_id_cols or []))
         ex_set = set(str(c) for c in (excluded_cols or []))
+        export_only_set = set(str(c) for c in (export_only_cols or []))
         seq_cols_set = set()
         for grp in (suggested_groups or []):
             for c in grp.get("columns", []):
@@ -1985,12 +2347,14 @@ class DataManager:
             c_low = c_str.lower().strip()
 
             # Role
-            if c_str in suggested_id_set or c_low in ("id", "_id", "index", "idx", "uid", "sample_id", "patient_id", "record_id", "signal_id"):
+            if c_str in suggested_id_set or (c_str not in export_only_set and c_low in ("id", "_id", "index", "idx", "uid", "sample_id", "patient_id", "record_id", "signal_id")):
                 role = "id"
             elif label_col is not None and (c_str == str(label_col) or (str(label_col).isdigit() and int(label_col) < len(all_columns) and all_columns[int(label_col)] == c_str)):
                 role = "output"
-            elif label_col is None and c_low in ("label", "target", "y", "class", "diagnosis", "status", "output"):
+            elif label_col is None and c_str not in export_only_set and c_low in ("label", "target", "y", "class", "diagnosis", "status", "output"):
                 role = "output"
+            elif c_str in export_only_set:
+                role = "export_only"
             elif c_str in ex_set:
                 role = "ignore"
             else:
@@ -2057,7 +2421,8 @@ class DataManager:
         max_rows: int = 10,
         exclude_cols: Optional[Union[List[str], str]] = None,
         label_col: Optional[str] = None,
-        transpose: bool = False
+        transpose: bool = False,
+        column_splits: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
         """
         Previews a raw data file (CSV, TXT, TSV, JSON) before registration,
@@ -2107,6 +2472,8 @@ class DataManager:
                 "all_columns": cols,
                 "active_columns": cols,
                 "excluded_columns": [],
+                "split_columns": [],
+                "export_only_columns": [],
                 "suggested_id_cols": [],
                 "column_schema": column_schema,
                 "suggested_sequence_groups": suggested_groups,
@@ -2138,6 +2505,21 @@ class DataManager:
             p, delimiter=delimiter, has_header=has_header, encoding=encoding
         )
 
+        # Apply column splits before copying df_original or generating schema/slices
+        parsed_splits = DataManager._parse_column_splits(column_splits)
+        if parsed_splits:
+            pre_cols_prev = [str(c) for c in df.columns]
+            alias_prev: Dict[str, str] = {c: c for c in pre_cols_prev}
+            if not has_header:
+                for idx_c, actual_c in enumerate(pre_cols_prev):
+                    alias_prev[f"sample_{idx_c}"] = actual_c
+            resolved_prev_splits = DataManager._resolve_column_splits_aliases(parsed_splits, alias_prev)
+            df, split_created_cols, export_only_created_cols = DataManager.apply_column_splits(df, resolved_prev_splits)
+        else:
+            split_created_cols, export_only_created_cols = [], []
+
+        export_only_set = set(export_only_created_cols)
+
         # Copy original DataFrame BEFORE comma-decimal normalization or numeric coercion
         df_original = df.copy()
         all_columns = [str(c) for c in df.columns]
@@ -2149,6 +2531,8 @@ class DataManager:
         # Auto-detect ID or index columns
         suggested_id_cols = []
         for c in all_columns:
+            if c in export_only_set:
+                continue
             c_low = str(c).lower().strip()
             if c_low in ("id", "_id", "index", "idx", "uid", "sample_id", "patient_id", "record_id", "signal_id"):
                 suggested_id_cols.append(c)
@@ -2191,7 +2575,9 @@ class DataManager:
         
         # Paginated rows
         df_slice = active_df.iloc[offset : offset + max_rows]
-        numeric_slice = df_slice.apply(pd.to_numeric, errors="coerce")
+        ml_preview_cols = [c for c in active_df.columns if str(c) not in export_only_set]
+        df_slice_numeric_src = df_slice[ml_preview_cols] if ml_preview_cols else df_slice
+        numeric_slice = df_slice_numeric_src.apply(pd.to_numeric, errors="coerce")
         slice_matrix = numeric_slice.to_numpy(dtype=np.float32)
 
         # Stats on numeric data
@@ -2248,7 +2634,8 @@ class DataManager:
             suggested_id_cols=[] if did_transpose else suggested_id_cols,
             label_col=None if did_transpose else label_col,
             excluded_cols=[] if did_transpose else parsed_exclude,
-            suggested_groups=suggested_groups
+            suggested_groups=suggested_groups,
+            export_only_cols=[] if did_transpose else export_only_created_cols
         )
 
         return {
@@ -2262,6 +2649,8 @@ class DataManager:
             "all_columns": all_columns,
             "active_columns": active_columns,
             "excluded_columns": parsed_exclude,
+            "split_columns": split_created_cols,
+            "export_only_columns": export_only_created_cols,
             "suggested_id_cols": suggested_id_cols,
             "column_schema": column_schema,
             "suggested_sequence_groups": suggested_groups,
