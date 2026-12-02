@@ -7,24 +7,7 @@
 <div class="page-header">
     <div>
         <h1 class="page-title">Data Manager</h1>
-        <p class="page-desc">Import signal datasets, inspect signal columns &amp; waveforms, manage target labels, and prepare data for Signal Processing and Model Training.</p>
-    </div>
-</div>
-
-<!-- Workflow Guidance Banner -->
-<div class="tile mb-4 row-between flex-wrap gap-3 bg-subtle p-3">
-    <div class="row gap-2">
-        {{ icon('info', 'icon-sm text-accent') }}
-        <div>
-            <span class="fw-600 text-sm">SignalML Workflow Guide</span>
-            <div class="text-xs text-muted">
-                Data Manager preserves raw signal amplitudes. For scaling (Z-score, MinMax), filtering, detrending, and smoothing, navigate to <a href="/signal-processing" class="text-accent fw-600">Signal Processing</a>. For statistical, spectral (FFT), and wavelet features, navigate to <a href="/feature-extraction" class="text-accent fw-600">Feature Extraction</a>.
-            </div>
-        </div>
-    </div>
-    <div class="row gap-2">
-        <a href="/signal-processing" class="btn btn-secondary btn-sm">{{ icon('activity', 'icon-xs') }} <span>Go to Signal Processing</span></a>
-        <a href="/feature-extraction" class="btn btn-secondary btn-sm">{{ icon('cpu', 'icon-xs') }} <span>Go to Feature Extraction</span></a>
+        <p class="page-desc">Import signal datasets, inspect signal columns &amp; waveforms, manage target labels, and register data for your project.</p>
     </div>
 </div>
 
@@ -32,20 +15,21 @@
     <!-- Upload Box -->
     <div class="card">
         <div class="card-title">Upload Data File or ZIP Archive</div>
-        <div id="drop-zone" class="dropzone">
+        <div id="drop-zone" class="dropzone" tabindex="0" role="button" aria-label="Upload data file or ZIP archive">
             {{ icon('folder-up', 'icon-xl') }}
-            <p class="fw-600 text-primary mb-1">Click or drag &amp; drop CSV, TXT, TSV, NPY, NPZ, or ZIP here</p>
+            <p class="fw-600 text-primary mb-1">Click or drag &amp; drop CSV, TXT, TSV, JSON, JSONL, NPY, NPZ, BIN, or ZIP here</p>
             <p class="text-xs text-muted m-0">ZIP archives are securely extracted with path traversal &amp; zip-bomb protection</p>
-            <input type="file" id="file-input" class="is-hidden" accept=".csv,.txt,.tsv,.json,.jsonl,.npy,.npz,.zip">
+            <input type="file" id="file-input" class="is-hidden" accept=".csv,.txt,.tsv,.json,.jsonl,.npy,.npz,.bin,.zip">
         </div>
         <div id="upload-status" class="mt-2 text-xs"></div>
+        <div id="zip-extracted-list" class="tile scroll-y max-h-sm p-1 mt-2 is-hidden"></div>
     </div>
 
     <!-- Mount Browser (/data) -->
     <div class="card">
         <div class="card-title">Mounted Host Directory (/data)</div>
         <div class="row mb-3">
-            <input type="text" id="mount-subpath" class="form-control flex-1" placeholder="Subpath...">
+            <input type="text" id="mount-subpath" class="form-control flex-1" placeholder="Subpath..." aria-label="Mount directory subpath">
             <button type="button" class="btn btn-secondary btn-sm" id="mount-browse-btn">Browse</button>
         </div>
         <div id="mount-files-list" class="tile scroll-y max-h-sm p-1">
@@ -58,7 +42,7 @@
 <div class="card mb-6 is-hidden" id="register-card">
     <div class="card-title row-between">
         <span>Configure &amp; Register Dataset</span>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-raw-preview" onclick="triggerRawPreview()">{{ icon('refresh-cw', 'icon-xs') }} <span>Update preview</span></button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-raw-preview">{{ icon('refresh-cw', 'icon-xs') }} <span>Update preview</span></button>
     </div>
     <div class="grid-auto gap-4 mb-4">
         <div class="form-group">
@@ -67,31 +51,31 @@
         </div>
         <div class="form-group">
             <label class="form-label" for="reg-delim">Delimiter</label>
-            <select id="reg-delim" class="form-control" onchange="triggerRawPreview()">
+            <select id="reg-delim" class="form-control">
                 <option value="," selected>, (Comma - Standard)</option>
                 <option value=";">; (Semicolon - Regional/Excel)</option>
-                <option value="\t">\t (Tab-separated)</option>
+                <option value="&#9;">\t (Tab-separated)</option>
                 <option value="|">| (Pipe)</option>
                 <option value="auto">Auto-detect</option>
             </select>
         </div>
         <div class="form-group">
             <label class="form-label" for="reg-header">Header Row</label>
-            <select id="reg-header" class="form-control" onchange="triggerRawPreview()">
+            <select id="reg-header" class="form-control">
                 <option value="false">No Header (pure signal data)</option>
                 <option value="true">First row is column names</option>
             </select>
         </div>
         <div class="form-group">
             <label class="form-label" for="reg-transpose">Signal Orientation</label>
-            <select id="reg-transpose" class="form-control" onchange="triggerRawPreview()">
+            <select id="reg-transpose" class="form-control">
                 <option value="false" selected>Rows as Signals (Each row is a signal)</option>
                 <option value="true">1D Continuous (Single time-series column -&gt; Transpose)</option>
             </select>
         </div>
         <div class="form-group">
             <label class="form-label" for="reg-label">Label Column (optional)</label>
-            <input type="text" id="reg-label" class="form-control" placeholder="e.g. 'label' or column index" onchange="triggerRawPreview()">
+            <input type="text" id="reg-label" class="form-control" placeholder="e.g. 'label' or column index">
         </div>
         <div class="form-group">
             <label class="form-label" for="reg-missing">Missing Value Strategy</label>
@@ -102,15 +86,6 @@
                 <option value="drop">Drop Rows with Missing Values</option>
             </select>
         </div>
-        <div class="form-group">
-            <label class="form-label" for="reg-split">Train / Val / Test Split</label>
-            <select id="reg-split" class="form-control">
-                <option value="70_15_15" selected>70% Train / 15% Val / 15% Test</option>
-                <option value="80_10_10">80% Train / 10% Val / 10% Test</option>
-                <option value="80_20_0">80% Train / 20% Val (No Test)</option>
-                <option value="100_0_0">100% Train (Full Dataset)</option>
-            </select>
-        </div>
     </div>
     <input type="hidden" id="reg-filepath">
     <div class="row-between border-t pt-3">
@@ -118,10 +93,6 @@
             Excluded Columns: <span id="reg-exclude-count" class="text-accent fw-600">0</span>
         </div>
         <div class="row">
-            <button type="button" class="btn btn-secondary text-accent" id="reg-auto-cnn-btn" onclick="autoGroupAllChannelsForCNN()" title="Auto-detect prefix series (s0..sN, a_0..a_N, dvdt_0..dvdt_N) for 1D-CNN">
-                {{ icon('zap', 'icon-xs') }} <span>⚡ Auto-Group All Channels for 1D-CNN (s*, a_*, dvdt_*)</span>
-            </button>
-            <button type="button" class="btn btn-secondary" onclick="triggerRawPreview()">Preview &amp; Filter Columns</button>
             <button type="button" class="btn btn-primary" id="register-btn">Save to Project Workspace</button>
         </div>
     </div>
@@ -135,17 +106,20 @@
             <span id="preview-mode-badge" class="badge badge-accent">Raw Preview</span>
             <span id="preview-shape-badge" class="badge badge-mono">0 rows &times; 0 cols</span>
         </div>
-        <div class="row">
-            <button type="button" class="btn btn-secondary btn-sm text-accent" id="btn-toggle-schema-pane" onclick="toggleSchemaPanel()">{{ icon('brain', 'icon-xs') }} <span>Schema Inspector</span></button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-columns-pane" onclick="toggleColumnPanel()">Filter Columns</button>
+        <div class="row" id="preview-raw-toggles">
+            <button type="button" class="btn btn-secondary btn-sm text-accent" id="btn-toggle-schema-pane" aria-expanded="false" aria-controls="schema-inspector-panel">{{ icon('brain', 'icon-xs') }} <span>Schema Inspector</span></button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-columns-pane" aria-expanded="false" aria-controls="column-mgmt-panel">Filter Columns</button>
         </div>
     </div>
+
+    <!-- Read-only Dataset Info Bar (Shown when inspecting a Registered Dataset) -->
+    <div id="dataset-info-bar" class="tile row flex-wrap gap-4 mb-4 text-xs is-hidden"></div>
 
     <!-- Summary Stats Bar -->
     <div id="stats-summary" class="tile row flex-wrap gap-4 mb-4 text-xs"></div>
 
-    <!-- Schema Inspector & 1D-CNN Sequence Grouping Panel -->
-    <div id="schema-inspector-panel" class="tile mb-4">
+    <!-- Schema Inspector & 1D-CNN Sequence Grouping Panel (Collapsed by default) -->
+    <div id="schema-inspector-panel" class="tile mb-4 is-hidden">
         <div class="row-between mb-3 flex-wrap gap-2">
             <div class="row">
                 <span class="fw-600 text-sm">{{ icon('brain', 'icon-xs') }} <span>Schema Inspector</span></span>
@@ -158,7 +132,7 @@
 
         <!-- 1D-Sequence Column Grouping Bar -->
         <div class="tile mb-3">
-            <div class="row-between mb-2">
+            <div class="row-between mb-2 flex-wrap gap-2">
                 <span class="row fw-600 text-xs">{{ icon('zap', 'icon-xs') }} <span>1D-Sequence Channel Grouping (1D-CNN Multi-Channel)</span></span>
                 <span class="text-muted text-xs">Group sequential signal columns into multi-channel tensor inputs (raw amplitudes preserved)</span>
             </div>
@@ -166,11 +140,11 @@
                 <div class="flex-1 min-w-0">
                     <input type="text" id="seq-pattern-input" class="form-control mono text-xs" placeholder="Pattern e.g. s* or s0-s511 or s0-s511, a_0-a_511">
                 </div>
-                <button type="button" class="btn btn-secondary btn-sm fw-600" id="btn-group-seq" onclick="applySequenceGrouping()">
+                <button type="button" class="btn btn-secondary btn-sm fw-600" id="btn-group-seq">
                     {{ icon('zap', 'icon-xs') }} <span>Group for 1D-CNN</span>
                 </button>
-                <button type="button" class="btn btn-accent btn-sm fw-600" id="btn-autogroup-all-channels" onclick="autoGroupAllChannelsForCNN()" title="Auto-detect prefix series (s*, a_*, dvdt_*) as multi-channel 1D-CNN tensor">
-                    {{ icon('zap', 'icon-xs') }} <span>⚡ Auto-Group All Channels for 1D-CNN (s*, a_*, dvdt_*)</span>
+                <button type="button" class="btn btn-primary btn-sm fw-600" id="btn-autogroup-all-channels" title="Auto-detect prefix series (s*, a_*, dvdt_*) as multi-channel 1D-CNN tensor">
+                    {{ icon('zap', 'icon-xs') }} <span>Auto-Group All Channels for 1D-CNN (s*, a_*, dvdt_*)</span>
                 </button>
             </div>
             <!-- Auto-detected Sequence Group Suggestions -->
@@ -180,9 +154,9 @@
         <!-- Per-Column Schema Inspector Table -->
         <div class="row-between mb-2 gap-2">
             <div class="text-xs text-muted">Configure column roles (Input, Target, ID Key, Excluded) and signal types (raw values preserved):</div>
-            <input type="text" id="schema-col-search" class="form-control form-control-sm max-w-sm" placeholder="Filter schema columns..." oninput="filterSchemaTable(this.value)">
+            <input type="text" id="schema-col-search" class="form-control form-control-sm max-w-sm" placeholder="Filter schema columns...">
         </div>
-        <div class="table-responsive max-h-sm scroll-y">
+        <div class="table-responsive max-h-sm scroll-y" id="schema-table-wrap">
             <table class="data-table" id="schema-table">
                 <thead>
                     <tr>
@@ -201,8 +175,8 @@
         </div>
     </div>
 
-    <!-- Column Exclusion & Management Panel -->
-    <div id="column-mgmt-panel" class="tile mb-4">
+    <!-- Column Exclusion & Management Panel (Collapsed by default) -->
+    <div id="column-mgmt-panel" class="tile mb-4 is-hidden">
         <div class="row-between mb-2 flex-wrap gap-2">
             <div>
                 <strong class="text-sm">Column Exclusion</strong>
@@ -211,14 +185,14 @@
                 </p>
             </div>
             <div class="cluster">
-                <button type="button" class="btn btn-secondary btn-sm text-accent" onclick="autoExcludeIdColumns()">{{ icon('ban', 'icon-xs') }} <span>Auto-disable ID columns</span></button>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="enableAllColumns()">{{ icon('check', 'icon-xs') }} <span>Enable all</span></button>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="invertColumnSelection()">{{ icon('arrow-left-right', 'icon-xs') }} <span>Invert</span></button>
+                <button type="button" class="btn btn-secondary btn-sm text-accent" id="btn-auto-exclude-ids">{{ icon('ban', 'icon-xs') }} <span>Auto-disable ID columns</span></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all-cols">{{ icon('check', 'icon-xs') }} <span>Enable all</span></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-invert-cols">{{ icon('arrow-left-right', 'icon-xs') }} <span>Invert</span></button>
             </div>
         </div>
         <!-- Column Chips Search & Container -->
         <div class="mb-2">
-            <input type="text" id="col-search-input" class="form-control form-control-sm max-w-sm" placeholder="Search columns..." oninput="filterColumnChips(this.value)">
+            <input type="text" id="col-search-input" class="form-control form-control-sm max-w-sm" placeholder="Search columns...">
         </div>
         <div id="column-chips-container" class="cluster max-h-xs scroll-y py-1"></div>
     </div>
@@ -226,25 +200,25 @@
     <!-- Data Browsing & Pagination Bar -->
     <div class="tile row-between flex-wrap gap-2 mb-4 p-2">
         <div class="row">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-page-first" onclick="goToPage(0)">{{ icon('skip-back', 'icon-xs') }} <span>First</span></button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-page-prev" onclick="prevPage()">{{ icon('chevron-left', 'icon-xs') }} <span>Prev</span></button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-page-first">{{ icon('skip-back', 'icon-xs') }} <span>First</span></button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-page-prev">{{ icon('chevron-left', 'icon-xs') }} <span>Prev</span></button>
             <span class="text-xs text-secondary px-2">
                 Page <strong id="preview-current-page" class="text-primary">1</strong> of <strong id="preview-total-pages" class="text-primary">1</strong>
                 (<span id="preview-row-range" class="mono">0 - 0</span> / <span id="preview-total-rows" class="mono">0</span> rows)
             </span>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-page-next" onclick="nextPage()"><span>Next</span> {{ icon('chevron-right', 'icon-xs') }}</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-page-last" onclick="goToLastPage()"><span>Last</span> {{ icon('skip-forward', 'icon-xs') }}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-page-next"><span>Next</span> {{ icon('chevron-right', 'icon-xs') }}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-page-last"><span>Last</span> {{ icon('skip-forward', 'icon-xs') }}</button>
         </div>
 
         <div class="row gap-3">
             <div class="row gap-1 text-xs">
                 <label class="text-muted" for="row-jump-input">Jump to Row:</label>
                 <input type="number" id="row-jump-input" class="form-control form-control-sm w-auto" min="0" placeholder="Row #">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="jumpToRow()">Go</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-row-jump">Go</button>
             </div>
             <div class="row gap-1 text-xs">
                 <label class="text-muted" for="preview-page-size">Rows / Page:</label>
-                <select id="preview-page-size" class="form-control form-control-sm w-auto" onchange="changePageSize(this.value)">
+                <select id="preview-page-size" class="form-control form-control-sm w-auto">
                     <option value="10" selected>10</option>
                     <option value="25">25</option>
                     <option value="50">50</option>
@@ -275,8 +249,8 @@
                     <div class="text-xs text-muted" id="row-wf-info">Row #0</div>
                 </div>
                 <div class="row">
-                    <button type="button" class="btn btn-secondary btn-sm" onclick="selectPrevRow()" title="Previous Row">{{ icon('chevron-left', 'icon-xs') }} <span>Prev</span></button>
-                    <button type="button" class="btn btn-secondary btn-sm" onclick="selectNextRow()" title="Next Row"><span>Next</span> {{ icon('chevron-right', 'icon-xs') }}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-wf-prev-row" title="Previous Row">{{ icon('chevron-left', 'icon-xs') }} <span>Prev</span></button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-wf-next-row" title="Next Row"><span>Next</span> {{ icon('chevron-right', 'icon-xs') }}</button>
                 </div>
             </div>
             <div id="row-waveform-chart" class="chart-box-sm"></div>
@@ -311,10 +285,61 @@
         </table>
     </div>
 </div>
+
+<!-- Rename Dataset Modal -->
+<div id="rename-dataset-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
+    <div class="modal modal-sm">
+        <div class="modal-header">
+            <h3 class="modal-title" id="rename-modal-title">
+                {{ icon('pencil') }}
+                <span>Rename Dataset</span>
+            </h3>
+            <button type="button" class="btn btn-ghost btn-sm btn-icon modal-close" data-close-modal="rename-dataset-modal" aria-label="Close modal">
+                {{ icon('x') }}
+            </button>
+        </div>
+        <div class="modal-body stack">
+            <div class="form-group m-0">
+                <label class="form-label" for="rename-dataset-input">Dataset Name</label>
+                <input type="text" id="rename-dataset-input" class="form-control" placeholder="Enter dataset name...">
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary btn-sm" data-close-modal="rename-dataset-modal">Cancel</button>
+            <button type="button" id="confirm-rename-btn" class="btn btn-primary btn-sm">Save Name</button>
+        </div>
+    </div>
+</div>
+
+<!-- Delete Dataset Confirmation Modal -->
+<div id="delete-dataset-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+    <div class="modal modal-sm">
+        <div class="modal-header">
+            <h3 class="modal-title" id="delete-modal-title">
+                {{ icon('trash') }}
+                <span>Delete Dataset</span>
+            </h3>
+            <button type="button" class="btn btn-ghost btn-sm btn-icon modal-close" data-close-modal="delete-dataset-modal" aria-label="Close modal">
+                {{ icon('x') }}
+            </button>
+        </div>
+        <div class="modal-body">
+            <p class="text-sm text-secondary m-0">
+                Are you sure you want to permanently delete dataset <strong id="delete-dataset-name" class="text-primary"></strong>? This action cannot be undone.
+            </p>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary btn-sm" data-close-modal="delete-dataset-modal">Cancel</button>
+            <button type="button" id="confirm-delete-btn" class="btn btn-danger btn-sm">Delete Dataset</button>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
 <script>
+    const WIDE_COL_RENDER_CAP = 60;
+
     function getActiveProjectId() {
         return (window.SignalML && typeof window.SignalML.getProjectId === "function" ? window.SignalML.getProjectId() : (window.SignalML && window.SignalML.currentProjectId))
             || (typeof SignalML !== "undefined" && (typeof SignalML.getProjectId === "function" ? SignalML.getProjectId() : SignalML.currentProjectId))
@@ -322,92 +347,180 @@
             || "default-project";
     }
 
+    async function ensureProjectReady() {
+        if (window.SignalML && typeof SignalML.loadProjects === "function") {
+            if (!Array.isArray(SignalML.projects) || SignalML.projects.length === 0) {
+                try {
+                    await SignalML.loadProjects();
+                } catch (_) {}
+            }
+        }
+        return getActiveProjectId();
+    }
+
     const dropZone = document.getElementById("drop-zone");
     const fileInput = document.getElementById("file-input");
 
-    dropZone.onclick = () => fileInput.click();
-    dropZone.ondragover = (e) => { e.preventDefault(); dropZone.classList.add("is-dragover"); };
-    dropZone.ondragleave = () => { dropZone.classList.remove("is-dragover"); };
-    dropZone.ondrop = (e) => {
+    dropZone.addEventListener("click", () => fileInput.click());
+    dropZone.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            fileInput.click();
+        }
+    });
+    dropZone.addEventListener("dragover", (e) => { e.preventDefault(); dropZone.classList.add("is-dragover"); });
+    dropZone.addEventListener("dragleave", () => { dropZone.classList.remove("is-dragover"); });
+    dropZone.addEventListener("drop", (e) => {
         e.preventDefault();
         dropZone.classList.remove("is-dragover");
         if (e.dataTransfer.files.length > 0) handleFileUpload(e.dataTransfer.files[0]);
-    };
-    fileInput.onchange = (e) => {
+    });
+    fileInput.addEventListener("change", (e) => {
         if (e.target.files.length > 0) handleFileUpload(e.target.files[0]);
-    };
+    });
 
     async function handleFileUpload(file) {
         const statusEl = document.getElementById("upload-status");
-        statusEl.innerHTML = `<span class="text-info">${SignalML.icon('loader', 'icon-xs icon-spin')} Uploading ${file.name}...</span>`;
+        const zipListEl = document.getElementById("zip-extracted-list");
+        const safeName = SignalML.escapeHtml(file.name);
+        statusEl.innerHTML = `<span class="text-info">${SignalML.icon('loader', 'icon-xs icon-spin')} Uploading ${safeName}...</span>`;
 
+        const projectId = await ensureProjectReady();
         const fd = new FormData();
-        fd.append("project_id", getActiveProjectId());
+        fd.append("project_id", projectId);
         fd.append("file", file);
 
         try {
             const res = await fetch("/api/data/upload", { method: "POST", body: fd });
             const data = await SignalML.safeJson(res);
             if (res.ok) {
-                SignalML.toast(`Uploaded ${file.name}`, "success");
+                SignalML.toast(`Uploaded ${SignalML.escapeHtml(file.name)}`, "success");
                 if (data.type === "zip") {
-                    statusEl.innerHTML = `<span class="text-success">${SignalML.icon('circle-check', 'icon-xs')} Safely extracted ${data.extracted_count} files from ZIP. Select a file below to register:</span>`;
+                    const count = Number(data.extracted_count || 0);
+                    statusEl.innerHTML = `<span class="text-success">${SignalML.icon('circle-check', 'icon-xs')} Safely extracted ${count} file(s) from ZIP. Select a file below to configure &amp; register:</span>`;
                     renderExtractedFiles(data.files || []);
                 } else {
+                    if (zipListEl) {
+                        zipListEl.innerHTML = "";
+                        zipListEl.classList.add("is-hidden");
+                    }
                     statusEl.innerHTML = `<span class="text-success">${SignalML.icon('circle-check', 'icon-xs')} File uploaded successfully. Initializing preview...</span>`;
                     showRegisterForm(file.name, data.temp_path, data.analysis);
                 }
             } else {
-                statusEl.innerHTML = `<span class="text-danger">${SignalML.icon('circle-x', 'icon-xs')} ${data.detail || "Upload failed"}</span>`;
+                statusEl.innerHTML = `<span class="text-danger">${SignalML.icon('circle-x', 'icon-xs')} ${SignalML.escapeHtml(data.detail || "Upload failed")}</span>`;
             }
         } catch (e) {
-            statusEl.innerHTML = `<span class="text-danger">${SignalML.icon('circle-x', 'icon-xs')} ${e.message}</span>`;
+            statusEl.innerHTML = `<span class="text-danger">${SignalML.icon('circle-x', 'icon-xs')} ${SignalML.escapeHtml(e.message)}</span>`;
+        } finally {
+            fileInput.value = "";
         }
     }
 
     function renderExtractedFiles(files) {
-        const container = document.getElementById("mount-files-list");
-        container.innerHTML = (files || []).map(f => `
-            <div class="row-between p-2 cursor-pointer border-b text-sm" onclick="showRegisterForm('${f.name}', '${f.abs_path}')">
-                <span class="row">${SignalML.icon('file-text', 'icon-xs')} <strong>${f.name}</strong></span>
-                <span class="mono text-muted text-xs">${(f.size_bytes / 1024).toFixed(1)} KB</span>
-            </div>
-        `).join("");
+        const container = document.getElementById("zip-extracted-list");
+        if (!container) return;
+        const list = Array.isArray(files) ? files : [];
+        if (list.length === 0) {
+            container.innerHTML = `<div class="p-2 text-muted text-xs">No extractable files found in archive.</div>`;
+            container.classList.remove("is-hidden");
+            return;
+        }
+        container.classList.remove("is-hidden");
+        container.innerHTML = `<div class="list list-bordered">` + list.map(f => `
+            <button type="button" class="list-item" data-zip-action="select" data-name="${SignalML.escapeHtml(f.name)}" data-path="${SignalML.escapeHtml(f.abs_path)}">
+                ${SignalML.icon('file-text', 'icon-xs')}
+                <span class="fw-600 truncate">${SignalML.escapeHtml(f.name)}</span>
+                <span class="list-item-meta">${(Number(f.size_bytes || 0) / 1024).toFixed(1)} KB</span>
+            </button>
+        `).join("") + `</div>`;
     }
 
+    document.getElementById("zip-extracted-list").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-zip-action='select']");
+        if (!btn) return;
+        showRegisterForm(btn.dataset.name || "", btn.dataset.path || "");
+    });
+
     async function scanMount() {
-        const subpath = document.getElementById("mount-subpath").value;
+        const subpathInput = document.getElementById("mount-subpath");
+        const rawSubpath = subpathInput ? subpathInput.value : "";
+        const cleanSubpath = rawSubpath.trim().replace(/^\/+|\/+$/g, "");
+        const container = document.getElementById("mount-files-list");
+
+        let upRowHtml = "";
+        if (cleanSubpath) {
+            const parts = cleanSubpath.split("/").filter(Boolean);
+            parts.pop();
+            const parentPath = parts.join("/");
+            upRowHtml = `
+                <button type="button" class="list-item" data-mount-dir="true" data-path="${SignalML.escapeHtml(parentPath)}">
+                    ${SignalML.icon('corner-left-up', 'icon-xs')}
+                    <span class="fw-600">.. (Up)</span>
+                    <span class="list-item-meta">PARENT</span>
+                </button>
+            `;
+        }
+
         try {
-            const res = await fetch(`/api/data/mount?subpath=${encodeURIComponent(subpath)}`);
-            const items = await SignalML.safeJson(res);
-            const container = document.getElementById("mount-files-list");
-            const itemList = Array.isArray(items) ? items : [];
-            if (itemList.length === 0) {
+            const res = await fetch(`/api/data/mount?subpath=${encodeURIComponent(cleanSubpath)}`);
+            const payload = await SignalML.safeJson(res);
+            if (!res.ok) {
+                const errMsg = SignalML.escapeHtml((payload && payload.detail) || res.statusText || "Failed to browse /data");
+                container.innerHTML = (upRowHtml ? `<div class="list list-bordered">${upRowHtml}</div>` : "")
+                    + `<div class="p-2 text-danger text-xs">${SignalML.icon('circle-x', 'icon-xs')} ${errMsg}</div>`;
+                SignalML.toast(`Mount browse error: ${errMsg}`, "error");
+                return;
+            }
+            const itemList = Array.isArray(payload) ? payload : [];
+            if (itemList.length === 0 && !upRowHtml) {
                 container.innerHTML = `<div class="p-2 text-muted text-xs">No files found in /data.</div>`;
                 return;
             }
-            container.innerHTML = itemList.map(item => `
-                <div class="row-between p-2 cursor-pointer border-b text-sm" onclick="${item.is_dir ? `browseFolder('${item.rel_path}')` : `showRegisterForm('${item.name}', '${item.rel_path}')`}">
-                    <span class="row">${SignalML.icon(item.is_dir ? 'folder' : 'file-text', 'icon-xs')} <strong>${item.name}</strong></span>
-                    <span class="mono text-muted text-xs">${item.is_dir ? "DIR" : `${(item.size_bytes/1024).toFixed(1)} KB`}</span>
-                </div>
+            const rowsHtml = itemList.map(item => `
+                <button type="button" class="list-item" data-mount-dir="${item.is_dir ? "true" : "false"}" data-name="${SignalML.escapeHtml(item.name)}" data-path="${SignalML.escapeHtml(item.rel_path)}">
+                    ${SignalML.icon(item.is_dir ? 'folder' : 'file-text', 'icon-xs')}
+                    <span class="fw-600 truncate">${SignalML.escapeHtml(item.name)}</span>
+                    <span class="list-item-meta">${item.is_dir ? "DIR" : `${(Number(item.size_bytes || 0) / 1024).toFixed(1)} KB`}</span>
+                </button>
             `).join("");
+            const emptySubHtml = itemList.length === 0 ? `<div class="p-2 text-muted text-xs">Folder is empty.</div>` : "";
+            container.innerHTML = `<div class="list list-bordered">${upRowHtml}${rowsHtml}</div>${emptySubHtml}`;
         } catch (e) {
-            SignalML.toast(`Mount browse error: ${e.message}`, "error");
+            const errMsg = SignalML.escapeHtml(e.message);
+            container.innerHTML = (upRowHtml ? `<div class="list list-bordered">${upRowHtml}</div>` : "")
+                + `<div class="p-2 text-danger text-xs">${SignalML.icon('circle-x', 'icon-xs')} ${errMsg}</div>`;
+            SignalML.toast(`Mount browse error: ${errMsg}`, "error");
         }
     }
 
-    function browseFolder(path) {
-        document.getElementById("mount-subpath").value = path;
-        scanMount();
-    }
+    document.getElementById("mount-files-list").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-mount-dir]");
+        if (!btn) return;
+        const isDir = btn.dataset.mountDir === "true";
+        const targetPath = btn.dataset.path || "";
+        const targetName = btn.dataset.name || "";
+        if (isDir) {
+            document.getElementById("mount-subpath").value = targetPath;
+            scanMount();
+        } else {
+            showRegisterForm(targetName, targetPath);
+        }
+    });
 
-    document.getElementById("mount-browse-btn").onclick = scanMount;
+    document.getElementById("mount-browse-btn").addEventListener("click", scanMount);
+    document.getElementById("mount-subpath").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            scanMount();
+        }
+    });
 
     let previewState = {
         mode: "raw", // "raw" or "dataset"
         datasetId: null,
         filePath: null,
+        schemaInitKey: null,
         allColumns: [],
         excludedColumns: new Set(),
         activeColumns: [],
@@ -418,26 +531,53 @@
         previewRows: [],
         sampleWaveforms: [],
         selectedRowIdx: 0,
+        pendingRowIdx: null,
         chartInstance: null,
         columnSchema: [],
         suggestedSequenceGroups: [],
         sequenceGroups: [],
-        sequenceStackMode: "multichannel"
+        sequenceStackMode: "multichannel",
+        showAllSchemaCols: false,
+        showAllChipCols: false
     };
+
+    function setPaneOpen(panelId, btnId, isOpen) {
+        const panel = document.getElementById(panelId);
+        const btn = document.getElementById(btnId);
+        if (panel) {
+            panel.classList.toggle("is-hidden", !isOpen);
+        }
+        if (btn) {
+            btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+            btn.classList.toggle("active", isOpen);
+            btn.classList.toggle("btn-primary", isOpen);
+            btn.classList.toggle("btn-secondary", !isOpen);
+            if (btnId === "btn-toggle-schema-pane") {
+                btn.classList.toggle("text-accent", !isOpen);
+            }
+        }
+    }
 
     function toggleSchemaPanel() {
         const p = document.getElementById("schema-inspector-panel");
-        if (p) p.style.display = p.style.display === "none" ? "block" : "none";
+        if (!p) return;
+        setPaneOpen("schema-inspector-panel", "btn-toggle-schema-pane", p.classList.contains("is-hidden"));
     }
 
     function toggleColumnPanel() {
         const p = document.getElementById("column-mgmt-panel");
-        p.style.display = p.style.display === "none" ? "block" : "none";
+        if (!p) return;
+        setPaneOpen("column-mgmt-panel", "btn-toggle-columns-pane", p.classList.contains("is-hidden"));
     }
+
+    document.getElementById("btn-toggle-schema-pane").addEventListener("click", toggleSchemaPanel);
+    document.getElementById("btn-toggle-columns-pane").addEventListener("click", toggleColumnPanel);
 
     function renderSchemaInspector(filterText = "") {
         const tbody = document.getElementById("schema-tbody");
+        const tableWrap = document.getElementById("schema-table-wrap");
         if (!tbody) return;
+        const prevScroll = tableWrap ? tableWrap.scrollTop : 0;
 
         const ft = filterText.toLowerCase().trim();
         const cols = (previewState.columnSchema || []).filter(c => !ft || String(c.name).toLowerCase().includes(ft));
@@ -447,7 +587,10 @@
             return;
         }
 
-        tbody.innerHTML = cols.map(c => {
+        const isCapped = !previewState.showAllSchemaCols && cols.length > WIDE_COL_RENDER_CAP;
+        const visibleCols = isCapped ? cols.slice(0, WIDE_COL_RENDER_CAP) : cols;
+
+        let html = visibleCols.map(c => {
             const role = c.inferred_role || "input";
             const type = c.inferred_type || "numeric";
 
@@ -461,18 +604,22 @@
             } else if (type === "sequence") {
                 const group = (previewState.sequenceGroups || []).find(g => (g.columns || []).includes(c.name));
                 const chName = group ? (group.channel_name || group.name) : "Signal";
-                statusHtml = `<span class="badge badge-accent">1D Signal (${chName})</span>`;
+                statusHtml = `<span class="badge badge-accent">1D Signal (${SignalML.escapeHtml(chName)})</span>`;
             } else {
                 statusHtml = `<span class="badge badge-mono">Raw Signal Value</span>`;
             }
 
-            const sampleStr = (c.sample_values || []).map(v => typeof v === 'number' ? v.toFixed(3) : String(v)).slice(0, 4).join(", ") || "—";
+            const sampleStr = (c.sample_values || [])
+                .map(v => typeof v === "number" ? (Number.isFinite(v) ? v.toFixed(3) : "—") : String(v))
+                .slice(0, 4)
+                .join(", ") || "—";
+            const escapedName = SignalML.escapeHtml(c.name);
 
             return `
                 <tr>
-                    <td class="mono fw-600 text-primary">${c.name}</td>
+                    <td class="mono fw-600 text-primary">${escapedName}</td>
                     <td>
-                        <select class="form-control form-control-sm text-xs py-0" onchange="updateColumnRole('${c.name.replace(/'/g, "\\'")}', this.value)">
+                        <select class="form-control form-control-sm text-xs" data-schema-action="role" data-col="${escapedName}">
                             <option value="input" ${role === "input" ? "selected" : ""}>Input (Feature)</option>
                             <option value="output" ${role === "output" ? "selected" : ""}>Output (Target)</option>
                             <option value="id" ${role === "id" ? "selected" : ""}>ID (Sample ID)</option>
@@ -480,42 +627,152 @@
                         </select>
                     </td>
                     <td>
-                        <select class="form-control form-control-sm text-xs py-0" onchange="updateColumnType('${c.name.replace(/'/g, "\\'")}', this.value)">
+                        <select class="form-control form-control-sm text-xs" data-schema-action="type" data-col="${escapedName}">
                             <option value="numeric" ${type === "numeric" ? "selected" : ""}>Numeric (Scalar)</option>
+                            <option value="categorical" ${type === "categorical" ? "selected" : ""}>Categorical</option>
                             <option value="sequence" ${type === "sequence" ? "selected" : ""}>Sequential (1D-Signal)</option>
                         </select>
                     </td>
                     <td>${statusHtml}</td>
-                    <td class="num mono text-muted text-xs">${c.unique_count || 0}</td>
-                    <td class="mono text-muted text-xs truncate max-w-sm">${sampleStr}</td>
+                    <td class="num mono text-muted text-xs">${Number(c.unique_count || 0)}</td>
+                    <td class="mono text-muted text-xs truncate max-w-sm">${SignalML.escapeHtml(sampleStr)}</td>
                 </tr>
             `;
         }).join("");
+
+        if (cols.length > WIDE_COL_RENDER_CAP) {
+            if (isCapped) {
+                html += `
+                    <tr>
+                        <td colspan="6" class="text-center text-xs text-muted p-2">
+                            Showing first ${WIDE_COL_RENDER_CAP} of ${cols.length} columns. Use search above or
+                            <button type="button" class="btn btn-secondary btn-xs ml-1" data-schema-toggle-cap="expand">Show all ${cols.length} columns</button>
+                        </td>
+                    </tr>
+                `;
+            } else {
+                html += `
+                    <tr>
+                        <td colspan="6" class="text-center text-xs text-muted p-2">
+                            Showing all ${cols.length} columns.
+                            <button type="button" class="btn btn-secondary btn-xs ml-1" data-schema-toggle-cap="collapse">Collapse to ${WIDE_COL_RENDER_CAP}</button>
+                        </td>
+                    </tr>
+                `;
+            }
+        }
+
+        tbody.innerHTML = html;
+        if (tableWrap) tableWrap.scrollTop = prevScroll;
     }
 
-    function filterSchemaTable(val) {
-        renderSchemaInspector(val);
+    document.getElementById("schema-tbody").addEventListener("change", (e) => {
+        const sel = e.target.closest("select[data-schema-action]");
+        if (!sel) return;
+        const colName = sel.dataset.col;
+        const action = sel.dataset.schemaAction;
+        if (action === "role") {
+            updateColumnRole(colName, sel.value);
+        } else if (action === "type") {
+            updateColumnType(colName, sel.value);
+        }
+    });
+
+    document.getElementById("schema-tbody").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-schema-toggle-cap]");
+        if (!btn) return;
+        previewState.showAllSchemaCols = btn.dataset.schemaToggleCap === "expand";
+        const searchEl = document.getElementById("schema-col-search");
+        renderSchemaInspector(searchEl ? searchEl.value : "");
+    });
+
+    document.getElementById("schema-col-search").addEventListener("input", (e) => {
+        renderSchemaInspector(e.target.value);
+    });
+
+    function syncExclusionDisplays() {
+        const countEl = document.getElementById("reg-exclude-count");
+        if (countEl) countEl.textContent = previewState.excludedColumns.size;
+    }
+
+    function removeColumnsFromSequenceGroups(colSet) {
+        if (!previewState.sequenceGroups || previewState.sequenceGroups.length === 0) return;
+        const nextGroups = [];
+        for (const g of previewState.sequenceGroups) {
+            const remaining = (g.columns || []).filter(c => !colSet.has(c));
+            if (remaining.length > 0) {
+                nextGroups.push({ ...g, columns: remaining, count: remaining.length });
+            }
+        }
+        previewState.sequenceGroups = nextGroups;
+        const patternInput = document.getElementById("seq-pattern-input");
+        if (patternInput) {
+            patternInput.value = nextGroups.map(g => g.pattern).join(", ");
+        }
     }
 
     function updateColumnRole(colName, newRole) {
         const item = (previewState.columnSchema || []).find(c => c.name === colName);
-        if (item) {
-            item.inferred_role = newRole;
-            if (newRole === "ignore") {
-                previewState.excludedColumns.add(colName);
+        if (!item) return;
+
+        const prevRole = item.inferred_role;
+        item.inferred_role = newRole;
+
+        const labelInput = document.getElementById("reg-label");
+        let needsPreviewRefresh = false;
+
+        if (newRole === "output") {
+            // Ensure single output target column across schema
+            (previewState.columnSchema || []).forEach(c => {
+                if (c.name !== colName && c.inferred_role === "output") {
+                    c.inferred_role = "input";
+                }
+            });
+            previewState.excludedColumns.delete(colName);
+            removeColumnsFromSequenceGroups(new Set([colName]));
+            if (labelInput) {
+                labelInput.value = colName;
+            }
+            if (!item._userSetType && item.unique_count > 0 && item.unique_count <= 20) {
+                item.inferred_type = "categorical";
+            }
+            needsPreviewRefresh = true;
+        } else {
+            if (prevRole === "output" && labelInput && labelInput.value.trim() === colName) {
+                labelInput.value = "";
+                needsPreviewRefresh = true;
+            }
+            if (newRole === "id" || newRole === "ignore") {
+                if (!previewState.excludedColumns.has(colName)) {
+                    previewState.excludedColumns.add(colName);
+                    needsPreviewRefresh = true;
+                }
+                removeColumnsFromSequenceGroups(new Set([colName]));
             } else {
-                previewState.excludedColumns.delete(colName);
+                if (previewState.excludedColumns.has(colName)) {
+                    previewState.excludedColumns.delete(colName);
+                    needsPreviewRefresh = true;
+                }
             }
         }
+
+        syncExclusionDisplays();
         updateOutputTaskBadge();
-        renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
-        renderColumnChips();
+        const searchVal = document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "";
+        renderSchemaInspector(searchVal);
+        renderSequenceSuggestions();
+        renderColumnChips(document.getElementById("col-search-input") ? document.getElementById("col-search-input").value : "");
+
+        if (needsPreviewRefresh && previewState.mode === "raw") {
+            triggerRawPreview();
+        }
     }
 
     function updateColumnType(colName, newType) {
         const item = (previewState.columnSchema || []).find(c => c.name === colName);
         if (item) {
             item.inferred_type = newType;
+            item._userSetType = true;
         }
         updateOutputTaskBadge();
         renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
@@ -528,13 +785,15 @@
 
         const outItem = (previewState.columnSchema || []).find(c => c.inferred_role === "output");
         if (outItem) {
-            const isClassification = (outItem.unique_count > 0 && outItem.unique_count <= 20) || outItem.inferred_type === "categorical";
+            const isClassification = outItem.inferred_type === "categorical"
+                || (!outItem.inferred_type && outItem.unique_count > 0 && outItem.unique_count <= 20);
+            const escapedOutName = SignalML.escapeHtml(outItem.name);
             if (isClassification) {
                 outBadge.className = "badge badge-success";
-                outBadge.innerHTML = `${SignalML.icon('target', 'icon-xs')} Classification Target: ${outItem.name} (${outItem.unique_count || 'N'} classes)`;
+                outBadge.innerHTML = `${SignalML.icon('target', 'icon-xs')} Classification Target: ${escapedOutName} (${Number(outItem.unique_count || 0) || 'N'} classes)`;
             } else {
                 outBadge.className = "badge badge-warning";
-                outBadge.innerHTML = `${SignalML.icon('trending-up', 'icon-xs')} Regression Target: ${outItem.name}`;
+                outBadge.innerHTML = `${SignalML.icon('trending-up', 'icon-xs')} Regression Target: ${escapedOutName}`;
             }
         } else {
             outBadge.className = "badge badge-accent";
@@ -544,10 +803,10 @@
         const seqCols = (previewState.columnSchema || []).filter(c => c.inferred_type === "sequence" && c.inferred_role === "input");
         if (seqBadge) {
             const numGroups = (previewState.sequenceGroups && previewState.sequenceGroups.length) || 0;
-            const rowCountStr = previewState.totalRows || 'N';
+            const rowCountStr = previewState.totalRows || "N";
 
             if (numGroups > 1) {
-                seqBadge.style.display = "inline-flex";
+                seqBadge.classList.remove("is-hidden");
                 const channelNames = previewState.sequenceGroups.map(g => g.channel_name || g.prefix || g.name).join(", ");
                 const l = previewState.sequenceGroups[0].columns ? previewState.sequenceGroups[0].columns.length : 0;
                 const c = numGroups;
@@ -557,16 +816,16 @@
                     seqBadge.textContent = `1D-CNN Multi-Channel Tensor: (${rowCountStr}, ${l}, ${c}) [Channels: ${channelNames}]`;
                 }
             } else if (numGroups === 1) {
-                seqBadge.style.display = "inline-flex";
+                seqBadge.classList.remove("is-hidden");
                 const g = previewState.sequenceGroups[0];
                 const chName = g.channel_name || g.prefix || "signal";
                 const l = g.columns ? g.columns.length : seqCols.length;
                 seqBadge.textContent = `1D-Sequence Tensor: (${rowCountStr}, ${l}, 1) [Channel: ${chName}]`;
             } else if (seqCols.length > 0) {
-                seqBadge.style.display = "inline-flex";
+                seqBadge.classList.remove("is-hidden");
                 seqBadge.textContent = `1D-Sequence Tensor: (${rowCountStr}, ${seqCols.length}, 1)`;
             } else {
-                seqBadge.style.display = "none";
+                seqBadge.classList.add("is-hidden");
             }
         }
     }
@@ -618,6 +877,25 @@
         return result;
     }
 
+    function applySequenceColumnSetToSchema(matchedColsSet) {
+        let excludedChanged = false;
+        (previewState.columnSchema || []).forEach(col => {
+            if (matchedColsSet.has(col.name)) {
+                col.inferred_type = "sequence";
+                col.inferred_role = "input";
+                if (previewState.excludedColumns.delete(col.name)) {
+                    excludedChanged = true;
+                }
+            } else if (col.inferred_type === "sequence") {
+                col.inferred_type = "numeric";
+            }
+        });
+        if (excludedChanged) {
+            syncExclusionDisplays();
+            renderColumnChips(document.getElementById("col-search-input") ? document.getElementById("col-search-input").value : "");
+        }
+    }
+
     function autoGroupAllChannelsForCNN() {
         const clientGroups = detectColumnPrefixGroups(previewState.allColumns);
         const backendGroups = previewState.suggestedSequenceGroups || [];
@@ -643,19 +921,12 @@
             return;
         }
 
-        const normMethod = "none";
-
         const allGroupCols = new Set();
         detectedGroups.forEach(g => {
             (g.columns || []).forEach(c => allGroupCols.add(c));
         });
 
-        (previewState.columnSchema || []).forEach(col => {
-            if (allGroupCols.has(col.name)) {
-                col.inferred_type = "sequence";
-                col.inferred_role = "input";
-            }
-        });
+        applySequenceColumnSetToSchema(allGroupCols);
 
         previewState.sequenceGroups = detectedGroups.map(g => ({
             name: g.name || ("channel_" + (g.channel_name || g.prefix)),
@@ -664,7 +935,7 @@
             pattern: g.pattern,
             columns: g.columns,
             count: g.columns.length,
-            normalization: normMethod
+            normalization: "none"
         }));
 
         previewState.sequenceStackMode = previewState.sequenceStackMode || "multichannel";
@@ -683,9 +954,12 @@
         renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
         renderSequenceSuggestions();
 
-        const chList = detectedGroups.map(g => g.channel_name || g.prefix).join(", ");
+        const chList = detectedGroups.map(g => SignalML.escapeHtml(g.channel_name || g.prefix)).join(", ");
         SignalML.toast(`Auto-grouped ${detectedGroups.length} channels (${allGroupCols.size} cols) for 1D-CNN: [${chList}]`, "success");
     }
+
+    document.getElementById("btn-autogroup-all-channels").addEventListener("click", autoGroupAllChannelsForCNN);
+    document.getElementById("btn-group-seq").addEventListener("click", () => applySequenceGrouping());
 
     function renderSequenceSuggestions() {
         const container = document.getElementById("seq-suggestions-row");
@@ -717,11 +991,8 @@
         const selectedPatterns = new Set((previewState.sequenceGroups || []).map(g => g.pattern));
 
         let html = `
-            <div class="row flex-wrap gap-2 align-items-center w-full">
-                <button type="button" class="btn btn-accent btn-sm fw-600" onclick="autoGroupAllChannelsForCNN()" title="Select all ${suggestions.length} prefix series as multi-channel 1D-CNN">
-                    ${SignalML.icon('zap', 'icon-xs')} <span>⚡ Auto-Group All (${suggestions.length} Channels)</span>
-                </button>
-                <span class="text-muted text-micro fw-600 ml-1">Detected Channels:</span>
+            <div class="row flex-wrap gap-2 items-center w-full">
+                <span class="text-muted text-micro fw-600">Detected Channels:</span>
         `;
 
         suggestions.forEach((sg, idx) => {
@@ -729,17 +1000,20 @@
             const btnClass = isSel ? "btn btn-primary btn-sm mono text-xs" : "btn btn-secondary btn-sm mono text-xs";
             const iconName = isSel ? "check" : "plus";
             const chName = sg.channel_name || sg.prefix || `Ch${idx + 1}`;
+            const escapedCh = SignalML.escapeHtml(chName);
+            const escapedPat = SignalML.escapeHtml(sg.pattern);
+            const escapedName = SignalML.escapeHtml(sg.name || "");
             html += `
-                <button type="button" class="${btnClass}" onclick="toggleChannelGroup('${sg.pattern.replace(/'/g, "\\'")}', '${(sg.name || '').replace(/'/g, "\\'")}')" title="Toggle channel ${chName} in/out of sequence tensor">
-                    ${SignalML.icon(iconName, 'icon-xs')} <span>${chName}: ${sg.pattern} (${sg.count} cols)</span>
+                <button type="button" class="${btnClass}" data-seq-toggle="true" data-pattern="${escapedPat}" data-name="${escapedName}" title="Toggle channel ${escapedCh} in/out of sequence tensor">
+                    ${SignalML.icon(iconName, 'icon-xs')} <span>${escapedCh}: ${escapedPat} (${Number(sg.count || 0)} cols)</span>
                 </button>
             `;
         });
 
         html += `
-                <div class="row gap-1 align-items-center ml-auto">
+                <div class="row gap-1 items-center ml-auto">
                     <label class="text-muted text-micro fw-600" for="seq-stack-mode-select">Stack Mode:</label>
-                    <select id="seq-stack-mode-select" class="form-control form-control-sm text-xs py-0" onchange="updateSequenceStackMode(this.value)">
+                    <select id="seq-stack-mode-select" class="form-control form-control-sm text-xs">
                         <option value="multichannel" ${(previewState.sequenceStackMode || "multichannel") === "multichannel" ? "selected" : ""}>Multi-Channel 3D (N, L, C)</option>
                         <option value="concat" ${previewState.sequenceStackMode === "concat" ? "selected" : ""}>Single Concatenated 1D (N, L*C, 1)</option>
                     </select>
@@ -748,6 +1022,18 @@
         `;
         container.innerHTML = html;
     }
+
+    document.getElementById("seq-suggestions-row").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-seq-toggle='true']");
+        if (!btn) return;
+        toggleChannelGroup(btn.dataset.pattern || "", btn.dataset.name || "");
+    });
+
+    document.getElementById("seq-suggestions-row").addEventListener("change", (e) => {
+        if (e.target && e.target.id === "seq-stack-mode-select") {
+            updateSequenceStackMode(e.target.value);
+        }
+    });
 
     function toggleChannelGroup(pattern, name) {
         const clientGroups = detectColumnPrefixGroups(previewState.allColumns);
@@ -759,10 +1045,7 @@
         const currentGroups = previewState.sequenceGroups || [];
         const existingIdx = currentGroups.findIndex(g => g.pattern === pattern || g.name === name);
 
-        const normMethod = "none";
-
         if (existingIdx >= 0) {
-            // Remove group
             currentGroups.splice(existingIdx, 1);
             const remainingCols = new Set();
             currentGroups.forEach(g => (g.columns || []).forEach(c => remainingCols.add(c)));
@@ -771,9 +1054,8 @@
                     col.inferred_type = "numeric";
                 }
             });
-            SignalML.toast(`Removed channel ${target.channel_name || target.prefix}`, "info");
+            SignalML.toast(`Removed channel ${SignalML.escapeHtml(target.channel_name || target.prefix)}`, "info");
         } else {
-            // Add group
             const chName = target.channel_name || target.prefix || ("channel_" + (currentGroups.length + 1));
             currentGroups.push({
                 name: target.name || ("channel_" + chName),
@@ -782,16 +1064,19 @@
                 pattern: target.pattern,
                 columns: target.columns,
                 count: target.columns.length,
-                normalization: normMethod
+                normalization: "none"
             });
             const targetColSet = new Set(target.columns);
             (previewState.columnSchema || []).forEach(col => {
                 if (targetColSet.has(col.name)) {
                     col.inferred_type = "sequence";
                     col.inferred_role = "input";
+                    previewState.excludedColumns.delete(col.name);
                 }
             });
-            SignalML.toast(`Added channel ${chName} (${target.columns.length} cols)`, "success");
+            syncExclusionDisplays();
+            renderColumnChips(document.getElementById("col-search-input") ? document.getElementById("col-search-input").value : "");
+            SignalML.toast(`Added channel ${SignalML.escapeHtml(chName)} (${target.columns.length} cols)`, "success");
         }
 
         previewState.sequenceGroups = currentGroups;
@@ -810,45 +1095,60 @@
         updateOutputTaskBadge();
     }
 
-    function useSequenceSuggestion(pattern, name) {
-        toggleChannelGroup(pattern, name);
+    function _escapeRegex(str) {
+        return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+
+    function _extractChannelNameFromPattern(pat, fallbackIdx = 0) {
+        const rangeMatch = pat.match(/^([a-zA-Z0-9_]*?)(\d+)\s*-\s*([a-zA-Z0-9_]*?)(\d+)$/);
+        if (rangeMatch) {
+            const pfx = (rangeMatch[1] || "").replace(/_+$/, "");
+            return pfx || (fallbackIdx > 0 ? `channel_${fallbackIdx}` : "signal");
+        }
+        const stripped = pat.replace(/\*+$/, "").replace(/_+$/, "");
+        return stripped || (fallbackIdx > 0 ? `channel_${fallbackIdx}` : "signal");
     }
 
     function _matchPatternColumns(pattern, allCols) {
         let matched = [];
-        const rangeMatch = pattern.match(/^([a-zA-Z_]*?)(\d+)\s*-\s*([a-zA-Z_]*?)(\d+)$/);
+        const rangeMatch = pattern.match(/^([a-zA-Z0-9_]*?)(\d+)\s*-\s*([a-zA-Z0-9_]*?)(\d+)$/);
         if (rangeMatch) {
             const pfx = rangeMatch[1];
-            const startNum = parseInt(rangeMatch[2]);
-            const endNum = parseInt(rangeMatch[4]);
+            const startNum = parseInt(rangeMatch[2], 10);
+            const endNum = parseInt(rangeMatch[4], 10);
             const [minN, maxN] = startNum <= endNum ? [startNum, endNum] : [endNum, startNum];
             if (!pfx) {
                 if (0 <= minN && maxN < allCols.length) {
                     matched = allCols.slice(minN, maxN + 1);
                 } else {
                     matched = allCols.filter(c => {
-                        const n = parseInt(c);
-                        return !isNaN(n) && n >= minN && n <= maxN;
+                        const n = parseInt(c, 10);
+                        return !isNaN(n) && String(n) === String(c).trim() && n >= minN && n <= maxN;
                     });
                 }
             } else {
-                matched = allCols.filter(c => {
-                    const m = c.match(new RegExp(`^${pfx}(\\d+)$`));
+                const colRx = new RegExp(`^${_escapeRegex(pfx)}(\\d+)$`);
+                const matchedItems = [];
+                allCols.forEach(c => {
+                    const m = String(c).match(colRx);
                     if (m) {
-                        const n = parseInt(m[1]);
-                        return n >= minN && n <= maxN;
+                        const n = parseInt(m[1], 10);
+                        if (n >= minN && n <= maxN) {
+                            matchedItems.push({ col: String(c), num: n });
+                        }
                     }
-                    return false;
                 });
+                matchedItems.sort((a, b) => a.num - b.num);
+                matched = matchedItems.map(it => it.col);
             }
         } else if (pattern.includes("*")) {
             const prefix = pattern.replace("*", "");
-            matched = allCols.filter(c => c.startsWith(prefix));
+            matched = allCols.filter(c => String(c).startsWith(prefix));
         } else if (pattern.includes(",")) {
             const parts = pattern.split(",").map(p => p.trim());
-            matched = allCols.filter(c => parts.includes(c));
+            matched = allCols.filter(c => parts.includes(String(c)));
         } else {
-            matched = allCols.filter(c => c === pattern);
+            matched = allCols.filter(c => String(c) === pattern);
         }
         return matched;
     }
@@ -861,10 +1161,7 @@
             return;
         }
 
-        const normMethod = "none";
         const allCols = previewState.allColumns || [];
-
-        // Check if multiple comma-separated patterns were entered (e.g. "s0-s511, a_0-a_511, dvdt_0-dvdt_511")
         const tokens = rawInput.split(",").map(t => t.trim()).filter(Boolean);
         const isMultiChannelInput = tokens.length > 1 && tokens.some(t => t.includes("-") || t.includes("*"));
 
@@ -875,8 +1172,7 @@
                 const subCols = _matchPatternColumns(tok, allCols);
                 if (subCols.length > 0) {
                     subCols.forEach(c => allMatched.add(c));
-                    const pfxMatch = tok.match(/^([a-zA-Z_]+)/);
-                    const chName = pfxMatch ? pfxMatch[1].replace(/_+$/, "") : `channel_${idx + 1}`;
+                    const chName = _extractChannelNameFromPattern(tok, idx + 1);
                     newGroups.push({
                         name: "channel_" + chName,
                         channel_name: chName,
@@ -884,23 +1180,17 @@
                         pattern: tok,
                         columns: subCols,
                         count: subCols.length,
-                        normalization: normMethod
+                        normalization: "none"
                     });
                 }
             });
 
             if (newGroups.length === 0) {
-                SignalML.toast(`No columns matched patterns in '${rawInput}'`, "error");
+                SignalML.toast(`No columns matched patterns in '${SignalML.escapeHtml(rawInput)}'`, "error");
                 return;
             }
 
-            (previewState.columnSchema || []).forEach(col => {
-                if (allMatched.has(col.name)) {
-                    col.inferred_type = "sequence";
-                    col.inferred_role = "input";
-                }
-            });
-
+            applySequenceColumnSetToSchema(allMatched);
             previewState.sequenceGroups = newGroups;
             previewState.sequenceStackMode = previewState.sequenceStackMode || "multichannel";
             updateOutputTaskBadge();
@@ -912,21 +1202,14 @@
 
         const matched = _matchPatternColumns(rawInput, allCols);
         if (matched.length === 0) {
-            SignalML.toast(`No columns matched pattern '${rawInput}'`, "error");
+            SignalML.toast(`No columns matched pattern '${SignalML.escapeHtml(rawInput)}'`, "error");
             return;
         }
 
         const matchedSet = new Set(matched);
-        (previewState.columnSchema || []).forEach(col => {
-            if (matchedSet.has(col.name)) {
-                col.inferred_type = "sequence";
-                col.inferred_role = "input";
-            }
-        });
+        applySequenceColumnSetToSchema(matchedSet);
 
-        const pfxMatch = rawInput.match(/^([a-zA-Z_]+)/);
-        const chName = pfxMatch ? pfxMatch[1].replace(/_+$/, "") : "signal";
-
+        const chName = _extractChannelNameFromPattern(rawInput, 0);
         previewState.sequenceGroups = [{
             name: "channel_" + chName,
             channel_name: chName,
@@ -934,7 +1217,7 @@
             pattern: rawInput,
             columns: matched,
             count: matched.length,
-            normalization: normMethod
+            normalization: "none"
         }];
 
         updateOutputTaskBadge();
@@ -946,32 +1229,122 @@
     function showRegisterForm(name, path, analysis = null) {
         const regCard = document.getElementById("register-card");
         regCard.classList.remove("is-hidden");
-        regCard.style.display = "block";
-        document.getElementById("reg-name").value = name.replace(/\.[^/.]+$/, "");
-        document.getElementById("reg-filepath").value = path;
+
+        document.getElementById("reg-name").value = (name || "").replace(/\.[^/.]+$/, "");
+        document.getElementById("reg-filepath").value = path || "";
+
+        // Reset form defaults cleanly
+        const delimEl = document.getElementById("reg-delim");
+        const headerEl = document.getElementById("reg-header");
+        const transposeEl = document.getElementById("reg-transpose");
+        const labelEl = document.getElementById("reg-label");
+        const missingEl = document.getElementById("reg-missing");
+        const seqPatternEl = document.getElementById("seq-pattern-input");
+        const schemaSearchEl = document.getElementById("schema-col-search");
+        const chipSearchEl = document.getElementById("col-search-input");
+        const rowJumpEl = document.getElementById("row-jump-input");
+
+        const isTsv = String(name || "").toLowerCase().endsWith(".tsv");
+        delimEl.value = isTsv ? "\t" : ",";
+        headerEl.value = "false";
+        transposeEl.value = "false";
+        labelEl.value = "";
+        missingEl.value = "zero";
+        if (seqPatternEl) seqPatternEl.value = "";
+        if (schemaSearchEl) schemaSearchEl.value = "";
+        if (chipSearchEl) chipSearchEl.value = "";
+        if (rowJumpEl) rowJumpEl.value = "";
 
         if (analysis) {
             if (analysis.detected_delimiter) {
-                document.getElementById("reg-delim").value = analysis.detected_delimiter;
+                let dVal = analysis.detected_delimiter;
+                if (dVal === "\\t") dVal = "\t";
+                const validDelims = Array.from(delimEl.options).map(o => o.value);
+                delimEl.value = validDelims.includes(dVal) ? dVal : "auto";
             }
             if (analysis.detected_has_header !== undefined) {
-                document.getElementById("reg-header").value = String(analysis.detected_has_header);
+                headerEl.value = String(Boolean(analysis.detected_has_header));
             }
-            if (analysis.is_1d_continuous) {
-                document.getElementById("reg-transpose").value = "true";
-            } else {
-                document.getElementById("reg-transpose").value = "false";
-            }
+            transposeEl.value = analysis.is_1d_continuous ? "true" : "false";
         }
 
+        // Reset previewState to prevent stale state leaks
         previewState.mode = "raw";
-        previewState.filePath = path;
+        previewState.datasetId = null;
+        previewState.filePath = path || "";
+        previewState.schemaInitKey = null;
+        previewState.allColumns = [];
+        previewState.activeColumns = [];
+        previewState.suggestedIdCols = [];
+        previewState.excludedColumns = new Set();
+        previewState.columnSchema = [];
+        previewState.suggestedSequenceGroups = [];
+        previewState.sequenceGroups = [];
+        previewState.sequenceStackMode = "multichannel";
+        previewState.totalRows = 0;
         previewState.offset = 0;
+        previewState.selectedRowIdx = 0;
+        previewState.pendingRowIdx = 0;
+        previewState.showAllSchemaCols = false;
+        previewState.showAllChipCols = false;
+
+        syncExclusionDisplays();
+        setPaneOpen("schema-inspector-panel", "btn-toggle-schema-pane", false);
+        setPaneOpen("column-mgmt-panel", "btn-toggle-columns-pane", false);
+
+        triggerRawPreview({ scrollIntoView: true });
+    }
+
+    function onRegFormatOptionChange() {
+        previewState.offset = 0;
+        previewState.pendingRowIdx = 0;
         previewState.excludedColumns.clear();
+        previewState.sequenceGroups = [];
+        previewState.schemaInitKey = null;
+        const seqPatternEl = document.getElementById("seq-pattern-input");
+        if (seqPatternEl) seqPatternEl.value = "";
+        syncExclusionDisplays();
         triggerRawPreview();
     }
 
-    async function triggerRawPreview() {
+    function onRegLabelChange() {
+        const labelVal = document.getElementById("reg-label").value.trim();
+        if (previewState.columnSchema && previewState.columnSchema.length > 0) {
+            let matchedCol = previewState.columnSchema.find(c => c.name === labelVal);
+            if (!matchedCol && /^\d+$/.test(labelVal)) {
+                const idx = parseInt(labelVal, 10);
+                if (idx >= 0 && idx < previewState.columnSchema.length) {
+                    matchedCol = previewState.columnSchema[idx];
+                }
+            }
+            previewState.columnSchema.forEach(c => {
+                if (matchedCol && c.name === matchedCol.name) {
+                    c.inferred_role = "output";
+                    previewState.excludedColumns.delete(c.name);
+                    if (!c._userSetType && c.unique_count > 0 && c.unique_count <= 20) {
+                        c.inferred_type = "categorical";
+                    }
+                } else if (c.inferred_role === "output") {
+                    c.inferred_role = "input";
+                }
+            });
+            if (matchedCol) {
+                removeColumnsFromSequenceGroups(new Set([matchedCol.name]));
+            }
+            syncExclusionDisplays();
+        }
+        previewState.offset = 0;
+        previewState.pendingRowIdx = 0;
+        triggerRawPreview();
+    }
+
+    document.getElementById("btn-refresh-raw-preview").addEventListener("click", () => triggerRawPreview());
+    document.getElementById("reg-delim").addEventListener("change", onRegFormatOptionChange);
+    document.getElementById("reg-header").addEventListener("change", onRegFormatOptionChange);
+    document.getElementById("reg-transpose").addEventListener("change", onRegFormatOptionChange);
+    document.getElementById("reg-label").addEventListener("change", onRegLabelChange);
+
+    async function triggerRawPreview(opts = {}) {
         const filePath = document.getElementById("reg-filepath").value;
         if (!filePath) return;
 
@@ -979,6 +1352,8 @@
         const hasHeader = document.getElementById("reg-header").value === "true";
         const transpose = document.getElementById("reg-transpose").value === "true";
         const labelCol = document.getElementById("reg-label").value.trim();
+        const schemaKey = `${filePath}|${delim}|${hasHeader}|${transpose}`;
+        const isSchemaReinit = schemaKey !== previewState.schemaInitKey;
 
         previewState.mode = "raw";
         previewState.filePath = filePath;
@@ -1003,7 +1378,7 @@
 
             const data = await SignalML.safeJson(res);
             if (!res.ok) {
-                SignalML.toast(`Preview failed: ${data.detail || data.error || res.statusText}`, "error");
+                SignalML.toast(`Preview failed: ${SignalML.escapeHtml(data.detail || data.error || res.statusText)}`, "error");
                 return;
             }
 
@@ -1015,19 +1390,32 @@
             previewState.sampleWaveforms = data.sample_waveforms || [];
             previewState.offset = data.offset || 0;
 
+            if (isSchemaReinit) {
+                previewState.schemaInitKey = schemaKey;
+                previewState.columnSchema = data.column_schema || [];
+                previewState.suggestedSequenceGroups = data.suggested_sequence_groups || [];
+                previewState.sequenceGroups = [];
+                previewState.showAllSchemaCols = false;
+                previewState.showAllChipCols = false;
+            }
+
             renderPreviewUI(data, "Raw File Preview");
 
-            // Smooth scroll into preview
-            const previewCard = document.getElementById("preview-card");
-            if (previewCard) {
-                previewCard.scrollIntoView({ behavior: "smooth", block: "start" });
+            if (opts.scrollIntoView) {
+                const previewCard = document.getElementById("preview-card");
+                if (previewCard) {
+                    previewCard.scrollIntoView({ behavior: "smooth", block: "start" });
+                }
             }
         } catch (e) {
-            SignalML.toast(`Preview Error: ${e.message}`, "error");
+            SignalML.toast(`Preview Error: ${SignalML.escapeHtml(e.message)}`, "error");
         }
     }
 
-    async function loadPreview(datasetId, offset = 0) {
+    async function loadPreview(datasetId, offset = 0, opts = {}) {
+        const regCard = document.getElementById("register-card");
+        if (regCard) regCard.classList.add("is-hidden");
+
         previewState.mode = "dataset";
         previewState.datasetId = datasetId;
         previewState.offset = offset;
@@ -1036,12 +1424,13 @@
         previewState.sequenceGroups = [];
         previewState.suggestedSequenceGroups = [];
         previewState.columnSchema = [];
+        previewState.schemaInitKey = null;
 
         try {
-            const res = await fetch(`/api/data/preview/${datasetId}?offset=${offset}&max_rows=${previewState.pageSize}`);
+            const res = await fetch(`/api/data/preview/${encodeURIComponent(datasetId)}?offset=${offset}&max_rows=${previewState.pageSize}`);
             const data = await SignalML.safeJson(res);
             if (!res.ok) {
-                SignalML.toast(`Inspect failed: ${data.detail || data.error || res.statusText}`, "error");
+                SignalML.toast(`Inspect failed: ${SignalML.escapeHtml(data.detail || data.error || res.statusText)}`, "error");
                 return;
             }
 
@@ -1056,22 +1445,81 @@
                 previewState.excludedColumns = new Set(data.excluded_columns);
             }
 
-            renderPreviewUI(data, `Registered Dataset: ${data.name}`);
-            document.getElementById("preview-card").scrollIntoView({ behavior: "smooth" });
+            renderPreviewUI(data, `Registered Dataset: ${data.name || ""}`);
+            if (opts.scrollIntoView === true || (opts.scrollIntoView !== false && offset === 0)) {
+                const previewCard = document.getElementById("preview-card");
+                if (previewCard) previewCard.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
         } catch (e) {
-            SignalML.toast(`Inspect Error: ${e.message}`, "error");
+            SignalML.toast(`Inspect Error: ${SignalML.escapeHtml(e.message)}`, "error");
         }
+    }
+
+    function clearWaveformInspector(emptyMsg = "No rows available") {
+        if (previewState.chartInstance) {
+            try { previewState.chartInstance.destroy(); } catch (_) {}
+            previewState.chartInstance = null;
+        }
+        const chartEl = document.getElementById("row-waveform-chart");
+        if (chartEl) {
+            chartEl.innerHTML = `<div class="center h-full text-xs text-muted">${SignalML.escapeHtml(emptyMsg)}</div>`;
+        }
+        const infoEl = document.getElementById("row-wf-info");
+        if (infoEl) infoEl.textContent = "—";
+        document.getElementById("wf-stat-min").textContent = "—";
+        document.getElementById("wf-stat-max").textContent = "—";
+        document.getElementById("wf-stat-mean").textContent = "—";
+        document.getElementById("wf-stat-std").textContent = "—";
     }
 
     function renderPreviewUI(data, modeTitle) {
         const previewCard = document.getElementById("preview-card");
         previewCard.classList.remove("is-hidden");
-        previewCard.style.display = "block";
 
         const totalR = data.total_rows ?? data.row_count ?? data.num_rows ?? previewState.totalRows ?? 0;
         const totalC = data.total_cols ?? data.col_count ?? data.num_cols ?? 0;
         document.getElementById("preview-mode-badge").textContent = modeTitle;
         document.getElementById("preview-shape-badge").textContent = `${totalR} rows x ${totalC} cols`;
+
+        const isDatasetMode = previewState.mode === "dataset";
+        const togglesRow = document.getElementById("preview-raw-toggles");
+        const datasetInfoBar = document.getElementById("dataset-info-bar");
+
+        if (isDatasetMode) {
+            if (togglesRow) togglesRow.classList.add("is-hidden");
+            setPaneOpen("schema-inspector-panel", "btn-toggle-schema-pane", false);
+            setPaneOpen("column-mgmt-panel", "btn-toggle-columns-pane", false);
+            if (datasetInfoBar) {
+                let shapeStr = `(${totalR}, ${totalC})`;
+                if (Array.isArray(data.seq_shape) && data.seq_shape.length > 0) {
+                    shapeStr = `Seq (${data.seq_shape.join(", ")})`;
+                    if (Array.isArray(data.tabular_shape) && data.tabular_shape.length > 0) {
+                        shapeStr += ` + Tabular (${data.tabular_shape.join(", ")})`;
+                    }
+                } else if (Array.isArray(data.tabular_shape) && data.tabular_shape.length > 0) {
+                    shapeStr = `Tabular (${data.tabular_shape.join(", ")})`;
+                }
+                const labelDisplay = data.label_col ? SignalML.escapeHtml(data.label_col) : "None";
+                const missingDisplay = SignalML.escapeHtml(data.missing_strategy || "zero");
+                const taskDisplay = data.task_type ? SignalML.escapeHtml(data.task_type) : null;
+
+                datasetInfoBar.innerHTML = `
+                    <div><strong>Rows:</strong> <span class="mono">${totalR}</span></div>
+                    <div><strong>Columns:</strong> <span class="mono">${totalC}</span></div>
+                    <div><strong>Tensor Shape:</strong> <span class="mono">${SignalML.escapeHtml(shapeStr)}</span></div>
+                    <div><strong>Label Column:</strong> <span class="mono">${labelDisplay}</span></div>
+                    <div><strong>Missing Strategy:</strong> <span class="mono">${missingDisplay}</span></div>
+                    ${taskDisplay ? `<div><strong>Task:</strong> <span class="badge badge-mono">${taskDisplay}</span></div>` : ""}
+                `;
+                datasetInfoBar.classList.remove("is-hidden");
+            }
+        } else {
+            if (togglesRow) togglesRow.classList.remove("is-hidden");
+            if (datasetInfoBar) {
+                datasetInfoBar.innerHTML = "";
+                datasetInfoBar.classList.add("is-hidden");
+            }
+        }
 
         // Update stats
         const stats = data.summary_stats || {};
@@ -1080,43 +1528,55 @@
             <div><strong>Max Amplitude:</strong> <span class="mono">${stats.max !== undefined ? Number(stats.max).toFixed(3) : '—'}</span></div>
             <div><strong>Mean:</strong> <span class="mono">${stats.mean !== undefined ? Number(stats.mean).toFixed(3) : '—'}</span></div>
             <div><strong>Std Dev:</strong> <span class="mono">${stats.std !== undefined ? Number(stats.std).toFixed(3) : '—'}</span></div>
-            <div><strong>Missing Values:</strong> <span class="mono">${data.missing_count || 0}</span></div>
-            <div><strong>Excluded Cols:</strong> <span class="text-danger fw-600 mono">${previewState.excludedColumns.size}</span></div>
+            <div><strong>Missing Values:</strong> <span class="mono">${Number(data.missing_count || 0)}</span></div>
+            ${!isDatasetMode ? `<div><strong>Excluded Cols:</strong> <span class="text-danger fw-600 mono">${previewState.excludedColumns.size}</span></div>` : ""}
         `;
 
-        document.getElementById("reg-exclude-count").textContent = previewState.excludedColumns.size;
+        syncExclusionDisplays();
 
-        if (data.column_schema && data.column_schema.length > 0) {
-            previewState.columnSchema = data.column_schema;
-        } else if (previewState.allColumns && previewState.allColumns.length > 0) {
-            previewState.columnSchema = previewState.allColumns.map(c => ({
-                name: String(c),
-                inferred_type: "numeric",
-                inferred_role: previewState.excludedColumns.has(String(c)) ? "ignore" : "input",
-                unique_count: 0,
-                sample_values: []
-            }));
-        }
-        if (data.suggested_sequence_groups) {
-            previewState.suggestedSequenceGroups = data.suggested_sequence_groups;
-        }
-        if (data.schema_config && data.schema_config.sequence_groups) {
-            previewState.sequenceGroups = data.schema_config.sequence_groups;
-            if (data.schema_config.sequence_stack_mode) {
-                previewState.sequenceStackMode = data.schema_config.sequence_stack_mode;
+        if (!isDatasetMode) {
+            if ((!previewState.columnSchema || previewState.columnSchema.length === 0) && data.column_schema && data.column_schema.length > 0) {
+                previewState.columnSchema = data.column_schema;
+            } else if ((!previewState.columnSchema || previewState.columnSchema.length === 0) && previewState.allColumns && previewState.allColumns.length > 0) {
+                previewState.columnSchema = previewState.allColumns.map(c => ({
+                    name: String(c),
+                    inferred_type: "numeric",
+                    inferred_role: previewState.excludedColumns.has(String(c)) ? "ignore" : "input",
+                    unique_count: 0,
+                    sample_values: []
+                }));
             }
+            if ((!previewState.suggestedSequenceGroups || previewState.suggestedSequenceGroups.length === 0) && data.suggested_sequence_groups) {
+                previewState.suggestedSequenceGroups = data.suggested_sequence_groups;
+            }
+            if (data.schema_config && data.schema_config.sequence_groups && previewState.sequenceGroups.length === 0) {
+                previewState.sequenceGroups = data.schema_config.sequence_groups;
+                if (data.schema_config.sequence_stack_mode) {
+                    previewState.sequenceStackMode = data.schema_config.sequence_stack_mode;
+                }
+            }
+
+            renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
+            renderSequenceSuggestions();
+            updateOutputTaskBadge();
+            renderColumnChips(document.getElementById("col-search-input") ? document.getElementById("col-search-input").value : "");
         }
 
-        renderSchemaInspector();
-        renderSequenceSuggestions();
-        updateOutputTaskBadge();
-
-        renderColumnChips();
         updatePaginationUI();
         renderTable();
 
-        if (previewState.sampleWaveforms.length > 0) {
-            selectPreviewRow(0);
+        if (previewState.sampleWaveforms.length > 0 && previewState.previewRows.length > 0) {
+            let targetIdx = 0;
+            if (previewState.pendingRowIdx === "last") {
+                targetIdx = previewState.previewRows.length - 1;
+            } else if (typeof previewState.pendingRowIdx === "number") {
+                targetIdx = Math.max(0, Math.min(previewState.pendingRowIdx, previewState.previewRows.length - 1));
+            }
+            previewState.pendingRowIdx = null;
+            selectPreviewRow(targetIdx);
+        } else {
+            previewState.pendingRowIdx = null;
+            clearWaveformInspector(totalR === 0 ? "Dataset has 0 rows" : "No waveform data");
         }
     }
 
@@ -1132,24 +1592,79 @@
             return;
         }
 
-        container.innerHTML = colsToRender.map(c => {
-            const isEx = previewState.excludedColumns.has(String(c));
-            const isSuggestedId = previewState.suggestedIdCols.includes(String(c));
-            const btnClass = isEx 
-                ? "btn btn-danger btn-xs" 
+        const isCapped = !previewState.showAllChipCols && colsToRender.length > WIDE_COL_RENDER_CAP;
+        const visibleCols = isCapped ? colsToRender.slice(0, WIDE_COL_RENDER_CAP) : colsToRender;
+
+        let html = visibleCols.map(c => {
+            const cStr = String(c);
+            const escapedCol = SignalML.escapeHtml(cStr);
+            const isEx = previewState.excludedColumns.has(cStr);
+            const isSuggestedId = previewState.suggestedIdCols.includes(cStr);
+            const btnClass = isEx
+                ? "btn btn-danger btn-xs"
                 : (isSuggestedId ? "btn btn-secondary btn-xs text-warning" : "btn btn-secondary btn-xs");
             return `
-                <button type="button" class="${btnClass}" onclick="toggleColumn('${String(c).replace(/'/g, "\\'")}')">
+                <button type="button" class="${btnClass}" data-chip-col="${escapedCol}">
                     ${SignalML.icon(isEx ? 'x' : 'check', 'icon-xs')}
-                    <strong class="mono">${c}</strong>
-                    ${isSuggestedId ? '<span class="text-xs opacity-75">[ID]</span>' : ''}
+                    <strong class="mono">${escapedCol}</strong>
+                    ${isSuggestedId ? '<span class="text-xs text-muted">[ID]</span>' : ''}
                 </button>
             `;
         }).join("");
+
+        if (colsToRender.length > WIDE_COL_RENDER_CAP) {
+            if (isCapped) {
+                html += `
+                    <span class="text-xs text-muted ml-1">Showing ${WIDE_COL_RENDER_CAP} of ${colsToRender.length}</span>
+                    <button type="button" class="btn btn-secondary btn-xs" data-chips-toggle-cap="expand">Show all ${colsToRender.length}</button>
+                `;
+            } else {
+                html += `
+                    <button type="button" class="btn btn-secondary btn-xs ml-1" data-chips-toggle-cap="collapse">Collapse to ${WIDE_COL_RENDER_CAP}</button>
+                `;
+            }
+        }
+
+        container.innerHTML = html;
     }
 
-    function filterColumnChips(text) {
-        renderColumnChips(text);
+    document.getElementById("column-chips-container").addEventListener("click", (e) => {
+        const capBtn = e.target.closest("button[data-chips-toggle-cap]");
+        if (capBtn) {
+            previewState.showAllChipCols = capBtn.dataset.chipsToggleCap === "expand";
+            const searchEl = document.getElementById("col-search-input");
+            renderColumnChips(searchEl ? searchEl.value : "");
+            return;
+        }
+        const chipBtn = e.target.closest("button[data-chip-col]");
+        if (chipBtn) {
+            toggleColumn(chipBtn.dataset.chipCol);
+        }
+    });
+
+    document.getElementById("col-search-input").addEventListener("input", (e) => {
+        renderColumnChips(e.target.value);
+    });
+
+    function syncSchemaRolesFromExcludedColumns() {
+        const labelVal = document.getElementById("reg-label") ? document.getElementById("reg-label").value.trim() : "";
+        let labelCleared = false;
+        (previewState.columnSchema || []).forEach(col => {
+            if (previewState.excludedColumns.has(col.name)) {
+                if (col.inferred_role === "output") {
+                    labelCleared = true;
+                }
+                if (col.inferred_role !== "id" && col.inferred_role !== "ignore") {
+                    col.inferred_role = "ignore";
+                }
+            } else if (col.inferred_role === "ignore" || col.inferred_role === "id") {
+                col.inferred_role = "input";
+            }
+        });
+        if (labelCleared && labelVal && previewState.excludedColumns.has(labelVal)) {
+            document.getElementById("reg-label").value = "";
+        }
+        removeColumnsFromSequenceGroups(previewState.excludedColumns);
     }
 
     function toggleColumn(colName) {
@@ -1159,8 +1674,12 @@
         } else {
             previewState.excludedColumns.add(cStr);
         }
-        document.getElementById("reg-exclude-count").textContent = previewState.excludedColumns.size;
+        syncSchemaRolesFromExcludedColumns();
+        syncExclusionDisplays();
         renderColumnChips(document.getElementById("col-search-input").value);
+        renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
+        renderSequenceSuggestions();
+        updateOutputTaskBadge();
 
         if (previewState.mode === "raw") {
             triggerRawPreview();
@@ -1171,28 +1690,41 @@
 
     function autoExcludeIdColumns() {
         let count = 0;
-        for (let c of previewState.allColumns) {
-            const low = String(c).toLowerCase().trim();
+        for (const c of previewState.allColumns) {
+            const cStr = String(c);
+            const low = cStr.toLowerCase().trim();
             if (low === "id" || low === "_id" || low === "index" || low === "idx" || low === "uid" || low.includes("id_") || low.includes("_id") || low.includes("timestamp")) {
-                previewState.excludedColumns.add(String(c));
+                previewState.excludedColumns.add(cStr);
+                const schemaItem = (previewState.columnSchema || []).find(item => item.name === cStr);
+                if (schemaItem && schemaItem.inferred_role !== "id") {
+                    schemaItem.inferred_role = "id";
+                }
                 count++;
             }
         }
+        syncSchemaRolesFromExcludedColumns();
         SignalML.toast(`Auto-disabled ${count} ID/index column(s)`, "info");
-        document.getElementById("reg-exclude-count").textContent = previewState.excludedColumns.size;
-        renderColumnChips();
+        syncExclusionDisplays();
+        renderColumnChips(document.getElementById("col-search-input").value);
+        renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
+        renderSequenceSuggestions();
+        updateOutputTaskBadge();
         if (previewState.mode === "raw") triggerRawPreview(); else renderTable();
     }
 
     function enableAllColumns() {
         previewState.excludedColumns.clear();
-        document.getElementById("reg-exclude-count").textContent = 0;
-        renderColumnChips();
+        syncSchemaRolesFromExcludedColumns();
+        syncExclusionDisplays();
+        renderColumnChips(document.getElementById("col-search-input").value);
+        renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
+        renderSequenceSuggestions();
+        updateOutputTaskBadge();
         if (previewState.mode === "raw") triggerRawPreview(); else renderTable();
     }
 
     function invertColumnSelection() {
-        for (let c of previewState.allColumns) {
+        for (const c of previewState.allColumns) {
             const cStr = String(c);
             if (previewState.excludedColumns.has(cStr)) {
                 previewState.excludedColumns.delete(cStr);
@@ -1200,15 +1732,23 @@
                 previewState.excludedColumns.add(cStr);
             }
         }
-        document.getElementById("reg-exclude-count").textContent = previewState.excludedColumns.size;
-        renderColumnChips();
+        syncSchemaRolesFromExcludedColumns();
+        syncExclusionDisplays();
+        renderColumnChips(document.getElementById("col-search-input").value);
+        renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
+        renderSequenceSuggestions();
+        updateOutputTaskBadge();
         if (previewState.mode === "raw") triggerRawPreview(); else renderTable();
     }
+
+    document.getElementById("btn-auto-exclude-ids").addEventListener("click", autoExcludeIdColumns);
+    document.getElementById("btn-enable-all-cols").addEventListener("click", enableAllColumns);
+    document.getElementById("btn-invert-cols").addEventListener("click", invertColumnSelection);
 
     function updatePaginationUI() {
         const total = previewState.totalRows;
         const totalPages = Math.max(1, Math.ceil(total / previewState.pageSize));
-        const curPage = Math.floor(previewState.offset / previewState.pageSize) + 1;
+        const curPage = total > 0 ? Math.floor(previewState.offset / previewState.pageSize) + 1 : 1;
 
         document.getElementById("preview-current-page").textContent = curPage;
         document.getElementById("preview-total-pages").textContent = totalPages;
@@ -1224,21 +1764,24 @@
         document.getElementById("btn-page-last").disabled = end >= total;
     }
 
-    function prevPage() {
+    function prevPage(targetRowIdx = 0) {
         if (previewState.offset > 0) {
+            previewState.pendingRowIdx = targetRowIdx;
             previewState.offset = Math.max(0, previewState.offset - previewState.pageSize);
             refreshCurrentPreview();
         }
     }
 
-    function nextPage() {
+    function nextPage(targetRowIdx = 0) {
         if (previewState.offset + previewState.pageSize < previewState.totalRows) {
+            previewState.pendingRowIdx = targetRowIdx;
             previewState.offset += previewState.pageSize;
             refreshCurrentPreview();
         }
     }
 
     function goToPage(p) {
+        previewState.pendingRowIdx = 0;
         previewState.offset = Math.max(0, p * previewState.pageSize);
         refreshCurrentPreview();
     }
@@ -1249,15 +1792,35 @@
     }
 
     function jumpToRow() {
-        const val = parseInt(document.getElementById("row-jump-input").value);
-        if (!isNaN(val) && val >= 0 && val < previewState.totalRows) {
-            previewState.offset = Math.floor(val / previewState.pageSize) * previewState.pageSize;
-            refreshCurrentPreview();
+        const inputEl = document.getElementById("row-jump-input");
+        const raw = inputEl ? inputEl.value.trim() : "";
+        if (!raw) {
+            SignalML.toast("Enter a row number to jump to", "warning");
+            return;
         }
+        const val = parseInt(raw, 10);
+        if (previewState.totalRows <= 0) {
+            SignalML.toast("No rows available in current dataset", "warning");
+            return;
+        }
+        if (isNaN(val) || val < 0 || val >= previewState.totalRows) {
+            SignalML.toast(`Row index must be between 0 and ${previewState.totalRows - 1}`, "warning");
+            return;
+        }
+        const targetOffset = Math.floor(val / previewState.pageSize) * previewState.pageSize;
+        const localRowIdx = val % previewState.pageSize;
+        if (targetOffset === previewState.offset && previewState.previewRows.length > localRowIdx) {
+            selectPreviewRow(localRowIdx);
+            return;
+        }
+        previewState.pendingRowIdx = localRowIdx;
+        previewState.offset = targetOffset;
+        refreshCurrentPreview();
     }
 
     function changePageSize(sz) {
-        previewState.pageSize = parseInt(sz);
+        previewState.pendingRowIdx = 0;
+        previewState.pageSize = parseInt(sz, 10) || 10;
         previewState.offset = 0;
         refreshCurrentPreview();
     }
@@ -1266,60 +1829,87 @@
         if (previewState.mode === "raw") {
             triggerRawPreview();
         } else {
-            loadPreview(previewState.datasetId, previewState.offset);
+            loadPreview(previewState.datasetId, previewState.offset, { scrollIntoView: false });
         }
     }
+
+    document.getElementById("btn-page-first").addEventListener("click", () => goToPage(0));
+    document.getElementById("btn-page-prev").addEventListener("click", () => prevPage(0));
+    document.getElementById("btn-page-next").addEventListener("click", () => nextPage(0));
+    document.getElementById("btn-page-last").addEventListener("click", goToLastPage);
+    document.getElementById("btn-row-jump").addEventListener("click", jumpToRow);
+    document.getElementById("row-jump-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            jumpToRow();
+        }
+    });
+    document.getElementById("preview-page-size").addEventListener("change", (e) => changePageSize(e.target.value));
+    document.getElementById("btn-wf-prev-row").addEventListener("click", selectPrevRow);
+    document.getElementById("btn-wf-next-row").addEventListener("click", selectNextRow);
 
     function renderTable() {
         const table = document.getElementById("preview-table");
         const cols = previewState.mode === "raw" ? previewState.activeColumns : previewState.allColumns;
-        const displayCols = cols.slice(0, 30); // show up to 30 visible cols in preview table
+        const displayCols = cols.slice(0, 30);
 
-        document.getElementById("active-cols-count-badge").textContent = `Active: ${cols.length} cols (${previewState.excludedColumns.size} excluded)`;
+        const countBadge = document.getElementById("active-cols-count-badge");
+        if (countBadge) {
+            countBadge.textContent = previewState.mode === "dataset"
+                ? `Columns: ${cols.length}`
+                : `Active: ${cols.length} cols (${previewState.excludedColumns.size} excluded)`;
+        }
 
-        let html = `<thead><tr><th class="w-auto">#</th><th class="w-auto">View</th>`;
+        let html = `<thead><tr><th class="w-auto">#</th>`;
         displayCols.forEach(c => {
-            const isEx = previewState.excludedColumns.has(String(c));
-            html += `<th class="${isEx ? 'text-muted' : ''}">${c}</th>`;
+            const cStr = String(c);
+            const isEx = previewState.mode === "raw" && previewState.excludedColumns.has(cStr);
+            html += `<th class="${isEx ? 'text-muted' : ''}">${SignalML.escapeHtml(cStr)}</th>`;
         });
         if (cols.length > 30) html += `<th>... +${cols.length - 30} more</th>`;
         html += `</tr></thead><tbody>`;
 
-        previewState.previewRows.forEach((row, i) => {
-            const absRowIdx = previewState.offset + i;
-            const isSel = i === previewState.selectedRowIdx;
-            const trClass = isSel ? ' class="is-selected cursor-pointer"' : ' class="cursor-pointer"';
-            html += `
-                <tr id="prev-row-${i}"${trClass} onclick="selectPreviewRow(${i})">
-                    <td class="mono fw-600 text-accent">${absRowIdx}</td>
-                    <td><button type="button" class="btn btn-secondary btn-xs" onclick="event.stopPropagation(); selectPreviewRow(${i})">${SignalML.icon('chart-line', 'icon-xs')} <span>Wave</span></button></td>
-            `;
-            displayCols.forEach((c, cIdx) => {
-                const val = row[cIdx];
-                const isEx = previewState.excludedColumns.has(String(c));
-                html += `<td class="mono text-xs ${isEx ? 'text-muted' : ''}">${typeof val === 'number' ? val.toFixed(3) : (val !== null ? val : '—')}</td>`;
+        if (!previewState.previewRows || previewState.previewRows.length === 0) {
+            const colSpan = 1 + displayCols.length + (cols.length > 30 ? 1 : 0);
+            html += `<tr><td colspan="${colSpan}" class="text-center text-muted p-4">No rows to display.</td></tr>`;
+        } else {
+            previewState.previewRows.forEach((row, i) => {
+                const absRowIdx = previewState.offset + i;
+                const isSel = i === previewState.selectedRowIdx;
+                const trClass = isSel ? ' class="is-selected cursor-pointer"' : ' class="cursor-pointer"';
+                html += `<tr id="prev-row-${i}"${trClass} data-row-idx="${i}"><td class="mono fw-600 text-accent">${absRowIdx}</td>`;
+                displayCols.forEach((c, cIdx) => {
+                    const val = Array.isArray(row) ? row[cIdx] : undefined;
+                    const isEx = previewState.mode === "raw" && previewState.excludedColumns.has(String(c));
+                    const formatted = typeof val === "number"
+                        ? (Number.isFinite(val) ? val.toFixed(3) : "—")
+                        : (val !== null && val !== undefined ? SignalML.escapeHtml(val) : "—");
+                    html += `<td class="mono text-xs ${isEx ? 'text-muted' : ''}">${formatted}</td>`;
+                });
+                if (cols.length > 30) html += `<td class="text-muted text-xs">...</td>`;
+                html += `</tr>`;
             });
-            if (cols.length > 30) html += `<td class="text-muted text-xs">...</td>`;
-            html += `</tr>`;
-        });
+        }
 
         html += `</tbody>`;
         table.innerHTML = html;
     }
 
+    document.getElementById("preview-table").addEventListener("click", (e) => {
+        const tr = e.target.closest("tr[data-row-idx]");
+        if (!tr) return;
+        const idx = parseInt(tr.dataset.rowIdx, 10);
+        if (!isNaN(idx)) selectPreviewRow(idx);
+    });
+
     function selectPreviewRow(localIdx) {
         if (localIdx < 0 || localIdx >= previewState.previewRows.length) return;
         previewState.selectedRowIdx = localIdx;
 
-        // Update row highlight
         previewState.previewRows.forEach((_, i) => {
             const tr = document.getElementById(`prev-row-${i}`);
             if (tr) {
-                if (i === localIdx) {
-                    tr.classList.add("is-selected");
-                } else {
-                    tr.classList.remove("is-selected");
-                }
+                tr.classList.toggle("is-selected", i === localIdx);
             }
         });
 
@@ -1329,6 +1919,8 @@
         const wf = previewState.sampleWaveforms[localIdx];
         if (wf) {
             renderWaveformChart(wf);
+        } else {
+            clearWaveformInspector("No waveform data for row");
         }
     }
 
@@ -1336,7 +1928,7 @@
         if (previewState.selectedRowIdx > 0) {
             selectPreviewRow(previewState.selectedRowIdx - 1);
         } else if (previewState.offset > 0) {
-            prevPage();
+            prevPage("last");
         }
     }
 
@@ -1344,35 +1936,30 @@
         if (previewState.selectedRowIdx < previewState.previewRows.length - 1) {
             selectPreviewRow(previewState.selectedRowIdx + 1);
         } else if (previewState.offset + previewState.pageSize < previewState.totalRows) {
-            nextPage();
+            nextPage(0);
         }
     }
 
     function renderWaveformChart(wf) {
-        document.getElementById("wf-stat-min").textContent = wf.min !== undefined ? wf.min.toFixed(3) : "—";
-        document.getElementById("wf-stat-max").textContent = wf.max !== undefined ? wf.max.toFixed(3) : "—";
-        document.getElementById("wf-stat-mean").textContent = wf.mean !== undefined ? wf.mean.toFixed(3) : "—";
-        document.getElementById("wf-stat-std").textContent = wf.std !== undefined ? wf.std.toFixed(3) : "—";
+        document.getElementById("wf-stat-min").textContent = wf.min !== undefined ? Number(wf.min).toFixed(3) : "—";
+        document.getElementById("wf-stat-max").textContent = wf.max !== undefined ? Number(wf.max).toFixed(3) : "—";
+        document.getElementById("wf-stat-mean").textContent = wf.mean !== undefined ? Number(wf.mean).toFixed(3) : "—";
+        document.getElementById("wf-stat-std").textContent = wf.std !== undefined ? Number(wf.std).toFixed(3) : "—";
 
-        const points = wf.x ? wf.x.map((xVal, idx) => [xVal, wf.y[idx]]) : wf.y.map((v, idx) => [idx, v]);
+        const points = wf.x ? wf.x.map((xVal, idx) => [xVal, wf.y[idx]]) : (wf.y || []).map((v, idx) => [idx, v]);
 
         if (previewState.chartInstance) {
-            previewState.chartInstance.destroy();
+            try { previewState.chartInstance.destroy(); } catch (_) {}
+            previewState.chartInstance = null;
         }
 
         previewState.chartInstance = Highcharts.chart("row-waveform-chart", {
             chart: { type: "line", margin: [10, 10, 25, 40] },
             title: { text: null },
             legend: { enabled: false },
-            xAxis: {
-                tickLength: 0
-            },
-            yAxis: {
-                title: { text: null }
-            },
-            tooltip: {
-                valueDecimals: 3
-            },
+            xAxis: { tickLength: 0 },
+            yAxis: { title: { text: null } },
+            tooltip: { valueDecimals: 3 },
             plotOptions: {
                 series: {
                     lineWidth: 1.5,
@@ -1387,9 +1974,10 @@
         });
     }
 
-    document.getElementById("register-btn").onclick = async () => {
+    document.getElementById("register-btn").addEventListener("click", async () => {
+        const regBtn = document.getElementById("register-btn");
         const name = document.getElementById("reg-name").value.trim();
-        const filePath = document.getElementById("reg-filepath").value;
+        const filePath = document.getElementById("reg-filepath").value.trim();
         const delim = document.getElementById("reg-delim").value;
         const hasHeader = document.getElementById("reg-header").value === "true";
         const transpose = document.getElementById("reg-transpose").value === "true";
@@ -1399,9 +1987,14 @@
             SignalML.toast("Dataset name is required", "error");
             return;
         }
+        if (!filePath) {
+            SignalML.toast("Please upload or select a source file first", "error");
+            return;
+        }
 
+        const projectId = await ensureProjectReady();
         const fd = new FormData();
-        fd.append("project_id", getActiveProjectId());
+        fd.append("project_id", projectId);
         fd.append("name", name);
         fd.append("file_path", filePath);
         fd.append("delimiter", delim);
@@ -1414,11 +2007,8 @@
         }
 
         const missingStrat = document.getElementById("reg-missing") ? document.getElementById("reg-missing").value : "zero";
-        const splitVal = document.getElementById("reg-split") ? document.getElementById("reg-split").value : "70_15_15";
         fd.append("missing_strategy", missingStrat);
-        fd.append("split_config", splitVal);
 
-        // Send multi-modal schema_config (raw signals, no scaling/encoding)
         if (previewState.columnSchema && previewState.columnSchema.length > 0) {
             const schemaConfig = {
                 columns: {},
@@ -1439,100 +2029,243 @@
             fd.append("schema_config", JSON.stringify(schemaConfig));
         }
 
+        regBtn.disabled = true;
+        regBtn.setAttribute("aria-busy", "true");
         try {
             const res = await fetch("/api/data/register", { method: "POST", body: fd });
             const data = await SignalML.safeJson(res);
             if (res.ok) {
-                SignalML.toast(`Dataset '${name}' registered with schema config & Input ID tracking!`, "success");
+                SignalML.toast(`Dataset '${SignalML.escapeHtml(name)}' registered successfully!`, "success");
                 loadPreview(data.id);
                 loadProjectDatasets();
             } else {
-                SignalML.toast(`Registration failed: ${data.detail || data.error || res.statusText}`, "error");
+                SignalML.toast(`Registration failed: ${SignalML.escapeHtml(data.detail || data.error || res.statusText)}`, "error");
             }
         } catch (e) {
-            SignalML.toast(`Error: ${e.message}`, "error");
+            SignalML.toast(`Error: ${SignalML.escapeHtml(e.message)}`, "error");
+        } finally {
+            regBtn.disabled = false;
+            regBtn.removeAttribute("aria-busy");
         }
-    };
+    });
 
-    async function renameDataset(datasetId, currentName) {
-        const newName = prompt("Enter new name for dataset:", currentName);
-        if (!newName || newName.trim() === "" || newName.trim() === currentName) return;
+    // Modal state & handlers for Rename and Delete
+    let activeModalDatasetId = null;
+    let activeModalDatasetName = "";
+
+    function openModal(modalId) {
+        const modal = document.getElementById(modalId);
+        if (modal) modal.classList.add("is-open");
+    }
+
+    function closeModal(modalId) {
+        const modal = document.getElementById(modalId);
+        if (modal) modal.classList.remove("is-open");
+    }
+
+    document.querySelectorAll("[data-close-modal]").forEach(btn => {
+        btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+    });
+
+    ["rename-dataset-modal", "delete-dataset-modal"].forEach(modalId => {
+        const modal = document.getElementById(modalId);
+        if (modal) {
+            modal.addEventListener("click", (e) => {
+                if (e.target === modal) closeModal(modalId);
+            });
+        }
+    });
+
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+            closeModal("rename-dataset-modal");
+            closeModal("delete-dataset-modal");
+        }
+    });
+
+    function renameDataset(datasetId, currentName) {
+        activeModalDatasetId = datasetId;
+        activeModalDatasetName = currentName || "";
+        const input = document.getElementById("rename-dataset-input");
+        if (input) {
+            input.value = activeModalDatasetName;
+        }
+        openModal("rename-dataset-modal");
+        setTimeout(() => {
+            if (input) {
+                input.focus();
+                input.select();
+            }
+        }, 0);
+    }
+
+    async function submitRenameModal() {
+        const input = document.getElementById("rename-dataset-input");
+        const confirmBtn = document.getElementById("confirm-rename-btn");
+        const newName = input ? input.value.trim() : "";
+        if (!newName) {
+            SignalML.toast("Dataset name cannot be empty", "error");
+            return;
+        }
+        if (newName === activeModalDatasetName) {
+            closeModal("rename-dataset-modal");
+            return;
+        }
+        confirmBtn.disabled = true;
         try {
-            const res = await fetch(`/api/data/${datasetId}`, {
+            const res = await fetch(`/api/data/${encodeURIComponent(activeModalDatasetId)}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: newName.trim() })
+                body: JSON.stringify({ name: newName })
             });
             if (res.ok) {
-                SignalML.toast(`Dataset renamed to "${newName.trim()}"`, "success");
-                loadProjectDatasets();
-            } else {
-                const err = await SignalML.safeJson(res);
-                SignalML.toast(`Rename failed: ${err.detail || res.statusText}`, "error");
-            }
-        } catch (e) {
-            SignalML.toast(`Error: ${e.message}`, "error");
-        }
-    }
-
-    async function deleteDataset(datasetId, name) {
-        if (!confirm(`Are you sure you want to permanently delete dataset "${name}"? This action cannot be undone.`)) return;
-        try {
-            const res = await fetch(`/api/data/${datasetId}`, { method: "DELETE" });
-            if (res.ok) {
-                SignalML.toast(`Dataset "${name}" deleted`, "info");
-                const previewCard = document.getElementById("preview-card");
-                if (previewState.datasetId === datasetId && previewCard) {
-                    previewCard.style.display = "none";
+                SignalML.toast(`Dataset renamed to "${SignalML.escapeHtml(newName)}"`, "success");
+                closeModal("rename-dataset-modal");
+                if (previewState.mode === "dataset" && previewState.datasetId === activeModalDatasetId) {
+                    document.getElementById("preview-mode-badge").textContent = `Registered Dataset: ${newName}`;
                 }
                 loadProjectDatasets();
             } else {
                 const err = await SignalML.safeJson(res);
-                SignalML.toast(`Delete failed: ${err.detail || res.statusText}`, "error");
+                SignalML.toast(`Rename failed: ${SignalML.escapeHtml(err.detail || res.statusText)}`, "error");
             }
         } catch (e) {
-            SignalML.toast(`Error: ${e.message}`, "error");
+            SignalML.toast(`Error: ${SignalML.escapeHtml(e.message)}`, "error");
+        } finally {
+            confirmBtn.disabled = false;
         }
     }
+
+    document.getElementById("confirm-rename-btn").addEventListener("click", submitRenameModal);
+    document.getElementById("rename-dataset-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+            e.preventDefault();
+            submitRenameModal();
+        }
+    });
+
+    function deleteDataset(datasetId, name) {
+        activeModalDatasetId = datasetId;
+        activeModalDatasetName = name || "";
+        const nameEl = document.getElementById("delete-dataset-name");
+        if (nameEl) nameEl.textContent = activeModalDatasetName;
+        openModal("delete-dataset-modal");
+    }
+
+    async function submitDeleteModal() {
+        const confirmBtn = document.getElementById("confirm-delete-btn");
+        const datasetId = activeModalDatasetId;
+        const name = activeModalDatasetName;
+        if (!datasetId) return;
+
+        confirmBtn.disabled = true;
+        try {
+            const res = await fetch(`/api/data/${encodeURIComponent(datasetId)}`, { method: "DELETE" });
+            if (res.ok) {
+                SignalML.toast(`Dataset "${SignalML.escapeHtml(name)}" deleted`, "info");
+                closeModal("delete-dataset-modal");
+                if (previewState.datasetId === datasetId) {
+                    const previewCard = document.getElementById("preview-card");
+                    if (previewCard) previewCard.classList.add("is-hidden");
+                    clearWaveformInspector();
+                    previewState.datasetId = null;
+                    previewState.previewRows = [];
+                    previewState.sampleWaveforms = [];
+                    previewState.allColumns = [];
+                    previewState.activeColumns = [];
+                    previewState.totalRows = 0;
+                    const tableEl = document.getElementById("preview-table");
+                    if (tableEl) tableEl.innerHTML = "";
+                    const statsEl = document.getElementById("stats-summary");
+                    if (statsEl) statsEl.innerHTML = "";
+                    const infoEl = document.getElementById("dataset-info-bar");
+                    if (infoEl) {
+                        infoEl.innerHTML = "";
+                        infoEl.classList.add("is-hidden");
+                    }
+                }
+                loadProjectDatasets();
+            } else {
+                const err = await SignalML.safeJson(res);
+                SignalML.toast(`Delete failed: ${SignalML.escapeHtml(err.detail || res.statusText)}`, "error");
+            }
+        } catch (e) {
+            SignalML.toast(`Error: ${SignalML.escapeHtml(e.message)}`, "error");
+        } finally {
+            confirmBtn.disabled = false;
+        }
+    }
+
+    document.getElementById("confirm-delete-btn").addEventListener("click", submitDeleteModal);
 
     async function loadProjectDatasets() {
+        const tbody = document.getElementById("project-datasets-tbody");
         try {
-            const res = await fetch(`/api/data/list/${getActiveProjectId()}`);
-            if (res.ok) {
-                const datasets = await SignalML.safeJson(res);
-                const tbody = document.getElementById("project-datasets-tbody");
-                const dList = Array.isArray(datasets) ? datasets : [];
-                if (dList.length === 0) {
-                    tbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted">No datasets registered in this project.</td></tr>`;
-                    return;
-                }
-                tbody.innerHTML = dList.map(d => `
+            const projectId = await ensureProjectReady();
+            const res = await fetch(`/api/data/list/${encodeURIComponent(projectId)}`);
+            if (!res.ok) {
+                const err = await SignalML.safeJson(res);
+                const msg = SignalML.escapeHtml((err && err.detail) || res.statusText || "Failed to load datasets");
+                tbody.innerHTML = `<tr><td colspan="6" class="text-center text-danger">${msg}</td></tr>`;
+                return;
+            }
+            const datasets = await SignalML.safeJson(res);
+            const dList = Array.isArray(datasets) ? datasets : [];
+            if (dList.length === 0) {
+                tbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted">No datasets registered in this project.</td></tr>`;
+                return;
+            }
+            tbody.innerHTML = dList.map(d => {
+                const escId = SignalML.escapeHtml(d.id);
+                const escName = SignalML.escapeHtml(d.name);
+                const escFmt = SignalML.escapeHtml(String(d.file_format || "data").toUpperCase());
+                return `
                     <tr>
-                        <td><strong>${d.name}</strong></td>
-                        <td class="mono text-muted text-xs">${d.id.slice(0, 8)}...</td>
-                        <td class="num mono">${d.row_count}</td>
-                        <td class="num mono">${d.col_count}</td>
-                        <td><span class="badge badge-mono">${d.file_format.toUpperCase()}</span></td>
+                        <td><strong>${escName}</strong></td>
+                        <td class="mono text-muted text-xs">${SignalML.escapeHtml(String(d.id || "").slice(0, 8))}...</td>
+                        <td class="num mono">${Number(d.row_count || 0)}</td>
+                        <td class="num mono">${Number(d.col_count || 0)}</td>
+                        <td><span class="badge badge-mono">${escFmt}</span></td>
                         <td>
                             <div class="row">
-                                <button type="button" class="btn btn-secondary btn-sm" onclick="loadPreview('${d.id}')">Inspect</button>
-                                <a href="/signal-tagger?dataset_id=${d.id}" class="btn btn-primary btn-sm">Waveform</a>
-                                <button type="button" class="btn btn-secondary btn-sm btn-icon" onclick="renameDataset('${d.id}', '${d.name.replace(/'/g, "\\'")}')" title="Rename dataset" aria-label="Rename dataset">${SignalML.icon('pencil', 'icon-xs')}</button>
-                                <button type="button" class="btn btn-danger btn-sm btn-icon" onclick="deleteDataset('${d.id}', '${d.name.replace(/'/g, "\\'")}')" title="Delete dataset" aria-label="Delete dataset">${SignalML.icon('trash', 'icon-xs')}</button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-ds-action="inspect" data-id="${escId}">Inspect</button>
+                                <a href="/signal-tagger?dataset_id=${encodeURIComponent(d.id)}" class="btn btn-primary btn-sm">Waveform</a>
+                                <button type="button" class="btn btn-secondary btn-sm btn-icon" data-ds-action="rename" data-id="${escId}" data-name="${escName}" title="Rename dataset" aria-label="Rename dataset">${SignalML.icon('pencil', 'icon-xs')}</button>
+                                <button type="button" class="btn btn-danger btn-sm btn-icon" data-ds-action="delete" data-id="${escId}" data-name="${escName}" title="Delete dataset" aria-label="Delete dataset">${SignalML.icon('trash', 'icon-xs')}</button>
                             </div>
                         </td>
                     </tr>
-                `).join("");
-            }
+                `;
+            }).join("");
         } catch (e) {
             console.error(e);
+            if (tbody) {
+                tbody.innerHTML = `<tr><td colspan="6" class="text-center text-danger">Failed to load datasets: ${SignalML.escapeHtml(e.message)}</td></tr>`;
+            }
         }
     }
+
+    document.getElementById("project-datasets-tbody").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-ds-action]");
+        if (!btn) return;
+        const action = btn.dataset.dsAction;
+        const id = btn.dataset.id || "";
+        const name = btn.dataset.name || "";
+        if (action === "inspect") {
+            previewState.pendingRowIdx = 0;
+            loadPreview(id, 0, { scrollIntoView: true });
+        } else if (action === "rename") {
+            renameDataset(id, name);
+        } else if (action === "delete") {
+            deleteDataset(id, name);
+        }
+    });
 
     window.detectColumnPrefixGroups = detectColumnPrefixGroups;
     window.autoGroupAllChannelsForCNN = autoGroupAllChannelsForCNN;
 
-    document.addEventListener("DOMContentLoaded", () => {
+    document.addEventListener("DOMContentLoaded", async () => {
+        await ensureProjectReady();
         loadProjectDatasets();
         scanMount();
     });

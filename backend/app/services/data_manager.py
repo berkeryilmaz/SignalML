@@ -23,6 +23,185 @@ from datetime import datetime, timezone
 
 
 class DataManager:
+    _COMMA_DECIMAL_RX = re.compile(r"^\s*[+-]?\d+,\d+(?:[eE][+-]?\d+)?\s*$")
+
+    @staticmethod
+    def _normalize_comma_decimals_series(s: pd.Series) -> pd.Series:
+        """
+        Converts European/Turkish numeric comma decimals (e.g. '1,25' -> '1.25')
+        ONLY on non-null string entries matching a numeric-comma pattern,
+        preserving NaN/None and non-numeric text values untouched.
+        """
+        if pd.api.types.is_numeric_dtype(s):
+            return s
+        non_null_mask = s.notna()
+        if not non_null_mask.any():
+            return s
+        res = s.copy()
+        sub = res.loc[non_null_mask]
+        str_mask = sub.map(lambda v: isinstance(v, str) and bool(DataManager._COMMA_DECIMAL_RX.match(v)))
+        if str_mask.any():
+            idx = sub.index[str_mask]
+            res.loc[idx] = res.loc[idx].map(lambda v: v.strip().replace(",", ".", 1))
+        return res
+
+    @staticmethod
+    def _to_numeric_with_comma_decimal(s: pd.Series) -> pd.Series:
+        """Converts a Series to numeric floats while safely handling comma decimals and +/-inf."""
+        cleaned = DataManager._normalize_comma_decimals_series(s)
+        num_s = pd.to_numeric(cleaned, errors="coerce")
+        return num_s.replace([np.inf, -np.inf], np.nan)
+
+    @staticmethod
+    def _impute_numeric_series(s: pd.Series, missing_strategy: Optional[str] = "zero") -> pd.Series:
+        """Converts a Series to finite numeric values according to missing_strategy."""
+        num_s = DataManager._to_numeric_with_comma_decimal(s)
+        strat = (missing_strategy or "zero").lower()
+        if strat == "mean":
+            col_mean = num_s.mean()
+            num_s = num_s.fillna(col_mean).fillna(0.0)
+        elif strat == "ffill":
+            num_s = num_s.ffill().bfill().fillna(0.0)
+        else:
+            num_s = num_s.fillna(0.0)
+        return num_s
+
+    @staticmethod
+    def _parse_exclude_cols(exclude_cols: Optional[Union[List[str], str]]) -> List[str]:
+        """Parses exclude_cols from JSON string, comma-separated string, or list."""
+        if exclude_cols is None:
+            return []
+        if isinstance(exclude_cols, str):
+            s = exclude_cols.strip()
+            if not s:
+                return []
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [str(c).strip() for c in parsed if str(c).strip()]
+            except Exception:
+                pass
+            return [c.strip() for c in s.split(",") if c.strip()]
+        return [str(c).strip() for c in exclude_cols if str(c).strip()]
+
+    @staticmethod
+    def _read_bin_array(file_path: Path) -> Tuple[np.ndarray, Optional[np.ndarray], List[str]]:
+        """Reads a flat float32 .bin signal file or raises a clear error on invalid layout."""
+        file_size = file_path.stat().st_size
+        if file_size == 0:
+            raise ValueError(f"Binary file '{file_path.name}' is empty.")
+        if file_size % 4 != 0:
+            raise ValueError(
+                f"Unsupported .bin file '{file_path.name}': byte size ({file_size}) is not divisible by 4 (float32). "
+                "Please convert to .npy, .npz, or .csv."
+            )
+        arr = np.fromfile(str(file_path), dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        cols = [f"sample_{i}" for i in range(arr.shape[1])]
+        return arr.astype(np.float32), None, cols
+
+    @staticmethod
+    def _read_json_dataframe(file_path: Path, encoding: str = "utf-8") -> pd.DataFrame:
+        """Reads a .json or .jsonl file into a DataFrame with stringified column names."""
+        ext = file_path.suffix.lower()
+        if ext == ".jsonl":
+            try:
+                df = pd.read_json(str(file_path), lines=True, encoding=encoding)
+            except Exception as e:
+                records = []
+                with open(file_path, "r", encoding=encoding, errors="replace") as f:
+                    for line in f:
+                        line_s = line.strip()
+                        if line_s:
+                            records.append(json.loads(line_s))
+                if not records:
+                    raise ValueError(f"JSONL file '{file_path.name}' contains no records.") from e
+                df = pd.DataFrame(records)
+        else:
+            try:
+                df = pd.read_json(str(file_path), encoding=encoding)
+            except Exception:
+                with open(file_path, "r", encoding=encoding, errors="replace") as f:
+                    obj = json.load(f)
+                if isinstance(obj, list):
+                    if obj and all(isinstance(item, dict) for item in obj):
+                        df = pd.DataFrame(obj)
+                    elif obj and all(isinstance(item, (list, tuple)) for item in obj):
+                        df = pd.DataFrame(obj)
+                    else:
+                        df = pd.DataFrame({"value": obj})
+                elif isinstance(obj, dict):
+                    data_key = next(
+                        (k for k in ("data", "signals", "X", "x", "rows") if k in obj and isinstance(obj[k], list)),
+                        None,
+                    )
+                    if data_key is not None:
+                        df = pd.DataFrame(obj[data_key])
+                        label_key = next(
+                            (k for k in ("labels", "y", "label") if k in obj and isinstance(obj[k], list)),
+                            None,
+                        )
+                        if label_key is not None and len(obj[label_key]) == len(df) and "label" not in [str(c) for c in df.columns]:
+                            df["label"] = obj[label_key]
+                    else:
+                        try:
+                            df = pd.DataFrame(obj)
+                        except Exception:
+                            df = pd.DataFrame([obj])
+                else:
+                    raise ValueError(f"Unsupported JSON structure in '{file_path.name}'")
+        df.columns = [str(c) for c in df.columns]
+        return df
+
+    @staticmethod
+    def _read_delimited_dataframe(
+        file_path: Path,
+        delimiter: str = ",",
+        has_header: bool = False,
+        encoding: str = "utf-8"
+    ) -> pd.DataFrame:
+        """Reads CSV/TXT/TSV into a DataFrame with stringified column names."""
+        if delimiter == "auto" or not delimiter:
+            delimiter = DataManager.detect_delimiter(file_path)
+        header_param = 0 if has_header else None
+        sep = delimiter if delimiter != "\\t" else "\t"
+        try:
+            df = pd.read_csv(str(file_path), sep=sep, header=header_param, encoding=encoding, engine="c")
+        except Exception:
+            try:
+                df = pd.read_csv(str(file_path), sep=sep, header=header_param, encoding=encoding, engine="python")
+            except Exception:
+                df = pd.read_csv(str(file_path), sep=None, header=header_param, encoding=encoding, engine="python")
+
+        if df.shape[1] == 1 and delimiter == ",":
+            alt_delim = DataManager.detect_delimiter(file_path)
+            if alt_delim != ",":
+                try:
+                    df_alt = pd.read_csv(str(file_path), sep=alt_delim, header=header_param, encoding=encoding, engine="python")
+                    if df_alt.shape[1] > 1:
+                        df = df_alt
+                except Exception:
+                    pass
+
+        df.columns = [str(c) for c in df.columns]
+        return df
+
+    @staticmethod
+    def _read_tabular_dataframe(
+        file_path: Path,
+        delimiter: str = ",",
+        has_header: bool = False,
+        encoding: str = "utf-8"
+    ) -> pd.DataFrame:
+        """Dispatches tabular file reading across JSON, JSONL, CSV, TXT, and TSV."""
+        ext = file_path.suffix.lower()
+        if ext in (".json", ".jsonl"):
+            return DataManager._read_json_dataframe(file_path, encoding=encoding)
+        return DataManager._read_delimited_dataframe(
+            file_path, delimiter=delimiter, has_header=has_header, encoding=encoding
+        )
+
     @staticmethod
     def detect_delimiter(file_path: Path, sample_bytes: int = 16384) -> str:
         """
@@ -133,8 +312,8 @@ class DataManager:
                         results.append(m)
             return results
 
-        # 2. Range patterns like s1-s100, sample_0-sample_511, or index range 0-511
-        range_match = re.match(r"^([a-zA-Z_]*?)(\d+)\s*-\s*([a-zA-Z_]*?)(\d+)$", p)
+        # 2. Range patterns like s1-s100, sample_0-sample_511, ch1_0-ch1_15, or index range 0-511
+        range_match = re.match(r"^([a-zA-Z0-9_]*?)(\d+)\s*-\s*([a-zA-Z0-9_]*?)(\d+)$", p)
         if range_match:
             pfx1, start_str, pfx2, end_str = range_match.groups()
             start_num = int(start_str)
@@ -326,8 +505,13 @@ class DataManager:
         """
         ext = file_path.suffix.lower()
 
-        if ext in (".npy", ".npz"):
-            if ext == ".npy":
+        if ext in (".npy", ".npz", ".bin"):
+            if ext == ".bin":
+                out_data, labels, cols = DataManager._read_bin_array(file_path)
+                if return_row_mask:
+                    return out_data, labels, cols, np.arange(out_data.shape[0], dtype=int)
+                return out_data, labels, cols
+            elif ext == ".npy":
                 data = np.load(str(file_path), allow_pickle=False)
                 if data.ndim == 1:
                     data = data.reshape(1, -1)
@@ -354,68 +538,23 @@ class DataManager:
                         return out_data, labels, cols, np.arange(out_data.shape[0], dtype=int)
                     return out_data, labels, cols
 
-        elif ext in (".json", ".jsonl"):
-            if ext == ".jsonl":
-                df = pd.read_json(str(file_path), lines=True, encoding=encoding)
-            else:
-                df = pd.read_json(str(file_path), encoding=encoding)
-        else:
-            # CSV, TXT, TSV
-            if delimiter == "auto" or not delimiter:
-                delimiter = DataManager.detect_delimiter(file_path)
-            header_param = 0 if has_header else None
-            sep = delimiter if delimiter != "\\t" else "\t"
-            try:
-                df = pd.read_csv(
-                    str(file_path),
-                    sep=sep,
-                    header=header_param,
-                    encoding=encoding,
-                    engine="c"
-                )
-            except Exception:
-                try:
-                    df = pd.read_csv(
-                        str(file_path),
-                        sep=sep,
-                        header=header_param,
-                        encoding=encoding,
-                        engine="python"
-                    )
-                except Exception:
-                    df = pd.read_csv(
-                        str(file_path),
-                        sep=None,
-                        header=header_param,
-                        encoding=encoding,
-                        engine="python"
-                    )
-
-            # Auto-detect if delimiter produced 1 column when another delimiter exists
-            if df.shape[1] == 1 and delimiter == ",":
-                alt_delim = DataManager.detect_delimiter(file_path)
-                if alt_delim != ",":
-                    try:
-                        df_alt = pd.read_csv(
-                            str(file_path),
-                            sep=alt_delim,
-                            header=header_param,
-                            encoding=encoding,
-                            engine="python"
-                        )
-                        if df_alt.shape[1] > 1:
-                            df = df_alt
-                    except Exception:
-                        pass
+        df = DataManager._read_tabular_dataframe(
+            file_path, delimiter=delimiter, has_header=has_header, encoding=encoding
+        )
 
         labels = None
         # Handle label column extraction if specified
         if label_col is not None and str(label_col).strip() != "":
             target_col = None
-            if label_col in df.columns:
-                target_col = label_col
-            elif str(label_col).isdigit() and int(label_col) < len(df.columns):
-                target_col = df.columns[int(label_col)]
+            l_str = str(label_col).strip()
+            if l_str in df.columns:
+                target_col = l_str
+            elif l_str.isdigit() and int(l_str) < len(df.columns):
+                target_col = df.columns[int(l_str)]
+            elif not has_header and l_str.startswith("sample_") and l_str[7:].isdigit():
+                idx_cand = l_str[7:]
+                if idx_cand in df.columns:
+                    target_col = idx_cand
 
             if target_col is not None:
                 labels = df[target_col].to_numpy()
@@ -423,31 +562,23 @@ class DataManager:
 
         # Handle exclusion of unwanted columns (e.g. ID, index, timestamps)
         if exclude_cols is not None:
-            if isinstance(exclude_cols, str):
-                try:
-                    exclude_list = json.loads(exclude_cols)
-                except Exception:
-                    exclude_list = [c.strip() for c in exclude_cols.split(",") if c.strip()]
-            else:
-                exclude_list = list(exclude_cols)
-
+            exclude_list = DataManager._parse_exclude_cols(exclude_cols)
             drop_targets = []
-            for ec in exclude_list:
-                ec_str = str(ec).strip()
+            for ec_str in exclude_list:
                 if ec_str in df.columns:
                     drop_targets.append(ec_str)
                 elif ec_str.isdigit() and int(ec_str) < len(df.columns):
                     drop_targets.append(df.columns[int(ec_str)])
+                elif not has_header and ec_str.startswith("sample_") and ec_str[7:].isdigit():
+                    idx_cand = ec_str[7:]
+                    if idx_cand in df.columns:
+                        drop_targets.append(idx_cand)
             if drop_targets:
                 df = df.drop(columns=list(set(drop_targets)))
 
-        # Convert comma decimals to dot decimals in text columns
+        # Convert comma decimals to dot decimals in non-null text entries only
         for col in df.columns:
-            if not pd.api.types.is_numeric_dtype(df[col]):
-                try:
-                    df[col] = df[col].astype(str).str.replace(",", ".").str.strip()
-                except Exception:
-                    pass
+            df[col] = DataManager._normalize_comma_decimals_series(df[col])
 
         # Convert remaining data to numeric
         numeric_df = df.apply(pd.to_numeric, errors="coerce")
@@ -561,27 +692,23 @@ class DataManager:
         dest_path = dest_dir / f"{dataset_id}.npz"
         now = datetime.now(timezone.utc).isoformat()
 
+        effective_label_col = label_col
+
         if parsed_schema_config is None:
             # Backward-compatible loading: first inspect tabular file for ID and extra columns if has_header
             extracted_sample_ids = None
             extra_columns_dict: Dict[str, List[str]] = {}
-            auto_exclude_for_raw = []
-            if exclude_cols is not None:
-                if isinstance(exclude_cols, str):
-                    try:
-                        auto_exclude_for_raw = json.loads(exclude_cols)
-                    except Exception:
-                        auto_exclude_for_raw = [c.strip() for c in exclude_cols.split(",") if c.strip()]
-                else:
-                    auto_exclude_for_raw = [str(c) for c in exclude_cols]
+            auto_exclude_for_raw = DataManager._parse_exclude_cols(exclude_cols)
 
             ext_check = source_path.suffix.lower()
-            if has_header and not transpose and ext_check not in (".npy", ".npz"):
+            if ext_check not in (".npy", ".npz", ".bin") and not transpose and (has_header or ext_check in (".json", ".jsonl")):
                 try:
-                    delim_use = DataManager.detect_delimiter(source_path) if (delimiter == "auto" or not delimiter) else delimiter
-                    sep_use = delim_use if delim_use != "\\t" else "\t"
-                    df_head = pd.read_csv(str(source_path), sep=sep_use, header=0, encoding=encoding)
-                    df_head.columns = [str(c) for c in df_head.columns]
+                    if ext_check in (".json", ".jsonl"):
+                        df_head = DataManager._read_json_dataframe(source_path, encoding=encoding)
+                    else:
+                        df_head = DataManager._read_delimited_dataframe(
+                            source_path, delimiter=delimiter, has_header=True, encoding=encoding
+                        )
                     seq_groups_detected = DataManager.detect_sequence_groups(list(df_head.columns))
                     seq_col_set = {c for g in seq_groups_detected for c in g.get("columns", [])}
                     id_col_cand = None
@@ -598,8 +725,8 @@ class DataManager:
                             continue
                         is_non_numeric_meta = False
                         if col != label_col and not pd.api.types.is_numeric_dtype(df_head[col]):
-                            non_null_s = df_head[col].dropna().astype(str).str.replace(",", ".").str.strip()
-                            if len(non_null_s) > 0 and pd.to_numeric(non_null_s, errors="coerce").isna().all():
+                            non_null_s = df_head[col].dropna()
+                            if len(non_null_s) > 0 and DataManager._to_numeric_with_comma_decimal(non_null_s).isna().all():
                                 is_non_numeric_meta = True
                                 if col not in auto_exclude_for_raw and len(df_head.columns) - len(auto_exclude_for_raw) > 1:
                                     auto_exclude_for_raw.append(col)
@@ -712,7 +839,7 @@ class DataManager:
         else:
             # Multi-Modal Automated Preprocessing pipeline
             ext = source_path.suffix.lower()
-            if ext in (".npy", ".npz"):
+            if ext in (".npy", ".npz", ".bin"):
                 data, labels, cols = DataManager.load_raw_data(
                     source_path,
                     delimiter=delimiter,
@@ -749,30 +876,16 @@ class DataManager:
                     save_dict["y"] = labels
                 np.savez_compressed(str(dest_path), **save_dict)
             else:
-                # Tabular files (CSV, TXT, TSV, JSON)
-                if delimiter == "auto" or not delimiter:
-                    delimiter = DataManager.detect_delimiter(source_path)
-                sep = delimiter if delimiter != "\\t" else "\t"
-                header_param = 0 if has_header else None
-                try:
-                    df = pd.read_csv(str(source_path), sep=sep, header=header_param, encoding=encoding, engine="c")
-                except Exception:
-                    try:
-                        df = pd.read_csv(str(source_path), sep=sep, header=header_param, encoding=encoding, engine="python")
-                    except Exception:
-                        df = pd.read_csv(str(source_path), sep=None, header=header_param, encoding=encoding, engine="python")
+                # Tabular files (CSV, TXT, TSV, JSON, JSONL)
+                df = DataManager._read_tabular_dataframe(
+                    source_path, delimiter=delimiter, has_header=has_header, encoding=encoding
+                )
 
-                if df.shape[1] == 1 and delimiter == ",":
-                    alt_delim = DataManager.detect_delimiter(source_path)
-                    if alt_delim != ",":
-                        try:
-                            df_alt = pd.read_csv(str(source_path), sep=alt_delim, header=header_param, encoding=encoding, engine="python")
-                            if df_alt.shape[1] > 1:
-                                df = df_alt
-                        except Exception:
-                            pass
-
-                if not has_header:
+                is_array_like_cols = (not has_header) and (
+                    ext not in (".json", ".jsonl")
+                    or [str(c) for c in df.columns] == [str(i) for i in range(df.shape[1])]
+                )
+                if is_array_like_cols:
                     df.columns = [f"sample_{i}" for i in range(df.shape[1])]
                 else:
                     df.columns = [str(c) for c in df.columns]
@@ -781,17 +894,36 @@ class DataManager:
                     df = df.T
                     df.columns = [f"sample_{i}" for i in range(df.shape[1])]
                     df = df.reset_index(drop=True)
+                    is_array_like_cols = True
 
                 num_rows = len(df)
                 raw_columns = list(df.columns)
                 df_full_for_extra = df.copy()
                 extra_columns_dict: Dict[str, List[str]] = {}
 
-                col_configs = parsed_schema_config.get("columns", {})
-                if isinstance(col_configs, list):
-                    col_configs = {c["name"]: c for c in col_configs if "name" in c}
+                # Build column alias map so headerless/transposed references ("0" or "sample_0") both resolve cleanly
+                col_alias_map: Dict[str, str] = {c: c for c in raw_columns}
+                if is_array_like_cols:
+                    for i, actual_col in enumerate(raw_columns):
+                        col_alias_map[str(i)] = actual_col
+                orig_index_map: Dict[str, str] = {str(i): actual_col for i, actual_col in enumerate(raw_columns)}
 
-                seq_groups = parsed_schema_config.get("sequence_groups", [])
+                raw_col_configs = parsed_schema_config.get("columns", {})
+                if isinstance(raw_col_configs, list):
+                    raw_col_configs = {c["name"]: c for c in raw_col_configs if "name" in c}
+                col_configs: Dict[str, Any] = {}
+                for k, cfg in raw_col_configs.items():
+                    resolved_k = col_alias_map.get(str(k), str(k))
+                    col_configs[resolved_k] = cfg
+
+                raw_seq_groups = parsed_schema_config.get("sequence_groups", [])
+                seq_groups: List[Dict[str, Any]] = []
+                for sg in raw_seq_groups:
+                    sg_copy = dict(sg)
+                    if sg_copy.get("columns"):
+                        sg_copy["columns"] = [col_alias_map.get(str(c), str(c)) for c in sg_copy["columns"]]
+                    seq_groups.append(sg_copy)
+
                 default_scaler = parsed_schema_config.get("default_numeric_scaler", "standard")
                 default_encoder = parsed_schema_config.get("default_categorical_encoder", "onehot")
                 seq_norm_method = parsed_schema_config.get("sequence_normalization", "row_zscore")
@@ -833,10 +965,14 @@ class DataManager:
                         break
 
                 if out_col_name is None and label_col:
-                    if str(label_col) in df.columns:
-                        out_col_name = str(label_col)
-                    elif str(label_col).isdigit() and int(label_col) < len(df.columns):
-                        out_col_name = df.columns[int(label_col)]
+                    l_str = str(label_col).strip()
+                    resolved_lbl = col_alias_map.get(l_str, l_str)
+                    if resolved_lbl in df.columns:
+                        out_col_name = resolved_lbl
+                    elif l_str.isdigit() and l_str in orig_index_map and orig_index_map[l_str] in df.columns:
+                        out_col_name = orig_index_map[l_str]
+                    elif l_str.isdigit() and int(l_str) < len(df.columns):
+                        out_col_name = df.columns[int(l_str)]
 
                 out_series = None
                 out_cfg = {}
@@ -844,17 +980,11 @@ class DataManager:
                     out_cfg = col_configs.get(out_col_name, {})
                     out_series = df[out_col_name]
                     df = df.drop(columns=[out_col_name])
+                    if not effective_label_col:
+                        effective_label_col = out_col_name
 
                 # 3. Excluded / Ignored Columns
-                parsed_exclude = []
-                if exclude_cols:
-                    if isinstance(exclude_cols, str):
-                        try:
-                            parsed_exclude = json.loads(exclude_cols)
-                        except Exception:
-                            parsed_exclude = [c.strip() for c in exclude_cols.split(",") if c.strip()]
-                    else:
-                        parsed_exclude = list(exclude_cols)
+                parsed_exclude = [col_alias_map.get(c, c) for c in DataManager._parse_exclude_cols(exclude_cols)]
 
                 ignore_cols = set(str(c) for c in parsed_exclude)
                 for col_name in extra_id_cols:
@@ -877,16 +1007,15 @@ class DataManager:
                         if col in seq_col_names_all or c_type in ("numeric", "sequence"):
                             numeric_check_cols.append(col)
                         elif not c_type:
-                            s_test = pd.to_numeric(df[col].astype(str).str.replace(",", "."), errors="coerce")
-                            if float(s_test.notna().mean()) >= 0.8:
-                                numeric_check_cols.append(col)
+                            non_null = df[col].dropna()
+                            if len(non_null) > 0:
+                                s_test = DataManager._to_numeric_with_comma_decimal(non_null)
+                                if float(s_test.notna().mean()) >= 0.8:
+                                    numeric_check_cols.append(col)
                     if numeric_check_cols:
                         valid_mask_np = np.ones(len(df), dtype=bool)
                         for col in numeric_check_cols:
-                            col_s = df[col]
-                            if not pd.api.types.is_numeric_dtype(col_s):
-                                col_s = col_s.astype(str).str.replace(",", ".").str.strip()
-                            vals_num = pd.to_numeric(col_s, errors="coerce").to_numpy()
+                            vals_num = DataManager._to_numeric_with_comma_decimal(df[col]).to_numpy()
                             valid_mask_np &= np.isfinite(vals_num)
                         if not valid_mask_np.all():
                             df = df.iloc[valid_mask_np].reset_index(drop=True)
@@ -903,10 +1032,7 @@ class DataManager:
                 def _extract_cols_matrix(df_source: pd.DataFrame, col_names: List[str]) -> np.ndarray:
                     parts = []
                     for c in col_names:
-                        col_s = df_source[c]
-                        if not pd.api.types.is_numeric_dtype(col_s):
-                            col_s = col_s.astype(str).str.replace(",", ".").str.strip()
-                        num_s = pd.to_numeric(col_s, errors="coerce").fillna(0.0)
+                        num_s = DataManager._impute_numeric_series(df_source[c], missing_strategy)
                         parts.append(num_s.to_numpy(dtype=np.float32))
                     return np.column_stack(parts).astype(np.float32)
 
@@ -1055,14 +1181,15 @@ class DataManager:
                     c_cfg = col_configs.get(col, {})
                     col_type = c_cfg.get("type")
                     if not col_type:
-                        s_test = pd.to_numeric(df[col].astype(str).str.replace(",", "."), errors="coerce")
-                        col_type = "numeric" if float(s_test.notna().mean()) >= 0.8 else "categorical"
+                        non_null = df[col].dropna()
+                        if len(non_null) == 0:
+                            col_type = "numeric"
+                        else:
+                            s_test = DataManager._to_numeric_with_comma_decimal(non_null)
+                            col_type = "numeric" if float(s_test.notna().mean()) >= 0.8 else "categorical"
 
                     if col_type == "numeric":
-                        s = df[col]
-                        if not pd.api.types.is_numeric_dtype(s):
-                            s = s.astype(str).str.replace(",", ".").str.strip()
-                        vals = pd.to_numeric(s, errors="coerce").fillna(0.0).to_numpy(dtype=np.float32)
+                        vals = DataManager._impute_numeric_series(df[col], missing_strategy).to_numpy(dtype=np.float32)
                         vals = np.nan_to_num(vals, nan=0.0, posinf=0.0, neginf=0.0)
 
                         scaler = (c_cfg.get("scaler") or default_scaler or "standard").lower()
@@ -1118,8 +1245,9 @@ class DataManager:
                 if out_series is not None:
                     out_type = out_cfg.get("type")
                     if not out_type:
-                        s_num = pd.to_numeric(out_series.astype(str).str.replace(",", "."), errors="coerce")
-                        if float(s_num.notna().mean()) >= 0.8 and (out_series.nunique() > 20 or not pd.api.types.is_integer_dtype(s_num.dropna())):
+                        out_non_null = out_series.dropna()
+                        s_num = DataManager._to_numeric_with_comma_decimal(out_non_null)
+                        if len(out_non_null) > 0 and float(s_num.notna().mean()) >= 0.8 and (out_non_null.nunique() > 20 or not pd.api.types.is_integer_dtype(s_num.dropna())):
                             out_type = "numeric"
                         else:
                             out_type = "categorical"
@@ -1129,7 +1257,7 @@ class DataManager:
                         recommended_activation = "linear"
                         recommended_loss = "mse"
                         recommended_metrics = ["mae"]
-                        y = pd.to_numeric(out_series.astype(str).str.replace(",", "."), errors="coerce").fillna(0.0).to_numpy(dtype=np.float32)
+                        y = DataManager._to_numeric_with_comma_decimal(out_series).fillna(0.0).to_numpy(dtype=np.float32)
                         labels = None
                     else:
                         task_type = "classification"
@@ -1138,7 +1266,7 @@ class DataManager:
                         recommended_metrics = ["accuracy"]
                         classes = sorted(list(out_series.dropna().astype(str).unique()))
                         c_map = {c: i for i, c in enumerate(classes)}
-                        encoded_y = out_series.astype(str).map(c_map).fillna(0).to_numpy(dtype=np.int32)
+                        encoded_y = out_series.dropna().astype(str).map(c_map).reindex(out_series.index).fillna(0).to_numpy(dtype=np.int32)
                         y = encoded_y
                         labels = encoded_y
                         pipeline_state["classes"] = classes
@@ -1230,6 +1358,8 @@ class DataManager:
                 "has_tabular": X_tabular is not None,
             }
             metadata["missing_strategy"] = missing_strategy or "zero"
+            if effective_label_col:
+                metadata["label_col"] = effective_label_col
             if parsed_split_config:
                 metadata["split_config"] = parsed_split_config
             if X_seq is not None:
@@ -1267,7 +1397,7 @@ class DataManager:
                 """,
                 (
                     dataset_id, project_id, name, str(dest_path), source_path.suffix.lstrip("."),
-                    num_rows, num_cols, 1 if has_header else 0, label_col,
+                    num_rows, num_cols, 1 if has_header else 0, effective_label_col,
                     now, json.dumps(metadata)
                 )
             )
@@ -1287,7 +1417,7 @@ class DataManager:
             "num_cols": num_cols,
             "total_cols": num_cols,
             "has_header": has_header,
-            "label_col": label_col,
+            "label_col": effective_label_col,
             "metadata": metadata
         }
 
@@ -1668,6 +1798,68 @@ class DataManager:
         return data, labels, record
 
     @staticmethod
+    def _resolve_preview_columns(metadata: Dict[str, Any], total_cols: int) -> List[str]:
+        """
+        Computes column names strictly matching data.shape[1] (total_cols) for dataset previews.
+        Prevents header/cell misalignment or 'undefined' cells when metadata has raw pre-drop columns.
+        """
+        if total_cols <= 0:
+            return []
+
+        pipeline_state = metadata.get("pipeline_state") or {}
+        if isinstance(pipeline_state, str):
+            try:
+                pipeline_state = json.loads(pipeline_state)
+            except Exception:
+                pipeline_state = {}
+
+        # 1. Sequence-backed data (data is X_seq[:, :, 0] or squeezed X_seq)
+        if metadata.get("has_sequence") or pipeline_state.get("sequence_columns"):
+            seq_groups = pipeline_state.get("sequence_groups") or (metadata.get("schema_config") or {}).get("sequence_groups") or []
+            if isinstance(seq_groups, list) and seq_groups:
+                first_cols = [str(c) for c in (seq_groups[0].get("columns") or [])]
+                if len(first_cols) == total_cols:
+                    return first_cols
+            seq_cols = [str(c) for c in (pipeline_state.get("sequence_columns") or [])]
+            if len(seq_cols) == total_cols:
+                return seq_cols
+
+        # 2. Tabular-backed data (data is X_tabular)
+        if metadata.get("has_tabular") and not metadata.get("has_sequence"):
+            tab_cols: List[str] = [str(c) for c in (pipeline_state.get("numeric_stats") or {}).keys()]
+            for col_name, vinfo in (pipeline_state.get("categorical_vocabs") or {}).items():
+                if isinstance(vinfo, dict) and vinfo.get("encoder") == "onehot":
+                    tab_cols.extend([f"{col_name}_{val}" for val in (vinfo.get("vocab") or [])])
+                else:
+                    tab_cols.append(str(col_name))
+            if len(tab_cols) == total_cols:
+                return tab_cols
+
+        # 3. Direct metadata['columns'] if length matches data.shape[1]
+        meta_cols = metadata.get("columns")
+        if isinstance(meta_cols, list):
+            meta_cols_str = [str(c) for c in meta_cols]
+            if len(meta_cols_str) == total_cols:
+                return meta_cols_str
+
+            # Try filtering out non-feature columns (excluded, extra, id, output)
+            drop_names = set(str(c) for c in (metadata.get("excluded_columns") or []))
+            drop_names.update(str(c) for c in (metadata.get("extra_columns") or []))
+            if metadata.get("label_col"):
+                drop_names.add(str(metadata["label_col"]))
+            sc_cols = (metadata.get("schema_config") or {}).get("columns") or {}
+            if isinstance(sc_cols, dict):
+                for c_name, c_cfg in sc_cols.items():
+                    if isinstance(c_cfg, dict) and c_cfg.get("role") in ("id", "output", "ignore"):
+                        drop_names.add(str(c_name))
+            filtered = [c for c in meta_cols_str if c not in drop_names]
+            if len(filtered) == total_cols:
+                return filtered
+
+        # 4. Safe fallback matching exact width
+        return [f"col_{i}" for i in range(total_cols)]
+
+    @staticmethod
     def get_preview(
         dataset_id: str,
         offset: int = 0,
@@ -1676,25 +1868,35 @@ class DataManager:
     ) -> Dict[str, Any]:
         """Returns preview rows and summary info with pagination, column exclusion, and sample waveforms."""
         data, labels, record = DataManager.load_dataset_arrays(dataset_id)
-        if data.ndim == 1:
+        if data.ndim == 0:
+            data = np.zeros((0, 0), dtype=np.float32)
+        elif data.ndim == 1:
             data = data.reshape(1, -1)
-        elif data.ndim == 0 or data.size == 0:
-            data = np.zeros((1, 1), dtype=np.float32)
 
         metadata = record.get("metadata", {})
-        cols = metadata.get("columns", [f"sample_{i}" for i in range(data.shape[1])])
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except Exception:
+                metadata = {}
 
         total_rows = int(data.shape[0])
-        total_cols = int(data.shape[1])
-        offset = max(0, min(offset, max(0, total_rows - 1)))
-        
-        raw_slice = data[offset : offset + max_rows]
+        total_cols = int(data.shape[1]) if data.ndim > 1 else 0
+        cols = DataManager._resolve_preview_columns(metadata, total_cols)
+
+        if total_rows > 0:
+            offset = max(0, min(offset, total_rows - 1))
+            raw_slice = data[offset : offset + max_rows]
+        else:
+            offset = 0
+            raw_slice = data[0:0]
+
         preview_data = []
         for row in raw_slice:
             clean_row = [float(v) if np.isfinite(v) else None for v in row]
             preview_data.append(clean_row)
 
-        preview_labels = labels[offset : offset + max_rows].tolist() if labels is not None else None
+        preview_labels = labels[offset : offset + max_rows].tolist() if labels is not None and total_rows > 0 else ([] if labels is not None else None)
 
         # Build sample waveforms for fast inline visualization
         waveforms = []
@@ -1702,7 +1904,7 @@ class DataManager:
             row_idx = offset + i
             finite_row = row[np.isfinite(row)]
             seq_len = len(row)
-            step = max(1, int(np.ceil(seq_len / 500)))
+            step = max(1, int(np.ceil(seq_len / 500))) if seq_len > 0 else 1
             waveforms.append({
                 "row_index": row_idx,
                 "label": preview_labels[i] if preview_labels else None,
@@ -1714,13 +1916,22 @@ class DataManager:
                 "std": float(np.std(finite_row)) if len(finite_row) > 0 and np.isfinite(np.std(finite_row)) else 0.0
             })
 
-        finite_all = data[np.isfinite(data)]
+        finite_all = data[np.isfinite(data)] if data.size > 0 else np.array([], dtype=np.float32)
         stats = {
             "min": float(np.min(finite_all)) if len(finite_all) > 0 and np.isfinite(np.min(finite_all)) else 0.0,
             "max": float(np.max(finite_all)) if len(finite_all) > 0 and np.isfinite(np.max(finite_all)) else 0.0,
             "mean": float(np.mean(finite_all)) if len(finite_all) > 0 and np.isfinite(np.mean(finite_all)) else 0.0,
             "std": float(np.std(finite_all)) if len(finite_all) > 0 and np.isfinite(np.std(finite_all)) else 0.0,
         }
+
+        effective_label_col = record.get("label_col") or metadata.get("label_col")
+        if not effective_label_col:
+            sc_cols = (metadata.get("schema_config") or {}).get("columns") or {}
+            if isinstance(sc_cols, dict):
+                for c_name, c_cfg in sc_cols.items():
+                    if isinstance(c_cfg, dict) and c_cfg.get("role") == "output":
+                        effective_label_col = c_name
+                        break
 
         return {
             "dataset_id": dataset_id,
@@ -1739,8 +1950,14 @@ class DataManager:
             "preview_labels": preview_labels,
             "summary_stats": stats,
             "missing_count": metadata.get("missing_values", 0),
+            "missing_strategy": metadata.get("missing_strategy", "zero"),
+            "seq_shape": metadata.get("seq_shape"),
+            "tabular_shape": metadata.get("tabular_shape"),
+            "task_type": metadata.get("task_type"),
+            "has_labels": metadata.get("has_labels", labels is not None),
+            "schema_config": metadata.get("schema_config"),
             "has_header": bool(record.get("has_header", 0)),
-            "label_col": record.get("label_col"),
+            "label_col": effective_label_col,
             "sample_waveforms": waveforms
         }
 
@@ -1761,6 +1978,7 @@ class DataManager:
             for c in grp.get("columns", []):
                 seq_cols_set.add(str(c))
 
+        col_index_map = {str(col): idx for idx, col in enumerate(all_columns)}
         schema = []
         for c in all_columns:
             c_str = str(c)
@@ -1789,10 +2007,14 @@ class DataManager:
 
             if df is not None and c_str in df.columns:
                 series = df[c_str]
-                num_series = pd.to_numeric(series.astype(str).str.replace(",", "."), errors="coerce")
-                valid_num_ratio = float(num_series.notna().mean()) if len(series) > 0 else 0.0
-                if valid_num_ratio >= 0.8:
-                    if role == "output" and series.nunique() <= 20 and pd.api.types.is_integer_dtype(num_series.dropna()):
+                non_null = series.dropna()
+                num_series = DataManager._to_numeric_with_comma_decimal(non_null)
+                valid_num_ratio = float(num_series.notna().mean()) if len(non_null) > 0 else 0.0
+                if len(non_null) == 0:
+                    if c_str not in seq_cols_set:
+                        inferred_type = "numeric"
+                elif valid_num_ratio >= 0.8:
+                    if role == "output" and non_null.nunique() <= 20 and pd.api.types.is_integer_dtype(num_series.dropna()):
                         inferred_type = "categorical"
                     elif c_str not in seq_cols_set:
                         inferred_type = "numeric"
@@ -1800,8 +2022,8 @@ class DataManager:
                     if c_str not in seq_cols_set:
                         inferred_type = "categorical"
 
-                unique_count = int(series.nunique(dropna=True))
-                raw_samples = series.dropna().unique()[:5].tolist()
+                unique_count = int(non_null.nunique())
+                raw_samples = non_null.unique()[:5].tolist()
                 for sv in raw_samples:
                     if isinstance(sv, (np.floating, float)):
                         sample_values.append(float(sv) if np.isfinite(sv) else None)
@@ -1812,7 +2034,7 @@ class DataManager:
             elif data_arr is not None:
                 inferred_type = "sequence" if c_str in seq_cols_set else "numeric"
                 unique_count = int(min(len(data_arr), 100))
-                idx = all_columns.index(c_str) if c_str in all_columns else 0
+                idx = col_index_map.get(c_str, 0)
                 sample_values = [float(v) for v in data_arr[:5, idx] if np.isfinite(v)]
 
             schema.append({
@@ -1851,7 +2073,7 @@ class DataManager:
                 raise FileNotFoundError(f"File not found: {file_path}")
 
         ext = p.suffix.lower()
-        if ext in (".npy", ".npz"):
+        if ext in (".npy", ".npz", ".bin"):
             data, labels, cols = DataManager.load_raw_data(p, delimiter=delimiter, has_header=has_header, encoding=encoding, label_col=label_col, exclude_cols=exclude_cols, transpose=transpose)
             total_rows = data.shape[0]
             total_cols = data.shape[1]
@@ -1911,41 +2133,18 @@ class DataManager:
                 ]
             }
 
+        # CSV / TSV / TXT / JSON / JSONL
+        df = DataManager._read_tabular_dataframe(
+            p, delimiter=delimiter, has_header=has_header, encoding=encoding
+        )
 
-        # CSV / TSV / TXT / JSON
-        if delimiter == "auto" or not delimiter:
-            delimiter = DataManager.detect_delimiter(p)
-        header_param = 0 if has_header else None
-        sep = delimiter if delimiter != "\\t" else "\t"
-        try:
-            df = pd.read_csv(str(p), sep=sep, header=header_param, encoding=encoding, engine="c")
-        except Exception:
-            try:
-                df = pd.read_csv(str(p), sep=sep, header=header_param, encoding=encoding, engine="python")
-            except Exception:
-                df = pd.read_csv(str(p), sep=None, header=header_param, encoding=encoding, engine="python")
-
-        # Auto-detect if delimiter produced 1 column when another delimiter exists
-        if df.shape[1] == 1 and delimiter == ",":
-            alt_delim = DataManager.detect_delimiter(p)
-            if alt_delim != ",":
-                try:
-                    df_alt = pd.read_csv(str(p), sep=alt_delim, header=header_param, encoding=encoding, engine="python")
-                    if df_alt.shape[1] > 1:
-                        df = df_alt
-                except Exception:
-                    pass
-
-        # Handle comma decimals in text columns
-        for col in df.columns:
-            if not pd.api.types.is_numeric_dtype(df[col]):
-                try:
-                    df[col] = df[col].astype(str).str.replace(",", ".").str.strip()
-                except Exception:
-                    pass
-
-        all_columns = [str(c) for c in df.columns]
+        # Copy original DataFrame BEFORE comma-decimal normalization or numeric coercion
         df_original = df.copy()
+        all_columns = [str(c) for c in df.columns]
+
+        # Normalize comma decimals ONLY on non-null matching numeric-comma strings
+        for col in df.columns:
+            df[col] = DataManager._normalize_comma_decimals_series(df[col])
 
         # Auto-detect ID or index columns
         suggested_id_cols = []
@@ -1955,24 +2154,17 @@ class DataManager:
                 suggested_id_cols.append(c)
 
         # Parse excluded columns
-        parsed_exclude = []
-        if exclude_cols:
-            if isinstance(exclude_cols, str):
-                try:
-                    parsed_exclude = json.loads(exclude_cols)
-                except Exception:
-                    parsed_exclude = [c.strip() for c in exclude_cols.split(",") if c.strip()]
-            else:
-                parsed_exclude = [str(c).strip() for c in exclude_cols]
+        parsed_exclude = DataManager._parse_exclude_cols(exclude_cols)
 
         # Extract label column if specified
         label_values = None
         if label_col is not None and str(label_col).strip() != "":
             target_col = None
-            if label_col in df.columns:
-                target_col = label_col
-            elif str(label_col).isdigit() and int(label_col) < len(df.columns):
-                target_col = df.columns[int(label_col)]
+            l_str = str(label_col).strip()
+            if l_str in df.columns:
+                target_col = l_str
+            elif l_str.isdigit() and int(l_str) < len(df.columns):
+                target_col = df.columns[int(l_str)]
             if target_col is not None:
                 label_values = df[target_col].tolist()
                 df = df.drop(columns=[target_col])
@@ -1985,9 +2177,11 @@ class DataManager:
             active_df = df
 
         # Transpose if requested or if 1D continuous column
-        if transpose or (active_df.shape[1] == 1 and len(active_df) > 10):
+        did_transpose = bool(transpose or (active_df.shape[1] == 1 and len(active_df) > 10))
+        if did_transpose:
             active_df = active_df.T
             active_columns = [f"sample_{i}" for i in range(active_df.shape[1])]
+            active_df.columns = active_columns
             all_columns = active_columns
         else:
             active_columns = [str(c) for c in active_df.columns]
@@ -2049,10 +2243,11 @@ class DataManager:
         suggested_groups = DataManager.detect_sequence_groups(all_columns)
         column_schema = DataManager._build_column_schema(
             all_columns,
-            df=df_original,
-            suggested_id_cols=suggested_id_cols,
-            label_col=label_col,
-            excluded_cols=parsed_exclude,
+            df=None if did_transpose else df_original,
+            data_arr=active_df.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float32) if did_transpose else None,
+            suggested_id_cols=[] if did_transpose else suggested_id_cols,
+            label_col=None if did_transpose else label_col,
+            excluded_cols=[] if did_transpose else parsed_exclude,
             suggested_groups=suggested_groups
         )
 
