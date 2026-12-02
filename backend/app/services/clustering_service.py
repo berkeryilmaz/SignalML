@@ -1630,37 +1630,24 @@ class ClusteringService:
                 except Exception:
                     pass
 
-        extra_dict = {}
-        extra_cols_to_use = []
-        if extra_columns:
-            # If clustering was run on extracted features, read self-contained extra_columns_json from feature .npz first
-            if c_data.get("source_type") in ("features", "feature") and c_data.get("source_id"):
-                try:
-                    with get_db_connection() as conn:
-                        frow = conn.execute("SELECT file_path FROM features WHERE id = ?", (c_data["source_id"],)).fetchone()
-                    if frow:
-                        ffp = resolve_storage_path(frow["file_path"])
-                        if ffp and ffp.exists():
-                            with np.load(str(ffp), allow_pickle=False) as fnpz:
-                                if "extra_columns_json" in fnpz:
-                                    parsed_extra = json.loads(str(fnpz["extra_columns_json"].item()))
-                                    if isinstance(parsed_extra, dict):
-                                        for col in extra_columns:
-                                            if col in parsed_extra and isinstance(parsed_extra[col], list) and len(parsed_extra[col]) == num_samples:
-                                                extra_dict[col] = [str(v) for v in parsed_extra[col]]
-                except Exception:
-                    pass
+        feature_fp: Optional[Path] = None
+        if c_data.get("source_type") in ("features", "feature") and c_data.get("source_id"):
+            try:
+                with get_db_connection() as conn:
+                    frow = conn.execute("SELECT file_path FROM features WHERE id = ?", (c_data["source_id"],)).fetchone()
+                if frow:
+                    cand_fp = resolve_storage_path(frow["file_path"])
+                    if cand_fp and cand_fp.exists():
+                        feature_fp = cand_fp
+            except Exception:
+                feature_fp = None
 
-            missing_extra = [c for c in extra_columns if c not in extra_dict]
-            if missing_extra and dataset_id:
-                try:
-                    fallback_extra = DataManager.load_extra_columns(dataset_id, selected_columns=missing_extra, expected_count=num_samples)
-                    for col, vals in fallback_extra.items():
-                        if col not in extra_dict:
-                            extra_dict[col] = vals
-                except Exception:
-                    pass
-            extra_cols_to_use = [c for c in extra_columns if c in extra_dict]
+        extra_cols_to_use, extra_dict = DataManager.resolve_export_columns(
+            dataset_id,
+            requested_extra_cols=extra_columns,
+            expected_count=num_samples,
+            feature_npz_path=feature_fp
+        )
 
         inc_gt = True if include_ground_truth is None else bool(include_ground_truth)
         ground_truth = ClusteringService._sanitize_ground_truth(raw_gt, num_samples, include_ground_truth=inc_gt)

@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from app.core.database import get_db_connection, init_database
+from app.core.database import ensure_default_project, get_db_connection, init_database
 from app.main import app
 from app.schemas.signal import PipelineStep, SignalExportRequest, SignalProcessRequest
 from app.services.clustering_service import ClusteringService
@@ -22,6 +22,7 @@ from app.services.keras_model_builder import KerasModelBuilder
 @pytest.fixture(autouse=True)
 def setup_db():
     init_database()
+    ensure_default_project()
 
 
 def _create_project(name="RowOrderTestProject") -> str:
@@ -416,4 +417,371 @@ def test_stacked_pooling_layers_shapes_and_extraction(tmp_path):
     res_p2 = FeatureExtractor.extract_features(proj_id, model_id, ds["id"], layers[2]["name"])
     assert res_p2["shape"] == [5, 4, 1]
     assert res_p2["feature_dim"] == 4
+
+
+def test_column_split_export_only_passthrough_across_all_exports(tmp_path, monkeypatch):
+    """
+    End-to-end verification that column_splits + role='export_only' columns:
+    - Never leak into data, X_seq, or X_tabular
+    - Stay 1-to-1 aligned across registration missing_strategy='drop' AND Signal Processing handle_missing='drop'
+    - Automatically pass through ALL 6 export paths WITHOUT manually passing extra_cols:
+      1. GET /api/data/{ds_id}/export_csv
+      2. Signal Processing apply_and_save_pipeline(handle_missing='drop') + POST /api/signals/export (CSV & NPZ)
+      3. FeatureExtractor.extract_features -> GET /api/features/{feat_id}/export_csv (+ save_as_dataset)
+      4. ClusteringService.run_clustering (on processed dataset AND on extracted features) -> GET /api/clustering/{clus_id}/export_csv
+      5. GET /api/training/predict_csv/{model_id}/{ds_id}
+      6. GET /api/models/{idec_model_id}/idec_probabilities/{ds_id}/export_csv
+    """
+    import keras
+    from app.services.keras_model_builder import ClusteringLayer
+
+    client = TestClient(app)
+    proj_id = _create_project("ExportOnlyPassthroughE2E")
+
+    csv_path = tmp_path / "split_passthrough_e2e.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "source", "operator", "sig_0", "sig_1", "sig_2", "sig_3", "label"])
+        w.writerow(["ID_10", "BKG_Cs137_6000V", "Alice", 10.0, 10.1, 10.2, 10.3, 0])
+        w.writerow(["ID_11", "SIG_Drop1_1000V", "Bob", "", 20.1, 20.2, 20.3, 1])      # dropped at register
+        w.writerow(["ID_12", "SIG_Co60_8000V", "Carol", 30.0, 30.1, 30.2, 30.3, 1])
+        w.writerow(["ID_13", "BKG_Na22_10000V", "Dave", 40.0, 40.1, 40.2, 40.3, 0])    # dropped in signal proc
+        w.writerow(["ID_14", "SIG_Drop2_2000V", "Eve", 50.0, "", 50.2, 50.3, 1])       # dropped at register
+        w.writerow(["ID_15", "SIG_Eu152_7500V", "Frank", 60.0, 60.1, 60.2, 60.3, 1])
+        w.writerow(["ID_16", "BKG_Am241_5000V", "Grace", 70.0, 70.1, 70.2, 70.3, 0])
+
+    column_splits = [
+        {
+            "source_col": "source",
+            "delimiter": "_",
+            "targets": [
+                {"name": "mode"},
+                {"name": "isotope"},
+                {"name": "voltage", "strip_suffix": "V"},
+            ],
+            "keep_source": True,
+            "export_only": True,
+        }
+    ]
+    schema_config = {
+        "columns": {
+            "id": {"role": "id", "type": "categorical"},
+            "source": {"role": "ignore", "type": "categorical"},
+            "mode": {"role": "export_only", "type": "categorical"},
+            "isotope": {"role": "export_only", "type": "categorical"},
+            "voltage": {"role": "export_only", "type": "numeric"},
+            "operator": {"role": "export_only", "type": "categorical"},
+            "sig_0": {"role": "input", "type": "sequence"},
+            "sig_1": {"role": "input", "type": "sequence"},
+            "sig_2": {"role": "input", "type": "sequence"},
+            "sig_3": {"role": "input", "type": "sequence"},
+            "label": {"role": "output", "type": "categorical"},
+        },
+        "sequence_groups": [{"name": "channel_sig", "columns": ["sig_0", "sig_1", "sig_2", "sig_3"], "normalization": "none"}],
+        "sequence_normalization": "none",
+        "column_splits": column_splits,
+    }
+
+    ds = DataManager.register_dataset(
+        project_id=proj_id,
+        name="PassthroughSplitDataset",
+        source_path=csv_path,
+        has_header=True,
+        schema_config=schema_config,
+        missing_strategy="drop",
+    )
+    ds_id = ds["id"]
+
+    expected_eo_cols = ["mode", "isotope", "voltage", "operator"]
+    assert ds["row_count"] == 5
+    assert ds["col_count"] == 4
+    assert DataManager.get_export_only_columns(ds_id) == expected_eo_cols
+
+    # Verify export_only columns NEVER leak into data, X_seq, or X_tabular
+    tensors = DataManager.load_dataset_tensors(ds_id)
+    assert tensors["data"].shape == (5, 4)
+    assert tensors["X_seq"].shape == (5, 4, 1)
+    assert tensors["X_tabular"] is None
+    np.testing.assert_allclose(tensors["data"][:, 0], [10.0, 30.0, 40.0, 60.0, 70.0])
+    np.testing.assert_allclose(tensors["X_seq"][:, 0, 0], [10.0, 30.0, 40.0, 60.0, 70.0])
+
+    # Expected 5 surviving rows after registration missing_strategy='drop'
+    reg_ids = ["ID_10", "ID_12", "ID_13", "ID_15", "ID_16"]
+    reg_mode = ["BKG", "SIG", "BKG", "SIG", "BKG"]
+    reg_isotope = ["Cs137", "Co60", "Na22", "Eu152", "Am241"]
+    reg_voltage = ["6000", "8000", "10000", "7500", "5000"]
+    reg_operator = ["Alice", "Carol", "Dave", "Frank", "Grace"]
+    reg_sig0 = [10.0, 30.0, 40.0, 60.0, 70.0]
+    reg_labels = [0, 1, 0, 1, 0]
+
+    def _assert_eo_alignment(df: pd.DataFrame, id_col: str, exp_ids, exp_mode, exp_iso, exp_volt, exp_op):
+        assert [str(v) for v in df[id_col].tolist()] == exp_ids
+        assert df["mode"].astype(str).tolist() == exp_mode
+        assert df["isotope"].astype(str).tolist() == exp_iso
+        assert df["voltage"].astype(str).tolist() == exp_volt
+        assert df["operator"].astype(str).tolist() == exp_op
+
+    # 1. GET /api/data/{ds_id}/export_csv (WITHOUT extra_cols)
+    r_data_csv = client.get(f"/api/data/{ds_id}/export_csv")
+    assert r_data_csv.status_code == 200
+    df_data = pd.read_csv(io.StringIO(r_data_csv.text), dtype=str)
+    assert list(df_data.columns[:5]) == ["input_id"] + expected_eo_cols
+    _assert_eo_alignment(df_data, "input_id", reg_ids, reg_mode, reg_isotope, reg_voltage, reg_operator)
+    np.testing.assert_allclose(df_data["sig_0"].astype(float).to_numpy(), reg_sig0)
+    assert df_data["label"].astype(int).tolist() == reg_labels
+
+    # 2. Signal Processing apply_and_save_pipeline(handle_missing='drop') + POST /api/signals/export (CSV & NPZ, WITHOUT extra_columns)
+    orig_loader = DataManager.load_dataset_arrays
+    proc_ids = ["ID_10", "ID_12", "ID_15", "ID_16"]
+    proc_mode = ["BKG", "SIG", "SIG", "BKG"]
+    proc_isotope = ["Cs137", "Co60", "Eu152", "Am241"]
+    proc_voltage = ["6000", "8000", "7500", "5000"]
+    proc_operator = ["Alice", "Carol", "Frank", "Grace"]
+    proc_sig0 = [10.0, 30.0, 60.0, 70.0]
+    proc_labels = [0, 1, 1, 0]
+
+    with monkeypatch.context() as mp:
+        def _loader_with_nan(target_ds_id: str):
+            arr, lbls, rec = orig_loader(target_ds_id)
+            if target_ds_id == ds_id:
+                arr = arr.copy()
+                arr[2, 1] = np.nan  # ID_13 -> dropped by handle_missing='drop'
+            return arr, lbls, rec
+
+        mp.setattr(DataManager, "load_dataset_arrays", staticmethod(_loader_with_nan))
+
+        r_save_sig = client.post(
+            "/api/signals/apply_and_save",
+            json={
+                "dataset_id": ds_id,
+                "pipeline": [{"name": "handle_missing", "params": {"strategy": "drop"}}],
+                "save_as_new_dataset": True,
+                "new_dataset_name": "PassthroughProcessed",
+            },
+        )
+        assert r_save_sig.status_code == 200
+        proc_ds_id = r_save_sig.json()["new_dataset_id"]
+        assert r_save_sig.json()["row_count"] == 4
+
+        # Direct POST /api/signals/export (CSV) on ds_id with handle_missing='drop' & WITHOUT extra_columns
+        r_sig_csv = client.post(
+            "/api/signals/export",
+            json={
+                "dataset_id": ds_id,
+                "pipeline": [{"name": "handle_missing", "params": {"strategy": "drop"}}],
+                "output_format": "csv",
+                "include_id": True,
+            },
+        )
+        assert r_sig_csv.status_code == 200
+        df_sig_csv = pd.read_csv(io.StringIO(r_sig_csv.text), dtype=str)
+        assert list(df_sig_csv.columns[:5]) == ["id"] + expected_eo_cols
+        _assert_eo_alignment(df_sig_csv, "id", proc_ids, proc_mode, proc_isotope, proc_voltage, proc_operator)
+        np.testing.assert_allclose(df_sig_csv["s0"].astype(float).to_numpy(), proc_sig0)
+        assert df_sig_csv["label"].astype(int).tolist() == proc_labels
+
+        # Direct POST /api/signals/export (NPZ) on ds_id with handle_missing='drop' & WITHOUT extra_columns
+        r_sig_npz = client.post(
+            "/api/signals/export",
+            json={
+                "dataset_id": ds_id,
+                "pipeline": [{"name": "handle_missing", "params": {"strategy": "drop"}}],
+                "output_format": "npz",
+                "include_id": True,
+            },
+        )
+        assert r_sig_npz.status_code == 200
+        with np.load(io.BytesIO(r_sig_npz.content), allow_pickle=False) as sig_npz:
+            assert sig_npz["signals"].shape == (4, 4)
+            np.testing.assert_allclose(sig_npz["signals"][:, 0], proc_sig0)
+            assert [str(s) for s in sig_npz["sample_ids"]] == proc_ids
+            extra_sig_npz = json.loads(str(sig_npz["extra_columns_json"].item()))
+            assert list(extra_sig_npz.keys()) == expected_eo_cols
+            assert extra_sig_npz["mode"] == proc_mode
+            assert extra_sig_npz["isotope"] == proc_isotope
+            assert extra_sig_npz["voltage"] == proc_voltage
+            assert extra_sig_npz["operator"] == proc_operator
+
+    # Verify processed dataset metadata, npz propagation, and CSV export WITHOUT extra_cols
+    proc_rec = DataManager.get_dataset(proc_ds_id)
+    assert proc_rec["metadata"]["export_only_columns"] == expected_eo_cols
+    assert DataManager.get_export_only_columns(proc_ds_id) == expected_eo_cols
+    with np.load(proc_rec["file_path"], allow_pickle=False) as pnpz:
+        assert json.loads(str(pnpz["export_only_columns_json"].item())) == expected_eo_cols
+        assert "X_tabular" not in pnpz
+
+    r_proc_data_csv = client.get(f"/api/data/{proc_ds_id}/export_csv")
+    assert r_proc_data_csv.status_code == 200
+    df_proc_data = pd.read_csv(io.StringIO(r_proc_data_csv.text), dtype=str)
+    assert list(df_proc_data.columns[:5]) == ["input_id"] + expected_eo_cols
+    _assert_eo_alignment(df_proc_data, "input_id", proc_ids, proc_mode, proc_isotope, proc_voltage, proc_operator)
+    np.testing.assert_allclose(df_proc_data["col_0"].astype(float).to_numpy(), proc_sig0)
+
+    # POST /api/signals/export on proc_ds_id WITHOUT extra_columns or include_id still includes export_only cols
+    r_proc_sig_csv = client.post(
+        "/api/signals/export",
+        json={"dataset_id": proc_ds_id, "output_format": "csv", "include_id": False},
+    )
+    assert r_proc_sig_csv.status_code == 200
+    df_proc_sig_csv = pd.read_csv(io.StringIO(r_proc_sig_csv.text), dtype=str)
+    assert list(df_proc_sig_csv.columns[:4]) == expected_eo_cols
+    assert df_proc_sig_csv["mode"].tolist() == proc_mode
+    assert df_proc_sig_csv["isotope"].tolist() == proc_isotope
+    assert df_proc_sig_csv["voltage"].tolist() == proc_voltage
+    assert df_proc_sig_csv["operator"].tolist() == proc_operator
+    np.testing.assert_allclose(df_proc_sig_csv["s0"].astype(float).to_numpy(), proc_sig0)
+
+    # Create classifier model and IDEC model
+    model_id, layer_name = _create_simple_model(proj_id, tmp_path, seq_len=4)
+
+    inp_idec = keras.layers.Input(shape=(4,), name="Input_Signal")
+    latent_idec = keras.layers.Dense(3, activation="relu", name="latent_space")(inp_idec)
+    clust_out = ClusteringLayer(n_clusters=2, name="clustering")(latent_idec)
+    recon_out = keras.layers.Dense(4, activation="linear", name="recon")(latent_idec)
+    idec_model = keras.Model(inputs=inp_idec, outputs=[clust_out, recon_out])
+    idec_path = tmp_path / f"idec_{uuid.uuid4().hex[:6]}.keras"
+    idec_model.save(str(idec_path))
+    idec_model_id = f"idec-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO models (id, project_id, name, task_type, graph_json, summary_json, weights_path, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (idec_model_id, proj_id, "PassthroughIDEC", "idec_clustering", "{}", "{}", str(idec_path), now, now),
+        )
+        conn.commit()
+
+    # 3. FeatureExtractor.extract_features -> GET /api/features/{feat_id}/export_csv (WITHOUT extra_cols)
+    feat_res = FeatureExtractor.extract_features(
+        project_id=proj_id,
+        model_id=model_id,
+        dataset_id=proc_ds_id,
+        layer_name=layer_name,
+    )
+    feat_id = feat_res["feature_id"]
+    with get_db_connection() as conn:
+        feat_row = conn.execute("SELECT file_path FROM features WHERE id = ?", (feat_id,)).fetchone()
+    with np.load(feat_row["file_path"], allow_pickle=False) as fnpz:
+        assert json.loads(str(fnpz["export_only_columns_json"].item())) == expected_eo_cols
+        f_extra = json.loads(str(fnpz["extra_columns_json"].item()))
+        for eo_col in expected_eo_cols:
+            assert eo_col in f_extra and len(f_extra[eo_col]) == 4
+
+    r_feat_csv = client.get(f"/api/features/{feat_id}/export_csv")
+    assert r_feat_csv.status_code == 200
+    df_feat = pd.read_csv(io.StringIO(r_feat_csv.text), dtype=str)
+    assert list(df_feat.columns[:5]) == ["input_id"] + expected_eo_cols
+    _assert_eo_alignment(df_feat, "input_id", proc_ids, proc_mode, proc_isotope, proc_voltage, proc_operator)
+
+    # Also verify feature values match model submodel outputs on proc_ds_id signals row-for-row
+    proc_data, _, _ = DataManager.load_dataset_arrays(proc_ds_id)
+    with get_db_connection() as conn:
+        cls_weights_path = conn.execute("SELECT weights_path FROM models WHERE id = ?", (model_id,)).fetchone()["weights_path"]
+    cls_model = keras.models.load_model(cls_weights_path)
+    sub_model = keras.Model(inputs=cls_model.inputs, outputs=cls_model.get_layer(layer_name).output)
+    expected_feats = sub_model.predict(proc_data, verbose=0)
+    feat_cols = [c for c in df_feat.columns if c.startswith(f"{layer_name}_")]
+    np.testing.assert_allclose(df_feat[feat_cols].astype(float).to_numpy(), expected_feats, atol=1e-5)
+
+    # Save features as dataset -> metadata & csv export retain export_only columns
+    saved_feat_ds = FeatureExtractor.save_as_dataset(feat_id, custom_name="PassthroughFeatDS")
+    saved_feat_ds_id = saved_feat_ds["dataset_id"]
+    assert saved_feat_ds["metadata"]["export_only_columns"] == expected_eo_cols
+    assert DataManager.get_export_only_columns(saved_feat_ds_id) == expected_eo_cols
+    r_saved_feat_csv = client.get(f"/api/data/{saved_feat_ds_id}/export_csv")
+    assert r_saved_feat_csv.status_code == 200
+    df_saved_feat = pd.read_csv(io.StringIO(r_saved_feat_csv.text), dtype=str)
+    _assert_eo_alignment(df_saved_feat, "input_id", proc_ids, proc_mode, proc_isotope, proc_voltage, proc_operator)
+
+    # 4a. Clustering on processed dataset -> GET /api/clustering/{clus_id}/export_csv (WITHOUT extra_cols)
+    cl_ds = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=proc_ds_id,
+        algorithm="kmeans",
+        n_clusters=2,
+    )
+    r_cl_ds = client.get(f"/api/clustering/{cl_ds['clustering_id']}/export_csv")
+    assert r_cl_ds.status_code == 200
+    df_cl_ds = pd.read_csv(io.StringIO(r_cl_ds.text), dtype=str)
+    assert list(df_cl_ds.columns[:5]) == ["input_id"] + expected_eo_cols
+    _assert_eo_alignment(df_cl_ds, "input_id", proc_ids, proc_mode, proc_isotope, proc_voltage, proc_operator)
+    assert df_cl_ds["ground_truth"].astype(int).tolist() == proc_labels
+
+    # 4b. Clustering on extracted features -> GET /api/clustering/{clus_id}/export_csv (WITHOUT extra_cols)
+    cl_feat = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="features",
+        source_id=feat_id,
+        algorithm="kmeans",
+        n_clusters=2,
+    )
+    r_cl_feat = client.get(f"/api/clustering/{cl_feat['clustering_id']}/export_csv")
+    assert r_cl_feat.status_code == 200
+    df_cl_feat = pd.read_csv(io.StringIO(r_cl_feat.text), dtype=str)
+    assert list(df_cl_feat.columns[:5]) == ["input_id"] + expected_eo_cols
+    _assert_eo_alignment(df_cl_feat, "input_id", proc_ids, proc_mode, proc_isotope, proc_voltage, proc_operator)
+    assert df_cl_feat["ground_truth"].astype(int).tolist() == proc_labels
+
+    # 5. GET /api/training/predict_csv/{model_id}/{ds_id} (WITHOUT extra_cols) on both proc_ds_id and ds_id
+    r_pred_proc = client.get(f"/api/training/predict_csv/{model_id}/{proc_ds_id}")
+    assert r_pred_proc.status_code == 200
+    df_pred_proc = pd.read_csv(io.StringIO(r_pred_proc.text), dtype=str)
+    assert list(df_pred_proc.columns[:5]) == ["input_id"] + expected_eo_cols
+    _assert_eo_alignment(df_pred_proc, "input_id", proc_ids, proc_mode, proc_isotope, proc_voltage, proc_operator)
+    assert df_pred_proc["ground_truth"].astype(int).tolist() == proc_labels
+    expected_probs = cls_model.predict(proc_data, verbose=0)
+    np.testing.assert_allclose(df_pred_proc[["prob_class_0", "prob_class_1"]].astype(float).to_numpy(), expected_probs, atol=1e-5)
+
+    r_pred_reg = client.get(f"/api/training/predict_csv/{model_id}/{ds_id}")
+    assert r_pred_reg.status_code == 200
+    df_pred_reg = pd.read_csv(io.StringIO(r_pred_reg.text), dtype=str)
+    assert list(df_pred_reg.columns[:5]) == ["input_id"] + expected_eo_cols
+    _assert_eo_alignment(df_pred_reg, "input_id", reg_ids, reg_mode, reg_isotope, reg_voltage, reg_operator)
+
+    # 6. GET /api/models/{idec_model_id}/idec_probabilities/{ds_id}/export_csv (WITHOUT extra_cols) on both proc_ds_id and ds_id
+    r_idec_proc = client.get(f"/api/models/{idec_model_id}/idec_probabilities/{proc_ds_id}/export_csv")
+    assert r_idec_proc.status_code == 200
+    df_idec_proc = pd.read_csv(io.StringIO(r_idec_proc.text), dtype=str)
+    assert list(df_idec_proc.columns[:5]) == ["Input_ID"] + expected_eo_cols
+    _assert_eo_alignment(df_idec_proc, "Input_ID", proc_ids, proc_mode, proc_isotope, proc_voltage, proc_operator)
+    assert "Cluster_0_Prob" in df_idec_proc.columns and "Cluster_1_Prob" in df_idec_proc.columns
+
+    r_idec_reg = client.get(f"/api/models/{idec_model_id}/idec_probabilities/{ds_id}/export_csv")
+    assert r_idec_reg.status_code == 200
+    df_idec_reg = pd.read_csv(io.StringIO(r_idec_reg.text), dtype=str)
+    assert list(df_idec_reg.columns[:5]) == ["Input_ID"] + expected_eo_cols
+    _assert_eo_alignment(df_idec_reg, "Input_ID", reg_ids, reg_mode, reg_isotope, reg_voltage, reg_operator)
+
+    # 7. Verify sample_limit truncation + extra_cols deduplication across feature/clustering/predict/IDEC exports
+    feat_lim = FeatureExtractor.extract_features(
+        project_id=proj_id,
+        model_id=model_id,
+        dataset_id=proc_ds_id,
+        layer_name=layer_name,
+        sample_limit=3,
+    )
+    feat_lim_id = feat_lim["feature_id"]
+    r_feat_lim = client.get(f"/api/features/{feat_lim_id}/export_csv")
+    assert r_feat_lim.status_code == 200
+    df_feat_lim = pd.read_csv(io.StringIO(r_feat_lim.text), dtype=str)
+    assert list(df_feat_lim.columns[:5]) == ["input_id"] + expected_eo_cols
+    _assert_eo_alignment(df_feat_lim, "input_id", proc_ids[:3], proc_mode[:3], proc_isotope[:3], proc_voltage[:3], proc_operator[:3])
+
+    cl_lim = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="features",
+        source_id=feat_lim_id,
+        algorithm="kmeans",
+        n_clusters=2,
+    )
+    r_cl_lim = client.get(f"/api/clustering/{cl_lim['clustering_id']}/export_csv?extra_cols=source,mode")
+    assert r_cl_lim.status_code == 200
+    df_cl_lim = pd.read_csv(io.StringIO(r_cl_lim.text), dtype=str)
+    assert list(df_cl_lim.columns[:6]) == ["input_id"] + expected_eo_cols + ["source"]
+    _assert_eo_alignment(df_cl_lim, "input_id", proc_ids[:3], proc_mode[:3], proc_isotope[:3], proc_voltage[:3], proc_operator[:3])
+    assert df_cl_lim["source"].tolist() == ["BKG_Cs137_6000V", "SIG_Co60_8000V", "SIG_Eu152_7500V"]
+
 

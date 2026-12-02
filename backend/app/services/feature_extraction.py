@@ -19,6 +19,33 @@ class FeatureExtractionError(Exception):
     pass
 
 
+def _merge_export_only_columns(
+    dataset_id: Optional[str],
+    extra_dict: Dict[str, List[str]],
+    export_only_cols: List[str],
+    expected_count: int,
+    feature_npz_path: Optional[Path] = None,
+) -> Dict[str, List[str]]:
+    """Ensures all export_only columns are populated in extra_dict aligned to expected_count."""
+    if not export_only_cols or not dataset_id:
+        return extra_dict
+    missing_eo = [c for c in export_only_cols if c not in extra_dict]
+    if missing_eo:
+        try:
+            _, eo_extra = DataManager.resolve_export_columns(
+                dataset_id,
+                requested_extra_cols=missing_eo,
+                expected_count=expected_count,
+                feature_npz_path=feature_npz_path,
+            )
+            for col, vals in eo_extra.items():
+                if col not in extra_dict:
+                    extra_dict[col] = vals
+        except Exception:
+            pass
+    return extra_dict
+
+
 class FeatureExtractor:
     @staticmethod
     def get_model_layers(model_id: str) -> List[Dict[str, Any]]:
@@ -243,9 +270,18 @@ class FeatureExtractor:
         except Exception:
             sample_ids = [str(i) for i in range(num_samples)]
 
-        extra_cols_dict = {}
+        export_only_cols: List[str] = []
         try:
-            extra_cols_dict = DataManager.load_extra_columns(dataset_id, expected_count=num_samples)
+            export_only_cols = DataManager.get_export_only_columns(dataset_id)
+        except Exception:
+            export_only_cols = []
+
+        extra_cols_dict: Dict[str, List[str]] = {}
+        try:
+            extra_cols_dict = DataManager.load_extra_columns(dataset_id, expected_count=num_samples) or {}
+            extra_cols_dict = _merge_export_only_columns(
+                dataset_id, extra_cols_dict, export_only_cols, num_samples
+            )
         except Exception:
             extra_cols_dict = {}
 
@@ -258,6 +294,8 @@ class FeatureExtractor:
             save_dict["sample_ids"] = np.array(sample_ids, dtype=str)
         if extra_cols_dict:
             save_dict["extra_columns_json"] = np.array(json.dumps(extra_cols_dict))
+        if export_only_cols:
+            save_dict["export_only_columns_json"] = np.array(json.dumps(export_only_cols))
 
         np.savez_compressed(str(dest_path), **save_dict)
 
@@ -374,9 +412,10 @@ class FeatureExtractor:
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / f"{new_dataset_id}.npz"
 
-        # Load sample_ids and extra_columns_json from feature .npz
+        # Load sample_ids, extra_columns_json, and export_only_columns_json from feature .npz
         sample_ids = None
         extra_columns_json = None
+        export_only_cols: List[str] = []
         fp = resolve_storage_path(record.get("file_path"))
         if fp and fp.exists():
             try:
@@ -386,8 +425,18 @@ class FeatureExtractor:
                         sample_ids = [s.decode("utf-8") if isinstance(s, bytes) else str(s) for s in raw_ids]
                     if "extra_columns_json" in fnpz:
                         extra_columns_json = str(fnpz["extra_columns_json"].item())
+                    if "export_only_columns_json" in fnpz:
+                        parsed_eo = json.loads(str(fnpz["export_only_columns_json"].item()))
+                        if isinstance(parsed_eo, list):
+                            export_only_cols = [str(c).strip() for c in parsed_eo if str(c).strip()]
             except Exception:
                 pass
+
+        if not export_only_cols and record.get("dataset_id"):
+            try:
+                export_only_cols = DataManager.get_export_only_columns(record["dataset_id"])
+            except Exception:
+                export_only_cols = []
 
         # If sample_ids missing or default zero-indexed fallback, resolve via DataManager.load_sample_ids
         if (sample_ids is None or len(sample_ids) != num_samples or DataManager._is_default_zero_indexed(sample_ids)) and record.get("dataset_id"):
@@ -401,23 +450,32 @@ class FeatureExtractor:
         if sample_ids is None or len(sample_ids) != num_samples:
             sample_ids = [str(i) for i in range(num_samples)]
 
-        # If extra_columns_json missing, attempt to resolve via DataManager.load_extra_columns
-        extra_cols_list: List[str] = []
-        if not extra_columns_json and record.get("dataset_id"):
-            try:
-                extra_dict = DataManager.load_extra_columns(record["dataset_id"], expected_count=num_samples)
-                if extra_dict:
-                    extra_columns_json = json.dumps(extra_dict)
-                    extra_cols_list = list(extra_dict.keys())
-            except Exception:
-                pass
-        elif extra_columns_json:
+        # Resolve extra columns aligned to num_samples and ensure export_only columns are included
+        extra_dict: Dict[str, List[str]] = {}
+        if extra_columns_json:
             try:
                 parsed = json.loads(extra_columns_json)
                 if isinstance(parsed, dict):
-                    extra_cols_list = list(parsed.keys())
+                    for k, vals in parsed.items():
+                        if isinstance(vals, list):
+                            aligned_vals = ["" if v is None else str(v) for v in vals[:num_samples]]
+                            if len(aligned_vals) < num_samples:
+                                aligned_vals += [""] * (num_samples - len(aligned_vals))
+                            extra_dict[str(k)] = aligned_vals
             except Exception:
-                pass
+                extra_dict = {}
+
+        if not extra_dict and record.get("dataset_id"):
+            try:
+                extra_dict = DataManager.load_extra_columns(record["dataset_id"], expected_count=num_samples) or {}
+            except Exception:
+                extra_dict = {}
+
+        extra_dict = _merge_export_only_columns(
+            record.get("dataset_id"), extra_dict, export_only_cols, num_samples, feature_npz_path=fp
+        )
+        extra_cols_list: List[str] = list(extra_dict.keys())
+        extra_columns_json = json.dumps(extra_dict) if extra_dict else None
 
         save_dict = {
             "data": features.astype(np.float32),
@@ -425,6 +483,8 @@ class FeatureExtractor:
         }
         if extra_columns_json:
             save_dict["extra_columns_json"] = np.array(extra_columns_json)
+        if export_only_cols:
+            save_dict["export_only_columns_json"] = np.array(json.dumps(export_only_cols))
 
         has_labels = False
         if labels is not None and len(labels) == num_samples:
@@ -448,7 +508,8 @@ class FeatureExtractor:
             "num_cols": num_cols,
             "shape": [num_samples, num_cols],
             "has_labels": has_labels,
-            "extra_columns": extra_cols_list
+            "extra_columns": extra_cols_list,
+            "export_only_columns": export_only_cols
         }
 
         with get_db_connection() as conn:

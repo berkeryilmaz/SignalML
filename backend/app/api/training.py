@@ -194,13 +194,15 @@ def export_predictions_csv(
     selected_extra_cols = [c.strip() for c in extra_cols.split(",") if c.strip()] if extra_cols else None
     extra_dict = {}
     extra_cols_to_use = []
-    if selected_extra_cols:
-        try:
-            extra_dict = DataManager.load_extra_columns(dataset_id, selected_columns=selected_extra_cols, expected_count=n_samples)
-            extra_cols_to_use = [c for c in selected_extra_cols if c in extra_dict]
-        except Exception:
-            extra_dict = {}
-            extra_cols_to_use = []
+    try:
+        extra_cols_to_use, extra_dict = DataManager.resolve_export_columns(
+            dataset_id,
+            requested_extra_cols=selected_extra_cols,
+            expected_count=n_samples
+        )
+    except Exception:
+        extra_dict = {}
+        extra_cols_to_use = []
 
     try:
         preds = model.predict(X, verbose=0)

@@ -162,6 +162,34 @@ def process_preview(payload: SignalProcessRequest):
     }
 
 
+def _slice_extra_columns(
+    full_extra: Optional[Dict[str, List[str]]],
+    kept_indices: Optional[np.ndarray],
+    orig_rows: int,
+    target_rows: int,
+    has_valid_indices: bool,
+    ordered_cols: Optional[List[str]] = None
+) -> Dict[str, List[str]]:
+    """Slices loaded extra columns to match processed/kept signal rows in 1-to-1 order."""
+    if not full_extra:
+        return {}
+    if has_valid_indices and kept_indices is not None:
+        sliced = {
+            k: [v[int(idx)] for idx in kept_indices]
+            for k, v in full_extra.items()
+            if len(v) == orig_rows
+        }
+    else:
+        sliced = {
+            k: v[:target_rows]
+            for k, v in full_extra.items()
+            if len(v) >= target_rows
+        }
+    if ordered_cols is not None:
+        return {k: sliced[k] for k in ordered_cols if k in sliced}
+    return sliced
+
+
 @router.post("/apply_and_save")
 def apply_and_save_pipeline(payload: SignalProcessRequest):
     """
@@ -211,26 +239,36 @@ def apply_and_save_pipeline(payload: SignalProcessRequest):
     except Exception:
         pass
 
+    export_only_cols: List[str] = []
+    try:
+        export_only_cols = DataManager.get_export_only_columns(payload.dataset_id)
+    except Exception:
+        export_only_cols = []
+
     extra_cols = {}
     try:
-        full_extra = DataManager.load_extra_columns(payload.dataset_id, expected_count=orig_rows)
-        if full_extra:
-            if has_valid_indices:
-                extra_cols = {
-                    k: [v[int(idx)] for idx in kept_indices]
-                    for k, v in full_extra.items()
-                    if len(v) == orig_rows
-                }
-            else:
-                extra_cols = {
-                    k: v[:processed_data.shape[0]]
-                    for k, v in full_extra.items()
-                    if len(v) >= processed_data.shape[0]
-                }
+        full_extra = DataManager.load_extra_columns(payload.dataset_id, expected_count=orig_rows) or {}
+        if export_only_cols:
+            missing_eo = [c for c in export_only_cols if c not in full_extra]
+            if missing_eo:
+                _, eo_extra = DataManager.resolve_export_columns(
+                    payload.dataset_id,
+                    requested_extra_cols=missing_eo,
+                    expected_count=orig_rows,
+                )
+                for col, vals in eo_extra.items():
+                    if col not in full_extra:
+                        full_extra[col] = vals
+        extra_cols = _slice_extra_columns(
+            full_extra, kept_indices, orig_rows, processed_data.shape[0], has_valid_indices
+        )
         if extra_cols:
             save_dict["extra_columns_json"] = np.array(json.dumps(extra_cols))
     except Exception:
         pass
+
+    if export_only_cols:
+        save_dict["export_only_columns_json"] = np.array(json.dumps(export_only_cols))
 
     np.savez_compressed(str(dest_path), **save_dict)
 
@@ -239,7 +277,8 @@ def apply_and_save_pipeline(payload: SignalProcessRequest):
         "original_dataset_id": payload.dataset_id,
         "pipeline": steps,
         "shape": list(processed_data.shape),
-        "extra_columns": list(extra_cols.keys()) if extra_cols else []
+        "extra_columns": list(extra_cols.keys()) if extra_cols else [],
+        "export_only_columns": export_only_cols
     }
 
     with get_db_connection() as conn:
@@ -317,27 +356,31 @@ def export_signal_dataset(payload: SignalExportRequest):
         except Exception:
             sample_ids = [str(i) for i in range(num_rows)]
 
+    export_only_cols: List[str] = []
+    try:
+        export_only_cols = DataManager.get_export_only_columns(payload.dataset_id)
+    except Exception:
+        export_only_cols = []
+    req_extra_cols = [str(c).strip() for c in (payload.extra_columns or []) if str(c).strip()]
+    merged_extra_cols = list(dict.fromkeys(export_only_cols + req_extra_cols))
+
     extra_cols_dict = None
-    if payload.extra_columns:
+    if merged_extra_cols:
         try:
             full_extra = DataManager.load_extra_columns(
                 payload.dataset_id,
-                selected_columns=payload.extra_columns,
+                selected_columns=merged_extra_cols,
                 expected_count=orig_rows
             )
-            if full_extra:
-                if has_valid_indices:
-                    extra_cols_dict = {
-                        k: [v[int(idx)] for idx in kept_indices]
-                        for k, v in full_extra.items()
-                        if len(v) == orig_rows
-                    }
-                else:
-                    extra_cols_dict = {
-                        k: v[:num_rows]
-                        for k, v in full_extra.items()
-                        if len(v) >= num_rows
-                    }
+            sliced = _slice_extra_columns(
+                full_extra,
+                kept_indices,
+                orig_rows,
+                num_rows,
+                has_valid_indices,
+                ordered_cols=merged_extra_cols,
+            )
+            extra_cols_dict = sliced or None
         except Exception:
             extra_cols_dict = None
 
