@@ -1,28 +1,24 @@
 {% extends "base.html" %}
 {% from "_macros.html" import icon %}
 
-{% block title %}Clustering & PCA — SignalML{% endblock %}
+{% block title %}Clustering &amp; Projection — SignalML{% endblock %}
 
 {% block content %}
 <div class="page-header">
     <div>
-        <h1 class="page-title">Clustering &amp; 2D / 3D PCA Analysis</h1>
-        <p class="page-desc">Advanced clustering (K-Means, DBSCAN, HDBSCAN, OPTICS, IDEC), soft cluster probabilities (q_ij), uncertainty analysis, and 3D PCA visualization</p>
+        <h1 class="page-title">Clustering &amp; Projection Analysis</h1>
+        <p class="page-desc">Advanced clustering (K-Means, DBSCAN, HDBSCAN, OPTICS, IDEC), soft cluster probabilities (q_ij), uncertainty analysis, and 2D / 3D PCA, t-SNE &amp; UMAP visualization</p>
     </div>
     <div class="page-actions row gap-2 align-items-center flex-wrap">
         <div id="clustering-extra-cols-bar" class="row gap-2 align-items-center mr-2" style="display: none;">
             <span class="text-xs text-secondary">Main Table Columns:</span>
             <div id="clustering-extra-cols-list" class="row gap-2 align-items-center"></div>
         </div>
-        <label class="check text-xs text-secondary mr-2" title="Include ground truth (labels) column in exported cluster CSV">
-            <input type="checkbox" id="export-csv-include-gt">
-            <span>Include GT in CSV</span>
-        </label>
         <button type="button" class="btn btn-secondary" id="export-cluster-csv-btn" disabled onclick="downloadCurrentCSV()">
             {{ icon('download') }} <span>Export cluster CSV</span>
         </button>
         <button type="button" class="btn btn-primary" id="run-clustering-btn">
-            {{ icon('play') }} <span>Run clustering &amp; PCA</span>
+            {{ icon('play') }} <span>Run clustering &amp; projection</span>
         </button>
     </div>
 </div>
@@ -154,14 +150,58 @@
             </select>
         </div>
 
-        <!-- Ground Truth & Export Control -->
-        <div class="form-group mb-3 border-t pt-3">
-            <label class="form-label">Ground Truth &amp; Export Control</label>
-            <label class="check text-sm text-secondary">
-                <input type="checkbox" id="cluster-include-gt" checked>
-                <span>Include Ground Truth (Labels)</span>
-            </label>
-            <div class="form-hint text-xs text-muted">Uncheck to completely ignore ground truth labels during clustering &amp; PCA</div>
+        <!-- Dimensionality Reduction Selector & Params -->
+        <div class="form-group border-t pt-3">
+            <label class="form-label" for="cluster-reduction-method">Dimensionality Reduction</label>
+            <select id="cluster-reduction-method" class="form-control">
+                <option value="pca">PCA (Linear Variance)</option>
+                <option value="tsne">t-SNE (Non-linear Neighborhood)</option>
+                <option value="umap">UMAP (Topological Manifold)</option>
+            </select>
+        </div>
+
+        <!-- t-SNE Params -->
+        <div id="tsne-params" class="is-hidden">
+            <div class="form-row">
+                <div class="form-group">
+                    <label class="form-label" for="tsne-perplexity">Perplexity</label>
+                    <input type="number" id="tsne-perplexity" class="form-control mono" value="30" min="2" max="100" step="1">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="tsne-max-iter">Max Iterations</label>
+                    <input type="number" id="tsne-max-iter" class="form-control mono" value="500" min="250" max="2000" step="50">
+                </div>
+            </div>
+            <div class="form-group">
+                <label class="form-label" for="tsne-metric">Distance Metric</label>
+                <select id="tsne-metric" class="form-control">
+                    <option value="euclidean">Euclidean</option>
+                    <option value="cosine">Cosine</option>
+                    <option value="manhattan">Manhattan</option>
+                </select>
+            </div>
+        </div>
+
+        <!-- UMAP Params -->
+        <div id="umap-params" class="is-hidden">
+            <div class="form-row">
+                <div class="form-group">
+                    <label class="form-label" for="umap-n-neighbors">Neighbors (k)</label>
+                    <input type="number" id="umap-n-neighbors" class="form-control mono" value="15" min="2" max="200" step="1">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="umap-min-dist">Min Distance</label>
+                    <input type="number" id="umap-min-dist" class="form-control mono" value="0.1" min="0.0" max="0.99" step="0.05">
+                </div>
+            </div>
+            <div class="form-group">
+                <label class="form-label" for="umap-metric">Distance Metric</label>
+                <select id="umap-metric" class="form-control">
+                    <option value="euclidean">Euclidean</option>
+                    <option value="cosine">Cosine</option>
+                    <option value="manhattan">Manhattan</option>
+                </select>
+            </div>
         </div>
 
         <hr class="mb-4">
@@ -192,9 +232,9 @@
                 <div class="stat-meta mono" id="metric-clusters-dist">Distribution</div>
             </div>
             <div class="stat">
-                <div class="stat-label">PCA Explained Variance</div>
+                <div class="stat-label" id="metric-variance-label">PCA Explained Variance</div>
                 <div class="stat-value num text-accent" id="metric-variance">—</div>
-                <div class="stat-meta">Top PCs captured variance</div>
+                <div class="stat-meta" id="metric-variance-meta">Top PCs captured variance</div>
             </div>
         </div>
 
@@ -251,10 +291,6 @@
                 <span class="text-xs text-secondary">Main Table Columns:</span>
                 <div id="inspector-extra-cols-list" class="row gap-2 align-items-center"></div>
             </div>
-            <label class="check text-xs text-secondary" title="Show ground truth column in probability inspector table">
-                <input type="checkbox" id="preview-show-gt-toggle" onchange="togglePreviewGroundTruth(this.checked)">
-                <span>Show Ground Truth in Preview</span>
-            </label>
             <button type="button" class="btn btn-secondary btn-sm" onclick="downloadCurrentCSV()">
                 {{ icon('download') }} <span>Export CSV</span>
             </button>
@@ -300,8 +336,7 @@
                     <th class="num">Confidence</th>
                     <th class="num">Uncertainty (Entropy)</th>
                     <th>Cluster Probability Distribution (q_ij)</th>
-                    <th class="num">PCA (X, Y)</th>
-                    <th id="inspector-th-gt" class="is-hidden">Ground Truth</th>
+                    <th class="num" id="inspector-th-coords">PCA (X, Y)</th>
                 </tr>
             </thead>
             <tbody id="inspector-table-body">
@@ -407,35 +442,70 @@
     }
     window.populateIdecModels = populateIdecModels;
 
+    function setElementVisible(el, show) {
+        if (!el) return;
+        if (show) {
+            el.classList.remove("is-hidden");
+            el.style.display = "block";
+        } else {
+            el.classList.add("is-hidden");
+            el.style.display = "none";
+        }
+    }
+
     function toggleAlgoParams(algo) {
-        const elKmeans = document.getElementById("kmeans-params-block");
-        const elDbscan = document.getElementById("dbscan-params-block");
-        const elHdbscan = document.getElementById("hdbscan-params-block");
-        const elOptics = document.getElementById("optics-params-block");
-        const elIdec = document.getElementById("params-idec");
-
-        const updateVisibility = (el, show) => {
-            if (!el) return;
-            if (show) {
-                el.classList.remove("is-hidden");
-                el.style.display = "block";
-            } else {
-                el.classList.add("is-hidden");
-                el.style.display = "none";
-            }
-        };
-
-        updateVisibility(elKmeans, algo === "kmeans");
-        updateVisibility(elDbscan, algo === "dbscan");
-        updateVisibility(elHdbscan, algo === "hdbscan");
-        updateVisibility(elOptics, algo === "optics");
-        updateVisibility(elIdec, algo === "idec");
+        setElementVisible(document.getElementById("kmeans-params-block"), algo === "kmeans");
+        setElementVisible(document.getElementById("dbscan-params-block"), algo === "dbscan");
+        setElementVisible(document.getElementById("hdbscan-params-block"), algo === "hdbscan");
+        setElementVisible(document.getElementById("optics-params-block"), algo === "optics");
+        setElementVisible(document.getElementById("params-idec"), algo === "idec");
 
         if (algo === "idec") {
             populateIdecModels();
         }
     }
     window.toggleAlgoParams = toggleAlgoParams;
+
+    function toggleReductionParams(method) {
+        const m = String(method || "pca").toLowerCase();
+        setElementVisible(document.getElementById("tsne-params"), m === "tsne");
+        setElementVisible(document.getElementById("umap-params"), m === "umap");
+    }
+    window.toggleReductionParams = toggleReductionParams;
+
+    function updateProjectionStatCard(data) {
+        const labelEl = document.getElementById("metric-variance-label");
+        const valEl = document.getElementById("metric-variance");
+        const metaEl = document.getElementById("metric-variance-meta");
+        const method = String(data?.reduction_method || data?.params?.reduction_method || "pca").toLowerCase();
+        const info = data?.reduction_info || {};
+
+        if (method === "tsne") {
+            if (labelEl) labelEl.textContent = "t-SNE Projection";
+            if (valEl) valEl.textContent = info.perplexity !== undefined ? `Perp ${info.perplexity}` : "t-SNE";
+            const kl2 = info.kl_divergence_2d !== null && info.kl_divergence_2d !== undefined ? Number(info.kl_divergence_2d).toFixed(3) : "—";
+            const kl3 = info.kl_divergence_3d !== null && info.kl_divergence_3d !== undefined ? Number(info.kl_divergence_3d).toFixed(3) : "—";
+            if (metaEl) metaEl.textContent = `KL 2D: ${kl2} · 3D: ${kl3}`;
+            return;
+        }
+        if (method === "umap") {
+            if (labelEl) labelEl.textContent = "UMAP Projection";
+            const kStr = info.n_neighbors !== undefined ? info.n_neighbors : "—";
+            const dStr = info.min_dist !== undefined ? info.min_dist : "—";
+            if (valEl) valEl.textContent = `k=${kStr} · d=${dStr}`;
+            const metricStr = info.metric || "euclidean";
+            if (metaEl) metaEl.textContent = `Metric: ${metricStr}`;
+            return;
+        }
+        if (labelEl) labelEl.textContent = "PCA Explained Variance";
+        if (data?.explained_variance_3d && data.explained_variance_3d.length > 0) {
+            const totalVar = data.explained_variance_3d.reduce((a, b) => a + b, 0);
+            if (valEl) valEl.textContent = `${(totalVar * 100).toFixed(1)}%`;
+        } else if (valEl) {
+            valEl.textContent = "—";
+        }
+        if (metaEl) metaEl.textContent = "Top PCs captured variance";
+    }
 
     async function initClusteringView() {
         pcaVis = new PCAVisualizer("pca-vis-container");
@@ -448,24 +518,20 @@
                 card.scrollIntoView({ behavior: "smooth" });
             }
         };
-        pcaVis.onGroundTruthToggle = (show) => {
-            const toggle = document.getElementById("preview-show-gt-toggle");
-            if (toggle) toggle.checked = show;
-            renderInspectorTable();
-        };
-
-        const exportGtCheck = document.getElementById("export-csv-include-gt");
-        if (exportGtCheck) {
-            exportGtCheck.addEventListener("change", () => {
-                exportGtCheck.setAttribute("data-user-set", "true");
-            });
-        }
 
         const algoSel = document.getElementById("cluster-algo");
         algoSel.onchange = (e) => {
             toggleAlgoParams(e.target.value);
         };
         toggleAlgoParams(algoSel.value);
+
+        const redSel = document.getElementById("cluster-reduction-method");
+        if (redSel) {
+            redSel.onchange = (e) => {
+                toggleReductionParams(e.target.value);
+            };
+            toggleReductionParams(redSel.value);
+        }
 
         const srcTypeSel = document.getElementById("cluster-source-type");
         srcTypeSel.onchange = async () => {
@@ -634,7 +700,6 @@
 
     async function downloadClusteringCSV(clusteringId) {
         if (!clusteringId) return;
-        const includeGt = document.getElementById("export-csv-include-gt") ? document.getElementById("export-csv-include-gt").checked : false;
         let selectedCols = [];
         if (clusteringId === currentClusteringId) {
             selectedCols = getSelectedExtraCols();
@@ -651,7 +716,7 @@
                 selectedCols = [];
             }
         }
-        let url = `/api/clustering/${clusteringId}/export_csv?include_ground_truth=${includeGt}`;
+        let url = `/api/clustering/${clusteringId}/export_csv?include_ground_truth=false`;
         if (selectedCols.length > 0) {
             url += `&extra_cols=${encodeURIComponent(selectedCols.join(','))}`;
         }
@@ -667,7 +732,7 @@
         }
 
         const algo = document.getElementById("cluster-algo").value;
-        const includeGt = document.getElementById("cluster-include-gt") ? document.getElementById("cluster-include-gt").checked : true;
+        const reductionMethod = document.getElementById("cluster-reduction-method")?.value || "pca";
         const excludeNoiseSilhouette = document.getElementById("cluster-exclude-noise-silhouette") ? document.getElementById("cluster-exclude-noise-silhouette").checked : true;
         const payload = {
             source_type: srcType,
@@ -675,9 +740,19 @@
             algorithm: algo,
             standardize: document.getElementById("cluster-standardize").value === "true",
             compute_pca: true,
-            include_ground_truth: includeGt,
+            reduction_method: reductionMethod,
             exclude_noise_silhouette: excludeNoiseSilhouette
         };
+
+        if (reductionMethod === "tsne") {
+            payload.tsne_perplexity = Number(document.getElementById("tsne-perplexity")?.value || 30);
+            payload.tsne_max_iter = Number(document.getElementById("tsne-max-iter")?.value || 500);
+            payload.reduction_metric = document.getElementById("tsne-metric")?.value || "euclidean";
+        } else if (reductionMethod === "umap") {
+            payload.umap_n_neighbors = Number(document.getElementById("umap-n-neighbors")?.value || 15);
+            payload.umap_min_dist = Number(document.getElementById("umap-min-dist")?.value || 0.1);
+            payload.reduction_metric = document.getElementById("umap-metric")?.value || "euclidean";
+        }
 
         if (algo === "kmeans") {
             payload.n_clusters = Number(document.getElementById("kmeans-k").value);
@@ -703,7 +778,8 @@
             payload.gamma = Number(document.getElementById("idec-gamma")?.value || 0.1);
         }
 
-        SignalML.toast(`Running ${algo.toUpperCase()} and 3D PCA...`, "info");
+        const methodLabel = reductionMethod === "tsne" ? "t-SNE" : (reductionMethod === "umap" ? "UMAP" : "PCA");
+        SignalML.toast(`Running ${algo.toUpperCase()} and 2D/3D ${methodLabel}...`, "info");
 
         try {
             const res = await fetch("/api/clustering/run", {
@@ -718,7 +794,7 @@
                 return;
             }
 
-            SignalML.toast("Clustering & PCA completed successfully", "success");
+            SignalML.toast(`Clustering & ${methodLabel} completed successfully`, "success");
 
             currentClusteringId = data.clustering_id;
             enableExportButton(true);
@@ -738,17 +814,9 @@
             document.getElementById("metric-clusters-count").textContent = numClusters;
             document.getElementById("metric-clusters-dist").textContent = Object.entries(dist).map(([k, v]) => `C${k}:${v}`).join(", ");
 
-            if (data.explained_variance_3d && data.explained_variance_3d.length > 0) {
-                const totalVar = data.explained_variance_3d.reduce((a, b) => a + b, 0);
-                document.getElementById("metric-variance").textContent = `${(totalVar * 100).toFixed(1)}%`;
-            }
+            updateProjectionStatCard(data);
 
             pcaVis.loadData(data);
-            const hasDiscreteGT = Boolean(pcaVis.uniqueGroundTruths && pcaVis.uniqueGroundTruths.length > 0);
-            const exportGtCheck = document.getElementById("export-csv-include-gt");
-            if (exportGtCheck && !exportGtCheck.hasAttribute("data-user-set")) {
-                exportGtCheck.checked = hasDiscreteGT;
-            }
 
             // Render Cluster Selection Pills & Auto-load first cluster
             renderClusterPills(dist);
@@ -961,6 +1029,12 @@
         }
         document.getElementById("inspector-sample-count-badge").textContent = `${inspectorAllPoints.length} signals`;
 
+        const thCoords = document.getElementById("inspector-th-coords");
+        if (thCoords) {
+            const rm = String(data.reduction_method || data.params?.reduction_method || "pca").toLowerCase();
+            thCoords.textContent = rm === "tsne" ? "t-SNE (X, Y)" : (rm === "umap" ? "UMAP (X, Y)" : "PCA (X, Y)");
+        }
+
         // Update cluster filter dropdown options
         const filterSel = document.getElementById("inspector-filter-cluster");
         const dist = data.cluster_distribution || {};
@@ -1034,30 +1108,11 @@
         renderInspectorTable();
     }
 
-    function togglePreviewGroundTruth(checked) {
-        if (pcaVis) {
-            pcaVis.toggleGroundTruth(checked);
-        }
-        renderInspectorTable();
-    }
-
     function renderInspectorTable() {
         const tbody = document.getElementById("inspector-table-body");
         const total = inspectorFilteredPoints.length;
         const totalPages = Math.ceil(total / inspectorPageSize) || 1;
         if (inspectorCurrentPage > totalPages) inspectorCurrentPage = totalPages;
-
-        const showGt = Boolean(pcaVis && pcaVis.showGroundTruth);
-        const thGt = document.getElementById("inspector-th-gt");
-        if (thGt) {
-            if (showGt) {
-                thGt.classList.remove("is-hidden");
-                thGt.style.display = "";
-            } else {
-                thGt.classList.add("is-hidden");
-                thGt.style.display = "none";
-            }
-        }
 
         document.getElementById("inspector-pagination-info").textContent = `Page ${inspectorCurrentPage} / ${totalPages}`;
         document.getElementById("inspector-total-label").textContent = `total ${total} signals`;
@@ -1065,7 +1120,7 @@
         document.getElementById("inspector-next-btn").disabled = inspectorCurrentPage >= totalPages;
 
         if (total === 0) {
-            tbody.innerHTML = `<tr><td colspan="${showGt ? 7 : 6}" class="text-center text-muted p-4">No matching signals found.</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted p-4">No matching signals found.</td></tr>`;
             return;
         }
 
@@ -1108,11 +1163,10 @@
             const confClass = p.confidence >= 0.8 ? "text-success" : (p.confidence >= 0.5 ? "text-warning" : "text-danger");
             const uncClass = p.uncertainty >= 0.5 ? "text-danger" : (p.uncertainty >= 0.25 ? "text-warning" : "text-info");
 
-            const xStr = (p.x !== undefined) ? Number(p.x).toFixed(2) : "0.00";
-            const yStr = (p.y !== undefined) ? Number(p.y).toFixed(2) : "0.00";
-
-            const gtFormatted = pcaVis ? pcaVis.formatGroundTruth(p.ground_truth) : String(p.ground_truth || "");
-            const gtCellHtml = showGt ? `<td class="mono text-xs">${gtFormatted || "—"}</td>` : "";
+            const xCoord = p.x_2d !== undefined ? p.x_2d : p.x;
+            const yCoord = p.y_2d !== undefined ? p.y_2d : p.y;
+            const xStr = (xCoord !== undefined) ? Number(xCoord).toFixed(2) : "0.00";
+            const yStr = (yCoord !== undefined) ? Number(yCoord).toFixed(2) : "0.00";
 
             return `
                 <tr>
@@ -1135,7 +1189,6 @@
                     <td class="num mono text-muted">
                         (${xStr}, ${yStr})
                     </td>
-                    ${gtCellHtml}
                 </tr>
             `;
         }).join("");
@@ -1285,13 +1338,19 @@
             }
         }
 
-        // 5. Ground Truth & Export Settings
-        if (p.include_ground_truth !== undefined && p.include_ground_truth !== null) {
-            const gtCheck = document.getElementById("cluster-include-gt");
-            if (gtCheck) {
-                gtCheck.checked = Boolean(p.include_ground_truth);
-            }
+        // 5. Dimensionality Reduction & Parameters
+        const rm = String(data.reduction_method || p.reduction_method || "pca").toLowerCase();
+        const redSel = document.getElementById("cluster-reduction-method");
+        if (redSel && Array.from(redSel.options).some(opt => opt.value === rm)) {
+            redSel.value = rm;
         }
+        toggleReductionParams(rm);
+        setVal("tsne-perplexity", p.tsne_perplexity);
+        setVal("tsne-max-iter", p.tsne_max_iter);
+        setVal("tsne-metric", p.reduction_metric);
+        setVal("umap-n-neighbors", p.umap_n_neighbors);
+        setVal("umap-min-dist", p.umap_min_dist);
+        setVal("umap-metric", p.reduction_metric);
 
         // 6. Silhouette Noise Exclusion Setting
         const exclNoiseCheck = document.getElementById("cluster-exclude-noise-silhouette");
@@ -1376,19 +1435,9 @@
             document.getElementById("metric-clusters-count").textContent = numClusters;
             document.getElementById("metric-clusters-dist").textContent = Object.entries(dist).map(([k, v]) => `C${k}:${v}`).join(", ");
 
-            if (data.explained_variance_3d && data.explained_variance_3d.length > 0) {
-                const totalVar = data.explained_variance_3d.reduce((a, b) => a + b, 0);
-                document.getElementById("metric-variance").textContent = `${(totalVar * 100).toFixed(1)}%`;
-            } else {
-                document.getElementById("metric-variance").textContent = "—";
-            }
+            updateProjectionStatCard(data);
 
             pcaVis.loadData(data);
-            const hasDiscreteGT = Boolean(pcaVis.uniqueGroundTruths && pcaVis.uniqueGroundTruths.length > 0);
-            const exportGtCheck = document.getElementById("export-csv-include-gt");
-            if (exportGtCheck && !exportGtCheck.hasAttribute("data-user-set")) {
-                exportGtCheck.checked = hasDiscreteGT;
-            }
 
             // Render Waveform pills & select first cluster
             renderClusterPills(dist);

@@ -764,31 +764,55 @@ console.log("\n=======================================================");
 }
 
 // =========================================================================
-// Test 18: PCA Visualizer Controllable Ground Truth Sanitization & Modes
+// Test 18: Projection Visualizer Reduction Methods (PCA / t-SNE / UMAP) & Clean Toolbar
 // =========================================================================
 {
-    // Provide canvas & highcharts mock for PCAVisualizer testing
-    global.document = {
-        getElementById: () => ({
-            addEventListener: () => {},
-            querySelector: () => ({ textContent: "" }),
-            getContext: () => ({
-                clearRect: () => {},
-                beginPath: () => {},
-                arc: () => {},
-                fill: () => {},
-                stroke: () => {},
-                save: () => {},
-                restore: () => {},
-                fillText: () => {}
-            }),
-            classList: { add: () => {}, remove: () => {} },
-            style: {}
+    const elements = {};
+    const makeMockEl = (id) => ({
+        id,
+        innerHTML: "",
+        style: {},
+        className: "",
+        width: 800,
+        height: 500,
+        clientWidth: 800,
+        clientHeight: 500,
+        addEventListener: () => {},
+        querySelector: () => ({ textContent: "" }),
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 500 }),
+        getContext: () => ({
+            clearRect: () => {},
+            beginPath: () => {},
+            moveTo: () => {},
+            lineTo: () => {},
+            setLineDash: () => {},
+            arc: () => {},
+            fill: () => {},
+            stroke: () => {},
+            save: () => {},
+            restore: () => {},
+            setTransform: () => {},
+            measureText: (t) => ({ width: String(t || "").length * 6 }),
+            fillText: (text) => { drawnTexts3D.push(text); }
         }),
+        classList: { add: () => {}, remove: () => {} }
+    });
+
+    const drawnTexts3D = [];
+    let lastHighchartsConfig = null;
+
+    global.document = {
+        getElementById: (id) => {
+            if (!elements[id]) elements[id] = makeMockEl(id);
+            return elements[id];
+        },
         addEventListener: () => {}
     };
     global.Highcharts = {
-        chart: () => ({ reflow: () => {} })
+        chart: (_id, config) => {
+            lastHighchartsConfig = config;
+            return { reflow: () => {}, destroy: () => {} };
+        }
     };
 
     delete require.cache[require.resolve("../app/static/js/pca_visualizer.js")];
@@ -797,46 +821,88 @@ console.log("\n=======================================================");
 
     const vis = new PCAVisualizer("test-pca-container");
 
-    // 18.1 Default Ground Truth state
-    assert.strictEqual(vis.showGroundTruth, false, "Ground truth preview must default to false");
-    assert.strictEqual(vis.colorBy, "cluster", "Default color mode is 'cluster'");
+    // 18.1 Toolbar contains 2D/3D buttons and no GT preview or GT color-mode controls
+    const toolbarHtml = elements["test-pca-container"].innerHTML;
+    assert.ok(toolbarHtml.includes("pca-toggle-2d"), "Toolbar includes 2D toggle");
+    assert.ok(toolbarHtml.includes("pca-toggle-3d"), "Toolbar includes 3D toggle");
+    assert.ok(!toolbarHtml.includes("pca-toggle-gt"), "Toolbar must not include GT Preview toggle");
+    assert.ok(!toolbarHtml.includes("pca-color-mode-btn"), "Toolbar must not include GT Color Mode toggle");
+    assert.strictEqual(vis.toggleGroundTruth, undefined, "toggleGroundTruth removed from PCAVisualizer");
+    assert.strictEqual(vis.toggleColorMode, undefined, "toggleColorMode removed from PCAVisualizer");
 
-    // 18.2 Ground Truth Sanitization
-    assert.strictEqual(vis.formatGroundTruth(undefined), "");
-    assert.strictEqual(vis.formatGroundTruth(null), "");
-    assert.strictEqual(vis.formatGroundTruth(42), "42");
-    assert.strictEqual(vis.formatGroundTruth("class_normal"), "class_normal");
-    assert.strictEqual(vis.formatGroundTruth([0.1, 0.2, 0.3]), "[3 dims]");
-    assert.strictEqual(vis.formatGroundTruth("[0.12, 0.34, 0.56, 0.78]"), "[4 dims]");
-    assert.strictEqual(vis.formatGroundTruth("this_is_an_extremely_long_ground_truth_label_string"), "this_is_an_extremely_...");
-
-    // 18.3 Scalar Ground Truth validation
-    assert.strictEqual(vis.isValidScalarGroundTruth(0), true);
-    assert.strictEqual(vis.isValidScalarGroundTruth("OK"), true);
-    assert.strictEqual(vis.isValidScalarGroundTruth([1, 2]), false);
-    assert.strictEqual(vis.isValidScalarGroundTruth("[1, 2, 3]"), false);
-    assert.strictEqual(vis.isValidScalarGroundTruth(""), false);
-
-    // 18.4 Load sample data with discrete labels and verify color mode toggling
+    // 18.2 Load PCA data and verify 2D & 3D axis labels and coordinates
     vis.loadData({
+        reduction_method: "pca",
+        explained_variance_2d: [0.6, 0.25],
+        explained_variance_3d: [0.6, 0.25, 0.1],
         points: [
-            { x: 0.1, y: 0.2, z: 0.3, cluster: 0, sample_id: "s1", ground_truth: "class_0" },
-            { x: 0.4, y: 0.5, z: 0.6, cluster: 1, sample_id: "s2", ground_truth: "class_1" },
-            { x: 0.7, y: 0.8, z: 0.9, cluster: 0, sample_id: "s3", ground_truth: "class_0" }
+            { x: 1.1, y: 2.2, z: 3.3, x_2d: 1.1, y_2d: 2.2, x_3d: 1.1, y_3d: 2.2, z_3d: 3.3, cluster: 0, sample_id: 0, input_id: "s1" },
+            { x: -1.1, y: -2.2, z: -3.3, x_2d: -1.1, y_2d: -2.2, x_3d: -1.1, y_3d: -2.2, z_3d: -3.3, cluster: 1, sample_id: 1, input_id: "s2" }
         ],
-        cluster_distribution: { "0": 2, "1": 1 }
+        cluster_distribution: { "0": 1, "1": 1 }
     });
+    assert.strictEqual(vis.reductionMethod, "pca");
+    assert.strictEqual(lastHighchartsConfig.xAxis.title.text, "PC 1 (60.0% var)");
+    assert.strictEqual(lastHighchartsConfig.yAxis.title.text, "PC 2 (25.0% var)");
+    assert.strictEqual(lastHighchartsConfig.series[0].data[0].x, 1.1);
+    assert.strictEqual(lastHighchartsConfig.series[0].data[0].y, 2.2);
 
-    assert.deepStrictEqual(vis.uniqueGroundTruths, ["class_0", "class_1"]);
+    drawnTexts3D.length = 0;
+    vis.setMode("3d");
+    assert.ok(drawnTexts3D.includes("PC1 (60.0%)"), "3D PCA renders PC1 label");
+    assert.ok(drawnTexts3D.includes("PC2 (25.0%)"), "3D PCA renders PC2 label");
+    assert.ok(drawnTexts3D.includes("PC3 (10.0%)"), "3D PCA renders PC3 label");
 
-    // Toggle color mode
-    vis.toggleColorMode();
-    assert.strictEqual(vis.colorBy, "ground_truth", "Color mode switched to 'ground_truth'");
+    // 18.3 Load t-SNE data with distinct 2D vs 3D coordinates
+    vis.setMode("2d");
+    vis.loadData({
+        reduction_method: "tsne",
+        explained_variance_2d: [0.0, 0.0],
+        explained_variance_3d: [0.0, 0.0, 0.0],
+        points: [
+            { x: 10.5, y: -4.2, z: 9.9, x_2d: 10.5, y_2d: -4.2, x_3d: 1.5, y_3d: 2.5, z_3d: 9.9, cluster: 0, sample_id: 0, input_id: "s1" },
+            { x: -8.0, y: 3.1, z: -7.5, x_2d: -8.0, y_2d: 3.1, x_3d: -1.5, y_3d: -2.5, z_3d: -7.5, cluster: 1, sample_id: 1, input_id: "s2" }
+        ],
+        cluster_distribution: { "0": 1, "1": 1 }
+    });
+    assert.strictEqual(vis.reductionMethod, "tsne");
+    assert.strictEqual(lastHighchartsConfig.xAxis.title.text, "t-SNE 1");
+    assert.strictEqual(lastHighchartsConfig.yAxis.title.text, "t-SNE 2");
+    assert.strictEqual(lastHighchartsConfig.series[0].data[0].x, 10.5);
+    assert.strictEqual(lastHighchartsConfig.series[0].data[0].y, -4.2);
 
-    vis.toggleGroundTruth(true);
-    assert.strictEqual(vis.showGroundTruth, true, "Ground truth preview toggled on");
+    drawnTexts3D.length = 0;
+    vis.setMode("3d");
+    assert.ok(drawnTexts3D.includes("t-SNE 1"), "3D t-SNE renders t-SNE 1 label");
+    assert.ok(drawnTexts3D.includes("t-SNE 2"), "3D t-SNE renders t-SNE 2 label");
+    assert.ok(drawnTexts3D.includes("t-SNE 3"), "3D t-SNE renders t-SNE 3 label");
+    assert.deepStrictEqual(vis.get3DPointCoords(vis.points[0]), { x: 1.5, y: 2.5, z: 9.9 });
 
-    console.log("✓ Test 18: PCA Visualizer controllable ground truth sanitization, validation, and color-by modes verified");
+    // 18.4 Load UMAP data and verify 2D & 3D axis labels
+    vis.setMode("2d");
+    vis.loadData({
+        reduction_method: "umap",
+        explained_variance_2d: [0.0, 0.0],
+        explained_variance_3d: [0.0, 0.0, 0.0],
+        points: [
+            { x: 4.4, y: 5.5, z: 6.6, x_2d: 4.4, y_2d: 5.5, x_3d: 0.4, y_3d: 0.5, z_3d: 6.6, cluster: 0, sample_id: 0, input_id: "s1" }
+        ],
+        cluster_distribution: { "0": 1 }
+    });
+    assert.strictEqual(vis.reductionMethod, "umap");
+    assert.strictEqual(lastHighchartsConfig.xAxis.title.text, "UMAP 1");
+    assert.strictEqual(lastHighchartsConfig.yAxis.title.text, "UMAP 2");
+    assert.strictEqual(lastHighchartsConfig.series[0].data[0].x, 4.4);
+    assert.strictEqual(lastHighchartsConfig.series[0].data[0].y, 5.5);
+
+    drawnTexts3D.length = 0;
+    vis.setMode("3d");
+    assert.ok(drawnTexts3D.includes("UMAP 1"), "3D UMAP renders UMAP 1 label");
+    assert.ok(drawnTexts3D.includes("UMAP 2"), "3D UMAP renders UMAP 2 label");
+    assert.ok(drawnTexts3D.includes("UMAP 3"), "3D UMAP renders UMAP 3 label");
+    assert.deepStrictEqual(vis.get3DPointCoords(vis.points[0]), { x: 0.4, y: 0.5, z: 6.6 });
+
+    console.log("✓ Test 18: Projection Visualizer PCA/t-SNE/UMAP loading, axis labels, 2D/3D coords & clean toolbar verified");
 }
 
 console.log("ALL 18 NN BUILDER & CLUSTERING FLOW TESTS PASSED SUCCESSFULLY!");

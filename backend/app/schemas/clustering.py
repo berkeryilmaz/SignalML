@@ -47,8 +47,14 @@ class ClusteringRequest(BaseModel):
     standardize: bool = Field(default=True)
     random_state: int = Field(default=42)
     
-    # PCA
+    # Dimensionality Reduction (PCA / t-SNE / UMAP)
     compute_pca: bool = Field(default=True)
+    reduction_method: str = Field(default="pca")  # "pca", "tsne", "umap"
+    tsne_perplexity: float = Field(default=30.0, ge=2.0, le=100.0)
+    tsne_max_iter: int = Field(default=500, ge=250, le=2000)
+    umap_n_neighbors: int = Field(default=15, ge=2, le=200)
+    umap_min_dist: float = Field(default=0.1, ge=0.0, le=0.99)
+    reduction_metric: str = Field(default="euclidean")
     
     # Ground Truth Control
     include_ground_truth: bool = Field(default=True)

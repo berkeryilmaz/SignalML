@@ -1380,6 +1380,325 @@ def test_silhouette_exclude_vs_include_noise(tmp_path):
     assert detail_incl["metrics"]["silhouette_score"] == res_incl["metrics"]["silhouette_score_incl_noise"]
 
 
+# =====================================================================
+# t-SNE & UMAP Dimensionality Reduction (2D & 3D)
+# =====================================================================
+def _assert_projection_points_valid(res, expected_method):
+    assert res["reduction_method"] == expected_method
+    assert res["reduction_info"]["method"] == expected_method
+    for pt in res["points"]:
+        for key in ("x", "y", "z", "x_2d", "y_2d", "x_3d", "y_3d", "z_3d"):
+            assert key in pt, f"Missing {key} in point"
+            assert isinstance(pt[key], (int, float))
+            assert np.isfinite(pt[key]), f"Non-finite {key}={pt[key]}"
+        if expected_method == "pca":
+            assert pt["x"] == pt["x_3d"]
+            assert pt["y"] == pt["y_3d"]
+            assert pt["z"] == pt["z_3d"]
+        else:
+            assert pt["x"] == pt["x_2d"]
+            assert pt["y"] == pt["y_2d"]
+            assert pt["z"] == pt["z_3d"]
+
+
+def test_tsne_2d_3d_projection_and_persistence(tmp_path):
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+
+    rng = np.random.default_rng(42)
+    c1 = rng.normal(loc=-4.0, scale=0.4, size=(15, 8))
+    c2 = rng.normal(loc=4.0, scale=0.4, size=(15, 8))
+    X = np.vstack([c1, c2]).astype(np.float32)
+
+    csv_path = tmp_path / "tsne_normal.csv"
+    pd.DataFrame(X).to_csv(csv_path, header=False, index=False)
+    ds = DataManager.register_dataset(proj_id, "t-SNE Normal", csv_path)
+
+    res = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds["id"],
+        algorithm="kmeans",
+        n_clusters=2,
+        compute_pca=True,
+        reduction_method="tsne",
+        tsne_perplexity=8.0,
+        tsne_max_iter=300,
+        reduction_metric="euclidean",
+    )
+
+    assert_no_nans_or_infs(res)
+    _assert_projection_points_valid(res, "tsne")
+    assert res["explained_variance_2d"] == [0.0, 0.0]
+    assert res["explained_variance_3d"] == [0.0, 0.0, 0.0]
+    assert res["reduction_info"]["perplexity"] == 8.0
+    assert res["reduction_info"]["max_iter"] == 300
+    assert res["reduction_info"]["kl_divergence_2d"] is not None
+    assert res["reduction_info"]["kl_divergence_3d"] is not None
+
+    # Verify non-collapsed 2D & 3D embeddings
+    assert len({(p["x_2d"], p["y_2d"]) for p in res["points"]}) > 1
+    assert len({(p["x_3d"], p["y_3d"], p["z_3d"]) for p in res["points"]}) > 1
+
+    # Reload detail
+    detail = ClusteringService.get_clustering_detail(res["clustering_id"])
+    assert_no_nans_or_infs(detail)
+    _assert_projection_points_valid(detail, "tsne")
+    assert detail["params"]["reduction_method"] == "tsne"
+    assert detail["params"]["tsne_perplexity"] == 8.0
+    assert detail["params"]["tsne_max_iter"] == 300
+
+    # Export CSV uses tsne_x, tsne_y, tsne_z
+    import io
+    csv_text = ClusteringService.export_clustering_csv(res["clustering_id"], include_ground_truth=False)
+    df = pd.read_csv(io.StringIO(csv_text))
+    assert "tsne_x" in df.columns and "tsne_y" in df.columns and "tsne_z" in df.columns
+    assert "pca_x" not in df.columns
+    assert "ground_truth" not in df.columns
+    assert len(df) == 30
+
+
+def test_tsne_edge_cases(tmp_path):
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+    rng = np.random.default_rng(7)
+
+    # 1. High-dimensional (n_samples > 50, feature_dim > 50 -> PCA(50) pre-reduction)
+    X_hi = rng.normal(0.0, 1.0, size=(60, 80)).astype(np.float32)
+    hi_path = tmp_path / "tsne_hi.csv"
+    pd.DataFrame(X_hi).to_csv(hi_path, header=False, index=False)
+    ds_hi = DataManager.register_dataset(proj_id, "t-SNE HighDim", hi_path)
+    res_hi = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_hi["id"],
+        algorithm="kmeans",
+        n_clusters=3,
+        reduction_method="tsne",
+        tsne_perplexity=50.0,
+        tsne_max_iter=250,
+    )
+    assert_no_nans_or_infs(res_hi)
+    _assert_projection_points_valid(res_hi, "tsne")
+    assert res_hi["reduction_info"]["perplexity"] == round((60 - 1) / 3.0, 2)
+
+    # 2. Tiny sample (n_samples = 3 -> PCA fallback, all finite)
+    X_tiny = np.array([[0.0, 1.0, 2.0], [5.0, 6.0, 7.0], [-4.0, 2.0, 1.0]], dtype=np.float32)
+    tiny_path = tmp_path / "tsne_tiny.csv"
+    pd.DataFrame(X_tiny).to_csv(tiny_path, header=False, index=False)
+    ds_tiny = DataManager.register_dataset(proj_id, "t-SNE Tiny", tiny_path)
+    res_tiny = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_tiny["id"],
+        algorithm="kmeans",
+        n_clusters=2,
+        reduction_method="tsne",
+    )
+    assert_no_nans_or_infs(res_tiny)
+    _assert_projection_points_valid(res_tiny, "tsne")
+
+    # 3. Zero-variance constant samples
+    X_zero = np.full((12, 6), 2.5, dtype=np.float32)
+    zero_path = tmp_path / "tsne_zero.csv"
+    pd.DataFrame(X_zero).to_csv(zero_path, header=False, index=False)
+    ds_zero = DataManager.register_dataset(proj_id, "t-SNE ZeroVar", zero_path)
+    res_zero = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_zero["id"],
+        algorithm="kmeans",
+        n_clusters=2,
+        reduction_method="tsne",
+    )
+    assert_no_nans_or_infs(res_zero)
+    _assert_projection_points_valid(res_zero, "tsne")
+    for pt in res_zero["points"]:
+        assert pt["x_2d"] == 0.0 and pt["y_2d"] == 0.0
+        assert pt["x_3d"] == 0.0 and pt["y_3d"] == 0.0 and pt["z_3d"] == 0.0
+
+
+def test_umap_2d_3d_projection_and_persistence(tmp_path):
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+
+    rng = np.random.default_rng(123)
+    c1 = rng.normal(loc=-5.0, scale=0.4, size=(18, 8))
+    c2 = rng.normal(loc=5.0, scale=0.4, size=(18, 8))
+    X = np.vstack([c1, c2]).astype(np.float32)
+
+    csv_path = tmp_path / "umap_normal.csv"
+    pd.DataFrame(X).to_csv(csv_path, header=False, index=False)
+    ds = DataManager.register_dataset(proj_id, "UMAP Normal", csv_path)
+
+    res = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds["id"],
+        algorithm="kmeans",
+        n_clusters=2,
+        compute_pca=True,
+        reduction_method="umap",
+        umap_n_neighbors=10,
+        umap_min_dist=0.1,
+        reduction_metric="euclidean",
+    )
+
+    assert_no_nans_or_infs(res)
+    _assert_projection_points_valid(res, "umap")
+    assert res["explained_variance_2d"] == [0.0, 0.0]
+    assert res["explained_variance_3d"] == [0.0, 0.0, 0.0]
+    assert res["reduction_info"]["n_neighbors"] == 10
+    assert res["reduction_info"]["min_dist"] == 0.1
+    assert res["reduction_info"]["backend"] in ("umap-learn", "builtin_umap")
+
+    # Verify non-collapsed embeddings
+    assert len({(p["x_2d"], p["y_2d"]) for p in res["points"]}) > 1
+    assert len({(p["x_3d"], p["y_3d"], p["z_3d"]) for p in res["points"]}) > 1
+
+    # Reload detail
+    detail = ClusteringService.get_clustering_detail(res["clustering_id"])
+    assert_no_nans_or_infs(detail)
+    _assert_projection_points_valid(detail, "umap")
+    assert detail["params"]["reduction_method"] == "umap"
+    assert detail["params"]["umap_n_neighbors"] == 10
+    assert detail["params"]["umap_min_dist"] == 0.1
+
+    # Export CSV uses umap_x, umap_y, umap_z
+    import io
+    csv_text = ClusteringService.export_clustering_csv(res["clustering_id"], include_ground_truth=False)
+    df = pd.read_csv(io.StringIO(csv_text))
+    assert "umap_x" in df.columns and "umap_y" in df.columns and "umap_z" in df.columns
+    assert "pca_x" not in df.columns
+    assert "ground_truth" not in df.columns
+    assert len(df) == 36
+
+
+def test_umap_edge_cases(tmp_path):
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+    rng = np.random.default_rng(99)
+
+    # 1. High-dimensional with cosine metric
+    X_hi = rng.normal(1.0, 0.5, size=(60, 80)).astype(np.float32)
+    hi_path = tmp_path / "umap_hi.csv"
+    pd.DataFrame(X_hi).to_csv(hi_path, header=False, index=False)
+    ds_hi = DataManager.register_dataset(proj_id, "UMAP HighDim", hi_path)
+    res_hi = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_hi["id"],
+        algorithm="kmeans",
+        n_clusters=3,
+        reduction_method="umap",
+        umap_n_neighbors=12,
+        umap_min_dist=0.25,
+        reduction_metric="cosine",
+    )
+    assert_no_nans_or_infs(res_hi)
+    _assert_projection_points_valid(res_hi, "umap")
+    assert res_hi["reduction_info"]["metric"] == "cosine"
+
+    # 2. Tiny sample (n_samples = 3 -> PCA fallback, all finite)
+    X_tiny = np.array([[0.0, 1.0, 2.0], [5.0, 6.0, 7.0], [-4.0, 2.0, 1.0]], dtype=np.float32)
+    tiny_path = tmp_path / "umap_tiny.csv"
+    pd.DataFrame(X_tiny).to_csv(tiny_path, header=False, index=False)
+    ds_tiny = DataManager.register_dataset(proj_id, "UMAP Tiny", tiny_path)
+    res_tiny = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_tiny["id"],
+        algorithm="kmeans",
+        n_clusters=2,
+        reduction_method="umap",
+    )
+    assert_no_nans_or_infs(res_tiny)
+    _assert_projection_points_valid(res_tiny, "umap")
+
+    # 3. Zero-variance constant samples
+    X_zero = np.full((12, 6), -3.0, dtype=np.float32)
+    zero_path = tmp_path / "umap_zero.csv"
+    pd.DataFrame(X_zero).to_csv(zero_path, header=False, index=False)
+    ds_zero = DataManager.register_dataset(proj_id, "UMAP ZeroVar", zero_path)
+    res_zero = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_zero["id"],
+        algorithm="kmeans",
+        n_clusters=2,
+        reduction_method="umap",
+    )
+    assert_no_nans_or_infs(res_zero)
+    _assert_projection_points_valid(res_zero, "umap")
+    for pt in res_zero["points"]:
+        assert pt["x_2d"] == 0.0 and pt["y_2d"] == 0.0
+        assert pt["x_3d"] == 0.0 and pt["y_3d"] == 0.0 and pt["z_3d"] == 0.0
+
+
+def test_clustering_api_tsne_umap_and_clean_gt_ui(tmp_path):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+
+    # Verify UI removes GT preview / export GT controls and exposes DR controls
+    html_resp = client.get("/clustering")
+    assert html_resp.status_code == 200
+    html = html_resp.text
+    for removed_id in ("export-csv-include-gt", "preview-show-gt-toggle", "inspector-th-gt", "cluster-include-gt"):
+        assert removed_id not in html, f"Removed UI control still present: {removed_id}"
+    for required_id in ("cluster-reduction-method", "tsne-params", "umap-params"):
+        assert required_id in html, f"Missing DR UI control: {required_id}"
+
+    X = np.vstack([
+        np.random.randn(12, 6) - 3.0,
+        np.random.randn(12, 6) + 3.0,
+    ]).astype(np.float32)
+    csv_path = tmp_path / "api_dr_test.csv"
+    pd.DataFrame(X).to_csv(csv_path, header=False, index=False)
+    ds = DataManager.register_dataset(proj_id, "API DR Test", csv_path)
+
+    for method, prefix in (("tsne", "tsne_"), ("umap", "umap_")):
+        run_resp = client.post("/api/clustering/run", json={
+            "source_type": "dataset",
+            "source_id": ds["id"],
+            "algorithm": "kmeans",
+            "n_clusters": 2,
+            "reduction_method": method,
+            "tsne_perplexity": 6.0,
+            "tsne_max_iter": 300,
+            "umap_n_neighbors": 8,
+            "umap_min_dist": 0.15,
+            "reduction_metric": "euclidean",
+        })
+        assert run_resp.status_code == 200
+        run_data = run_resp.json()
+        _assert_projection_points_valid(run_data, method)
+
+        cid = run_data["clustering_id"]
+        det_resp = client.get(f"/api/clustering/detail/{cid}")
+        assert det_resp.status_code == 200
+        _assert_projection_points_valid(det_resp.json(), method)
+
+        csv_resp = client.get(f"/api/clustering/{cid}/export_csv?include_ground_truth=false")
+        assert csv_resp.status_code == 200
+        header = csv_resp.text.splitlines()[0].split(",")
+        assert f"{prefix}x" in header and f"{prefix}y" in header and f"{prefix}z" in header
+        assert "ground_truth" not in header
+
+    bad_resp = client.post("/api/clustering/run", json={
+        "source_type": "dataset",
+        "source_id": ds["id"],
+        "algorithm": "kmeans",
+        "n_clusters": 2,
+        "reduction_method": "unknown_method",
+    })
+    assert bad_resp.status_code == 400
+
+
+
 
 
 
