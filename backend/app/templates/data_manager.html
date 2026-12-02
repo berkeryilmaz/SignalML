@@ -125,8 +125,76 @@
                 <span class="fw-600 text-sm">{{ icon('brain', 'icon-xs') }} <span>Schema Inspector</span></span>
                 <span id="output-task-badge" class="badge badge-accent">Task: Auto-Detecting...</span>
             </div>
-            <div class="row">
+            <div class="row gap-2">
                 <span id="seq-tensor-badge" class="badge badge-success mono is-hidden">1D-Sequence Tensor: (N, Seq_Len, 1)</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-split-builder" aria-expanded="false" aria-controls="split-builder-panel">
+                    {{ icon('split', 'icon-xs') }} <span>Split Column</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- Active Column Split Pills -->
+        <div id="active-splits-bar" class="cluster mb-3 is-hidden"></div>
+
+        <!-- Collapsible Column Split Builder -->
+        <div id="split-builder-panel" class="tile mb-3 is-hidden">
+            <div class="row-between mb-2 flex-wrap gap-2">
+                <span class="row fw-600 text-xs">{{ icon('split', 'icon-xs') }} <span>Split Delimited Column into Metadata Columns</span></span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-close-split-builder">Close</button>
+            </div>
+            <div class="grid-auto gap-3 mb-2">
+                <div class="form-group">
+                    <label class="form-label text-xs" for="split-source-col">Source Column</label>
+                    <select id="split-source-col" class="form-control form-control-sm text-xs"></select>
+                </div>
+                <div class="form-group">
+                    <label class="form-label text-xs" for="split-delimiter">Delimiter</label>
+                    <div class="row flex-wrap gap-1">
+                        <input type="text" id="split-delimiter" class="form-control form-control-sm mono text-xs w-auto" value="_" placeholder="e.g. _">
+                        <button type="button" class="btn btn-secondary btn-xs mono" data-split-delim="_">_</button>
+                        <button type="button" class="btn btn-secondary btn-xs mono" data-split-delim="-">-</button>
+                        <button type="button" class="btn btn-secondary btn-xs mono" data-split-delim="/">/</button>
+                        <button type="button" class="btn btn-secondary btn-xs mono" data-split-delim=":">:</button>
+                        <button type="button" class="btn btn-secondary btn-xs" data-split-delim=" ">space</button>
+                        <label class="row gap-1 text-xs cursor-pointer ml-1">
+                            <input type="checkbox" id="split-use-regex">
+                            <span>Regex</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+            <div class="table-responsive mb-2">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Part</th>
+                            <th>Sample Token</th>
+                            <th>New Column Name</th>
+                            <th>Strip Suffix</th>
+                            <th>Numbers Only</th>
+                            <th>Preview Value</th>
+                        </tr>
+                    </thead>
+                    <tbody id="split-parts-container">
+                        <tr><td colspan="6" class="text-center text-muted text-xs p-2">Select a source column to preview split parts...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <div class="row-between flex-wrap gap-2 pt-2 border-t">
+                <div class="row flex-wrap gap-3">
+                    <label class="row gap-1 text-xs cursor-pointer">
+                        <input type="checkbox" id="split-export-only" checked>
+                        <span>Exclude from ML &amp; always include in exports (Export Only)</span>
+                    </label>
+                    <label class="row gap-1 text-xs cursor-pointer">
+                        <input type="checkbox" id="split-keep-source" checked>
+                        <span>Keep original source column</span>
+                    </label>
+                </div>
+                <div class="row gap-2">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-split">Cancel</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-apply-split">Apply Split</button>
+                </div>
             </div>
         </div>
 
@@ -537,6 +605,7 @@
         suggestedSequenceGroups: [],
         sequenceGroups: [],
         sequenceStackMode: "multichannel",
+        columnSplits: [],
         showAllSchemaCols: false,
         showAllChipCols: false
     };
@@ -599,6 +668,8 @@
                 statusHtml = `<span class="badge badge-warning">ID Key (Excluded)</span>`;
             } else if (role === "ignore") {
                 statusHtml = `<span class="badge badge-danger">Excluded / Dropped</span>`;
+            } else if (role === "export_only") {
+                statusHtml = `<span class="badge badge-info" title="Excluded from ML features &amp; always included in exports">Export Only</span>`;
             } else if (role === "output") {
                 statusHtml = `<span class="badge badge-success">Target</span>`;
             } else if (type === "sequence") {
@@ -623,6 +694,7 @@
                             <option value="input" ${role === "input" ? "selected" : ""}>Input (Feature)</option>
                             <option value="output" ${role === "output" ? "selected" : ""}>Output (Target)</option>
                             <option value="id" ${role === "id" ? "selected" : ""}>ID (Sample ID)</option>
+                            <option value="export_only" ${role === "export_only" ? "selected" : ""}>Export Only (No ML)</option>
                             <option value="ignore" ${role === "ignore" ? "selected" : ""}>Ignore (Drop)</option>
                         </select>
                     </td>
@@ -717,6 +789,7 @@
 
         const prevRole = item.inferred_role;
         item.inferred_role = newRole;
+        item._userSetRole = true;
 
         const labelInput = document.getElementById("reg-label");
         let needsPreviewRefresh = false;
@@ -748,10 +821,18 @@
                     needsPreviewRefresh = true;
                 }
                 removeColumnsFromSequenceGroups(new Set([colName]));
+            } else if (newRole === "export_only") {
+                previewState.excludedColumns.add(colName);
+                removeColumnsFromSequenceGroups(new Set([colName]));
+                if (prevRole === "id" || prevRole === "ignore") {
+                    needsPreviewRefresh = true;
+                }
             } else {
                 if (previewState.excludedColumns.has(colName)) {
                     previewState.excludedColumns.delete(colName);
-                    needsPreviewRefresh = true;
+                    if (prevRole === "id" || prevRole === "ignore") {
+                        needsPreviewRefresh = true;
+                    }
                 }
             }
         }
@@ -765,6 +846,8 @@
 
         if (needsPreviewRefresh && previewState.mode === "raw") {
             triggerRawPreview();
+        } else if (previewState.mode === "raw") {
+            renderTable();
         }
     }
 
@@ -845,7 +928,7 @@
             const cStr = String(col);
             if (exSet.has(cStr)) continue;
             const role = schemaRoleMap.get(cStr);
-            if (role === "id" || role === "output" || role === "ignore") continue;
+            if (role === "id" || role === "output" || role === "ignore" || role === "export_only") continue;
 
             const m = cStr.match(rx);
             if (!m) continue;
@@ -1226,6 +1309,364 @@
         SignalML.toast(`Grouped ${matched.length} columns into 1D-Sequence Tensor!`, "success");
     }
 
+    function toggleSplitBuilder(forceOpen = null) {
+        const panel = document.getElementById("split-builder-panel");
+        const btn = document.getElementById("btn-toggle-split-builder");
+        if (!panel) return;
+        const shouldOpen = forceOpen !== null ? Boolean(forceOpen) : panel.classList.contains("is-hidden");
+        panel.classList.toggle("is-hidden", !shouldOpen);
+        if (btn) {
+            btn.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+            btn.classList.toggle("active", shouldOpen);
+        }
+        if (shouldOpen) {
+            populateSplitSourceSelect();
+        }
+    }
+
+    function getColumnSampleValue(colName) {
+        const schemaItem = (previewState.columnSchema || []).find(c => c.name === colName);
+        if (schemaItem && Array.isArray(schemaItem.sample_values)) {
+            for (const sv of schemaItem.sample_values) {
+                if (sv !== null && sv !== undefined && String(sv).trim() !== "") {
+                    return String(sv);
+                }
+            }
+        }
+        const colIdx = (previewState.activeColumns || []).indexOf(colName);
+        if (colIdx >= 0 && Array.isArray(previewState.previewRows)) {
+            for (const row of previewState.previewRows) {
+                if (Array.isArray(row) && colIdx < row.length) {
+                    const v = row[colIdx];
+                    if (v !== null && v !== undefined && String(v).trim() !== "") {
+                        return String(v);
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    function splitSampleTokens(sampleStr, delimiter, useRegex) {
+        const trimmed = String(sampleStr || "").trim();
+        if (!trimmed) return [""];
+        if (useRegex && delimiter !== "") {
+            try {
+                return trimmed.split(new RegExp(delimiter));
+            } catch (_) {
+                return [trimmed];
+            }
+        }
+        if (delimiter !== "") {
+            return trimmed.split(delimiter);
+        }
+        return [trimmed];
+    }
+
+    function computeSplitPartPreview(rawToken, stripSuffix, extractNumber) {
+        let val = String(rawToken || "").trim();
+        if (stripSuffix && val.endsWith(stripSuffix)) {
+            val = val.slice(0, val.length - stripSuffix.length).trim();
+        }
+        if (extractNumber) {
+            const m = val.match(/-?\d+(?:\.\d+)?/);
+            val = m ? m[0] : "";
+        }
+        return val;
+    }
+
+    function populateSplitSourceSelect() {
+        const sel = document.getElementById("split-source-col");
+        if (!sel) return;
+        const prevVal = sel.value;
+        const schemaCols = (previewState.columnSchema && previewState.columnSchema.length > 0)
+            ? previewState.columnSchema
+            : (previewState.allColumns || []).map(c => ({ name: String(c), inferred_type: "numeric", sample_values: [] }));
+
+        if (schemaCols.length === 0) {
+            sel.innerHTML = `<option value="">No columns available</option>`;
+            rebuildSplitParts();
+            return;
+        }
+
+        let preferredCol = "";
+        const delimRx = /[_\-/: ]/;
+        sel.innerHTML = schemaCols.map(c => {
+            const sampleVal = getColumnSampleValue(c.name);
+            if (!preferredCol && c.inferred_type !== "sequence" && sampleVal && delimRx.test(sampleVal)) {
+                preferredCol = c.name;
+            }
+            const sampleSnippet = sampleVal
+                ? ` (e.g. ${sampleVal.length > 28 ? sampleVal.slice(0, 28) + "..." : sampleVal})`
+                : "";
+            const escName = SignalML.escapeHtml(c.name);
+            return `<option value="${escName}">${escName}${SignalML.escapeHtml(sampleSnippet)}</option>`;
+        }).join("");
+
+        if (prevVal && schemaCols.some(c => c.name === prevVal)) {
+            sel.value = prevVal;
+        } else if (preferredCol) {
+            sel.value = preferredCol;
+        } else {
+            const nonSeq = schemaCols.find(c => c.inferred_type !== "sequence");
+            sel.value = nonSeq ? nonSeq.name : schemaCols[0].name;
+        }
+        rebuildSplitParts();
+    }
+
+    function makeUniqueSplitColName(baseName, usedSet) {
+        let candidate = baseName;
+        if (!usedSet.has(candidate)) {
+            usedSet.add(candidate);
+            return candidate;
+        }
+        let k = 1;
+        while (usedSet.has(`${candidate}_${k}`)) k++;
+        const finalName = `${candidate}_${k}`;
+        usedSet.add(finalName);
+        return finalName;
+    }
+
+    function rebuildSplitParts() {
+        const tbody = document.getElementById("split-parts-container");
+        const sourceSel = document.getElementById("split-source-col");
+        const delimEl = document.getElementById("split-delimiter");
+        const regexEl = document.getElementById("split-use-regex");
+        if (!tbody || !sourceSel) return;
+
+        const sourceCol = sourceSel.value;
+        if (!sourceCol) {
+            tbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted text-xs p-2">Select a source column to preview split parts...</td></tr>`;
+            return;
+        }
+
+        const delim = delimEl ? delimEl.value : "_";
+        const useRegex = regexEl ? regexEl.checked : false;
+        const sampleVal = getColumnSampleValue(sourceCol);
+        const tokens = splitSampleTokens(sampleVal, delim, useRegex);
+        const existingUsed = new Set(previewState.allColumns || []);
+
+        tbody.innerHTML = tokens.map((tok, idx) => {
+            const rawTok = String(tok || "").trim();
+            const defaultName = makeUniqueSplitColName(`${sourceCol}_part_${idx + 1}`, existingUsed);
+            const previewVal = computeSplitPartPreview(rawTok, "", false);
+            return `
+                <tr data-split-row-idx="${idx}" data-raw-token="${SignalML.escapeHtml(rawTok)}">
+                    <td class="mono text-xs fw-600">#${idx + 1}</td>
+                    <td class="mono text-xs text-secondary">${rawTok ? SignalML.escapeHtml(rawTok) : "—"}</td>
+                    <td>
+                        <input type="text" class="form-control form-control-sm mono text-xs" data-split-part="name" data-idx="${idx}" value="${SignalML.escapeHtml(defaultName)}" placeholder="Column name">
+                    </td>
+                    <td>
+                        <input type="text" class="form-control form-control-sm mono text-xs" data-split-part="suffix" data-idx="${idx}" value="" placeholder="e.g. V">
+                    </td>
+                    <td>
+                        <label class="row gap-1 text-xs cursor-pointer">
+                            <input type="checkbox" data-split-part="extract_number" data-idx="${idx}">
+                            <span>Num</span>
+                        </label>
+                    </td>
+                    <td>
+                        <span class="badge badge-mono" data-split-preview-idx="${idx}">${previewVal ? SignalML.escapeHtml(previewVal) : "—"}</span>
+                    </td>
+                </tr>
+            `;
+        }).join("");
+    }
+
+    function updateSplitPartLivePreviews() {
+        const tbody = document.getElementById("split-parts-container");
+        if (!tbody) return;
+        tbody.querySelectorAll("tr[data-split-row-idx]").forEach(row => {
+            const idx = row.dataset.splitRowIdx;
+            const rawTok = row.dataset.rawToken || "";
+            const suffixEl = row.querySelector(`input[data-split-part="suffix"][data-idx="${idx}"]`);
+            const numEl = row.querySelector(`input[data-split-part="extract_number"][data-idx="${idx}"]`);
+            const prevEl = row.querySelector(`[data-split-preview-idx="${idx}"]`);
+            if (!prevEl) return;
+            const outVal = computeSplitPartPreview(
+                rawTok,
+                suffixEl ? suffixEl.value : "",
+                numEl ? numEl.checked : false
+            );
+            prevEl.textContent = outVal || "—";
+        });
+    }
+
+    function renderActiveSplitsBar() {
+        const bar = document.getElementById("active-splits-bar");
+        if (!bar) return;
+        const rules = previewState.columnSplits || [];
+        if (rules.length === 0) {
+            bar.innerHTML = "";
+            bar.classList.add("is-hidden");
+            return;
+        }
+        const pills = rules.map((r, idx) => {
+            const targetNames = (r.targets || [])
+                .map(t => (typeof t === "string" ? t : (t && t.name ? t.name : "")))
+                .filter(Boolean)
+                .join(", ");
+            const eoTag = r.export_only !== false ? " [Export Only]" : "";
+            return `
+                <span class="badge badge-info mono text-xs">
+                    <span>${SignalML.escapeHtml(r.source_col)} &rarr; ${SignalML.escapeHtml(targetNames)}${SignalML.escapeHtml(eoTag)}</span>
+                    <button type="button" class="btn btn-ghost btn-xs ml-1" data-remove-split-idx="${idx}" title="Remove split rule" aria-label="Remove split rule">&times;</button>
+                </span>
+            `;
+        }).join("");
+        bar.innerHTML = `<span class="text-xs text-muted fw-600">Active Splits:</span> ${pills}`;
+        bar.classList.remove("is-hidden");
+    }
+
+    function applySplitRule() {
+        const sourceSel = document.getElementById("split-source-col");
+        const delimEl = document.getElementById("split-delimiter");
+        const regexEl = document.getElementById("split-use-regex");
+        const exportOnlyEl = document.getElementById("split-export-only");
+        const keepSourceEl = document.getElementById("split-keep-source");
+        const tbody = document.getElementById("split-parts-container");
+
+        const sourceCol = sourceSel ? sourceSel.value : "";
+        if (!sourceCol) {
+            SignalML.toast("Please select a source column to split", "error");
+            return;
+        }
+        const delimiter = delimEl ? delimEl.value : "_";
+        const useRegex = regexEl ? regexEl.checked : false;
+        if (useRegex && delimiter !== "") {
+            try {
+                new RegExp(delimiter);
+            } catch (err) {
+                SignalML.toast(`Invalid split regex: ${SignalML.escapeHtml(err.message)}`, "error");
+                return;
+            }
+        }
+
+        const targets = [];
+        if (tbody) {
+            tbody.querySelectorAll("tr[data-split-row-idx]").forEach(row => {
+                const idx = row.dataset.splitRowIdx;
+                const nameEl = row.querySelector(`input[data-split-part="name"][data-idx="${idx}"]`);
+                const suffixEl = row.querySelector(`input[data-split-part="suffix"][data-idx="${idx}"]`);
+                const numEl = row.querySelector(`input[data-split-part="extract_number"][data-idx="${idx}"]`);
+                targets.push({
+                    name: nameEl ? nameEl.value.trim() : "",
+                    strip_prefix: "",
+                    strip_suffix: suffixEl ? suffixEl.value : "",
+                    extract_number: numEl ? numEl.checked : false
+                });
+            });
+        }
+
+        if (!targets.some(t => t.name)) {
+            SignalML.toast("Provide at least one output column name", "error");
+            return;
+        }
+
+        const rule = {
+            source_col: sourceCol,
+            delimiter: delimiter,
+            use_regex: useRegex,
+            targets: targets,
+            keep_source: keepSourceEl ? keepSourceEl.checked : true,
+            export_only: exportOnlyEl ? exportOnlyEl.checked : true
+        };
+        previewState.columnSplits = [...(previewState.columnSplits || []), rule];
+        renderActiveSplitsBar();
+        toggleSplitBuilder(false);
+        triggerRawPreview();
+    }
+
+    function removeSplitRule(idx) {
+        if (!Array.isArray(previewState.columnSplits) || idx < 0 || idx >= previewState.columnSplits.length) return;
+        previewState.columnSplits.splice(idx, 1);
+        renderActiveSplitsBar();
+        triggerRawPreview();
+    }
+
+    function reconcileSchemaAfterPreview(data) {
+        const backendSchema = data.column_schema || [];
+        const oldMap = new Map((previewState.columnSchema || []).map(c => [c.name, c]));
+        const newNames = new Set(backendSchema.map(c => c.name));
+        const exportOnlySet = new Set(data.export_only_columns || []);
+        const labelInput = document.getElementById("reg-label");
+
+        // Clean up columns removed by keep_source=false or deleted split rules
+        const removedCols = new Set();
+        oldMap.forEach((_, colName) => {
+            if (!newNames.has(colName)) {
+                removedCols.add(colName);
+                previewState.excludedColumns.delete(colName);
+                if (labelInput && labelInput.value.trim() === colName) {
+                    labelInput.value = "";
+                }
+            }
+        });
+        if (removedCols.size > 0) {
+            removeColumnsFromSequenceGroups(removedCols);
+        }
+
+        previewState.columnSchema = backendSchema.map(c => {
+            const old = oldMap.get(c.name);
+            if (old) {
+                const updated = {
+                    ...c,
+                    inferred_role: (exportOnlySet.has(c.name) && !old._userSetRole) ? "export_only" : old.inferred_role,
+                    inferred_type: old._userSetType ? old.inferred_type : c.inferred_type,
+                    _userSetRole: old._userSetRole,
+                    _userSetType: old._userSetType
+                };
+                if (updated.inferred_role === "export_only") {
+                    previewState.excludedColumns.add(updated.name);
+                }
+                return updated;
+            }
+            if (c.inferred_role === "export_only" || exportOnlySet.has(c.name)) {
+                c.inferred_role = "export_only";
+                previewState.excludedColumns.add(c.name);
+            }
+            return c;
+        });
+
+        if (Array.isArray(data.suggested_sequence_groups)) {
+            previewState.suggestedSequenceGroups = data.suggested_sequence_groups;
+        }
+    }
+
+    document.getElementById("btn-toggle-split-builder").addEventListener("click", () => toggleSplitBuilder());
+    document.getElementById("btn-close-split-builder").addEventListener("click", () => toggleSplitBuilder(false));
+    document.getElementById("btn-cancel-split").addEventListener("click", () => toggleSplitBuilder(false));
+    document.getElementById("btn-apply-split").addEventListener("click", applySplitRule);
+    document.getElementById("split-source-col").addEventListener("change", rebuildSplitParts);
+    document.getElementById("split-delimiter").addEventListener("input", rebuildSplitParts);
+    document.getElementById("split-use-regex").addEventListener("change", rebuildSplitParts);
+    document.getElementById("split-builder-panel").addEventListener("click", (e) => {
+        const chip = e.target.closest("button[data-split-delim]");
+        if (!chip) return;
+        const delimInput = document.getElementById("split-delimiter");
+        if (delimInput) {
+            delimInput.value = chip.dataset.splitDelim;
+            rebuildSplitParts();
+        }
+    });
+    document.getElementById("split-parts-container").addEventListener("input", (e) => {
+        if (e.target.matches('input[data-split-part="suffix"]')) {
+            updateSplitPartLivePreviews();
+        }
+    });
+    document.getElementById("split-parts-container").addEventListener("change", (e) => {
+        if (e.target.matches('input[data-split-part="extract_number"]')) {
+            updateSplitPartLivePreviews();
+        }
+    });
+    document.getElementById("active-splits-bar").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-remove-split-idx]");
+        if (!btn) return;
+        const idx = parseInt(btn.dataset.removeSplitIdx, 10);
+        if (!isNaN(idx)) removeSplitRule(idx);
+    });
+
     function showRegisterForm(name, path, analysis = null) {
         const regCard = document.getElementById("register-card");
         regCard.classList.remove("is-hidden");
@@ -1281,6 +1722,7 @@
         previewState.suggestedSequenceGroups = [];
         previewState.sequenceGroups = [];
         previewState.sequenceStackMode = "multichannel";
+        previewState.columnSplits = [];
         previewState.totalRows = 0;
         previewState.offset = 0;
         previewState.selectedRowIdx = 0;
@@ -1289,6 +1731,8 @@
         previewState.showAllChipCols = false;
 
         syncExclusionDisplays();
+        renderActiveSplitsBar();
+        toggleSplitBuilder(false);
         setPaneOpen("schema-inspector-panel", "btn-toggle-schema-pane", false);
         setPaneOpen("column-mgmt-panel", "btn-toggle-columns-pane", false);
 
@@ -1300,10 +1744,13 @@
         previewState.pendingRowIdx = 0;
         previewState.excludedColumns.clear();
         previewState.sequenceGroups = [];
+        previewState.columnSplits = [];
         previewState.schemaInitKey = null;
         const seqPatternEl = document.getElementById("seq-pattern-input");
         if (seqPatternEl) seqPatternEl.value = "";
         syncExclusionDisplays();
+        renderActiveSplitsBar();
+        toggleSplitBuilder(false);
         triggerRawPreview();
     }
 
@@ -1358,6 +1805,12 @@
         previewState.mode = "raw";
         previewState.filePath = filePath;
 
+        // Keep export_only columns visible in Raw Preview Table while excluding id/ignore columns
+        const exportOnlyColsSet = new Set(
+            (previewState.columnSchema || []).filter(c => c.inferred_role === "export_only").map(c => c.name)
+        );
+        const previewExcludeCols = Array.from(previewState.excludedColumns).filter(c => !exportOnlyColsSet.has(c));
+
         const payload = {
             file_path: filePath,
             delimiter: delim,
@@ -1365,8 +1818,9 @@
             transpose: transpose,
             offset: previewState.offset,
             max_rows: previewState.pageSize,
-            exclude_cols: Array.from(previewState.excludedColumns),
-            label_col: labelCol || null
+            exclude_cols: previewExcludeCols,
+            label_col: labelCol || null,
+            column_splits: previewState.columnSplits || []
         };
 
         try {
@@ -1397,9 +1851,20 @@
                 previewState.sequenceGroups = [];
                 previewState.showAllSchemaCols = false;
                 previewState.showAllChipCols = false;
+                (previewState.columnSchema || []).forEach(c => {
+                    if (c.inferred_role === "export_only") {
+                        previewState.excludedColumns.add(c.name);
+                    }
+                });
+            } else {
+                reconcileSchemaAfterPreview(data);
             }
 
             renderPreviewUI(data, "Raw File Preview");
+            const splitPanel = document.getElementById("split-builder-panel");
+            if (splitPanel && !splitPanel.classList.contains("is-hidden")) {
+                populateSplitSourceSelect();
+            }
 
             if (opts.scrollIntoView) {
                 const previewCard = document.getElementById("preview-card");
@@ -1502,6 +1967,10 @@
                 const labelDisplay = data.label_col ? SignalML.escapeHtml(data.label_col) : "None";
                 const missingDisplay = SignalML.escapeHtml(data.missing_strategy || "zero");
                 const taskDisplay = data.task_type ? SignalML.escapeHtml(data.task_type) : null;
+                const exportOnlyList = Array.isArray(data.export_only_columns) ? data.export_only_columns : [];
+                const exportOnlyHtml = exportOnlyList.length > 0
+                    ? `<div><strong>Export Only:</strong> ${exportOnlyList.map(c => `<span class="badge badge-info mono">${SignalML.escapeHtml(c)}</span>`).join(" ")}</div>`
+                    : "";
 
                 datasetInfoBar.innerHTML = `
                     <div><strong>Rows:</strong> <span class="mono">${totalR}</span></div>
@@ -1510,6 +1979,7 @@
                     <div><strong>Label Column:</strong> <span class="mono">${labelDisplay}</span></div>
                     <div><strong>Missing Strategy:</strong> <span class="mono">${missingDisplay}</span></div>
                     ${taskDisplay ? `<div><strong>Task:</strong> <span class="badge badge-mono">${taskDisplay}</span></div>` : ""}
+                    ${exportOnlyHtml}
                 `;
                 datasetInfoBar.classList.remove("is-hidden");
             }
@@ -1654,10 +2124,10 @@
                 if (col.inferred_role === "output") {
                     labelCleared = true;
                 }
-                if (col.inferred_role !== "id" && col.inferred_role !== "ignore") {
+                if (col.inferred_role !== "id" && col.inferred_role !== "ignore" && col.inferred_role !== "export_only") {
                     col.inferred_role = "ignore";
                 }
-            } else if (col.inferred_role === "ignore" || col.inferred_role === "id") {
+            } else if (col.inferred_role === "ignore" || col.inferred_role === "id" || col.inferred_role === "export_only") {
                 col.inferred_role = "input";
             }
         });
@@ -1853,18 +2323,24 @@
         const cols = previewState.mode === "raw" ? previewState.activeColumns : previewState.allColumns;
         const displayCols = cols.slice(0, 30);
 
+        const roleByCol = new Map((previewState.columnSchema || []).map(c => [c.name, c.inferred_role]));
         const countBadge = document.getElementById("active-cols-count-badge");
         if (countBadge) {
+            const exportOnlyCount = cols.filter(c => roleByCol.get(String(c)) === "export_only").length;
             countBadge.textContent = previewState.mode === "dataset"
                 ? `Columns: ${cols.length}`
-                : `Active: ${cols.length} cols (${previewState.excludedColumns.size} excluded)`;
+                : (exportOnlyCount > 0
+                    ? `Visible: ${cols.length} cols (${previewState.excludedColumns.size} excluded from ML, ${exportOnlyCount} export-only)`
+                    : `Active: ${cols.length} cols (${previewState.excludedColumns.size} excluded)`);
         }
 
         let html = `<thead><tr><th class="w-auto">#</th>`;
         displayCols.forEach(c => {
             const cStr = String(c);
-            const isEx = previewState.mode === "raw" && previewState.excludedColumns.has(cStr);
-            html += `<th class="${isEx ? 'text-muted' : ''}">${SignalML.escapeHtml(cStr)}</th>`;
+            const role = roleByCol.get(cStr);
+            const isExportOnly = previewState.mode === "raw" && role === "export_only";
+            const isEx = previewState.mode === "raw" && previewState.excludedColumns.has(cStr) && !isExportOnly;
+            html += `<th class="${isEx ? 'text-muted' : ''}">${SignalML.escapeHtml(cStr)}${isExportOnly ? ' <span class="badge badge-info">Export Only</span>' : ''}</th>`;
         });
         if (cols.length > 30) html += `<th>... +${cols.length - 30} more</th>`;
         html += `</tr></thead><tbody>`;
@@ -1880,11 +2356,13 @@
                 html += `<tr id="prev-row-${i}"${trClass} data-row-idx="${i}"><td class="mono fw-600 text-accent">${absRowIdx}</td>`;
                 displayCols.forEach((c, cIdx) => {
                     const val = Array.isArray(row) ? row[cIdx] : undefined;
-                    const isEx = previewState.mode === "raw" && previewState.excludedColumns.has(String(c));
+                    const role = roleByCol.get(String(c));
+                    const isExportOnly = previewState.mode === "raw" && role === "export_only";
+                    const isEx = previewState.mode === "raw" && previewState.excludedColumns.has(String(c)) && !isExportOnly;
                     const formatted = typeof val === "number"
                         ? (Number.isFinite(val) ? val.toFixed(3) : "—")
                         : (val !== null && val !== undefined ? SignalML.escapeHtml(val) : "—");
-                    html += `<td class="mono text-xs ${isEx ? 'text-muted' : ''}">${formatted}</td>`;
+                    html += `<td class="mono text-xs ${isExportOnly ? 'text-info' : (isEx ? 'text-muted' : '')}">${formatted}</td>`;
                 });
                 if (cols.length > 30) html += `<td class="text-muted text-xs">...</td>`;
                 html += `</tr>`;
@@ -2002,8 +2480,12 @@
         fd.append("transpose", transpose);
         if (labelCol) fd.append("label_col", labelCol);
 
-        if (previewState.excludedColumns.size > 0) {
-            fd.append("exclude_cols", JSON.stringify(Array.from(previewState.excludedColumns)));
+        const exportOnlyColsSet = new Set(
+            (previewState.columnSchema || []).filter(c => c.inferred_role === "export_only").map(c => c.name)
+        );
+        const nonExportExcluded = Array.from(previewState.excludedColumns).filter(c => !exportOnlyColsSet.has(c));
+        if (nonExportExcluded.length > 0) {
+            fd.append("exclude_cols", JSON.stringify(nonExportExcluded));
         }
 
         const missingStrat = document.getElementById("reg-missing") ? document.getElementById("reg-missing").value : "zero";
@@ -2016,7 +2498,8 @@
                 sequence_stack_mode: previewState.sequenceStackMode || "multichannel",
                 sequence_normalization: "none",
                 default_numeric_scaler: "none",
-                default_categorical_encoder: "none"
+                default_categorical_encoder: "none",
+                column_splits: previewState.columnSplits || []
             };
             previewState.columnSchema.forEach(col => {
                 schemaConfig.columns[col.name] = {
@@ -2027,6 +2510,8 @@
                 };
             });
             fd.append("schema_config", JSON.stringify(schemaConfig));
+        } else if (previewState.columnSplits && previewState.columnSplits.length > 0) {
+            fd.append("column_splits", JSON.stringify(previewState.columnSplits));
         }
 
         regBtn.disabled = true;
@@ -2229,6 +2714,7 @@
                         <td>
                             <div class="row">
                                 <button type="button" class="btn btn-secondary btn-sm" data-ds-action="inspect" data-id="${escId}">Inspect</button>
+                                <a href="/api/data/${encodeURIComponent(d.id)}/export_csv" class="btn btn-secondary btn-sm" title="Download dataset as CSV (includes Export Only columns)">${SignalML.icon('download', 'icon-xs')} <span>CSV</span></a>
                                 <a href="/signal-tagger?dataset_id=${encodeURIComponent(d.id)}" class="btn btn-primary btn-sm">Waveform</a>
                                 <button type="button" class="btn btn-secondary btn-sm btn-icon" data-ds-action="rename" data-id="${escId}" data-name="${escName}" title="Rename dataset" aria-label="Rename dataset">${SignalML.icon('pencil', 'icon-xs')}</button>
                                 <button type="button" class="btn btn-danger btn-sm btn-icon" data-ds-action="delete" data-id="${escId}" data-name="${escName}" title="Delete dataset" aria-label="Delete dataset">${SignalML.icon('trash', 'icon-xs')}</button>

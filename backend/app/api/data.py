@@ -1,7 +1,13 @@
+import csv
+import io
+import json
 import os
+import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+import numpy as np
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
+from fastapi.responses import StreamingResponse
 from app.core.config import DATA_DIR, STORAGE_DIR, MAX_UPLOAD_SIZE, ALLOWED_DATA_EXTENSIONS, resolve_storage_path
 from app.core.security import resolve_safe_path, SecurityError
 from app.core.database import get_db_connection
@@ -126,7 +132,8 @@ def preview_raw_file(payload: RawPreviewRequest):
             max_rows=payload.max_rows,
             exclude_cols=payload.exclude_cols,
             label_col=payload.label_col,
-            transpose=payload.transpose
+            transpose=payload.transpose,
+            column_splits=payload.column_splits
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error previewing file: {str(e)}")
@@ -145,7 +152,8 @@ def register_dataset(
     transpose: bool = Form(default=False),
     schema_config: Optional[str] = Form(default=None),
     missing_strategy: Optional[str] = Form(default="zero"),
-    split_config: Optional[str] = Form(default=None)
+    split_config: Optional[str] = Form(default=None),
+    column_splits: Optional[str] = Form(default=None)
 ):
     """
     Registers a raw data file (CSV, TXT, TSV, JSON, NPY, NPZ) into the project as a persistent dataset.
@@ -176,7 +184,8 @@ def register_dataset(
             transpose=transpose,
             schema_config=schema_config if schema_config and schema_config.strip() else None,
             missing_strategy=missing_strategy,
-            split_config=split_config
+            split_config=split_config,
+            column_splits=column_splits if column_splits and column_splits.strip() else None
         )
         return res
     except Exception as e:
@@ -249,6 +258,91 @@ def get_dataset_io_schema(dataset_id: str):
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/{dataset_id}/export_csv")
+def export_dataset_csv(
+    dataset_id: str,
+    extra_cols: Optional[str] = Query(default=None, description="Optional comma-separated extra columns to include alongside export_only columns")
+):
+    """
+    Exports a registered dataset as CSV with input_id, export_only + requested extra columns,
+    aligned data columns, and optional label column.
+    """
+    try:
+        data, labels, record = DataManager.load_dataset_arrays(dataset_id)
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if data.ndim == 0:
+        data = np.zeros((0, 0), dtype=np.float32)
+    elif data.ndim == 1:
+        data = data.reshape(1, -1)
+
+    n_rows = int(data.shape[0])
+    n_cols = int(data.shape[1]) if data.ndim > 1 else 0
+
+    try:
+        sample_ids = DataManager.load_sample_ids(dataset_id, expected_count=n_rows)
+    except Exception:
+        sample_ids = [str(i) for i in range(n_rows)]
+    if len(sample_ids) < n_rows:
+        sample_ids = list(sample_ids) + [str(i) for i in range(len(sample_ids), n_rows)]
+    elif len(sample_ids) > n_rows:
+        sample_ids = list(sample_ids[:n_rows])
+
+    extra_cols_list = [c.strip() for c in extra_cols.split(",") if c.strip()] if extra_cols else None
+    npz_path = resolve_storage_path(record.get("file_path"))
+    selected_extra_cols, extra_dict = DataManager.resolve_export_columns(
+        dataset_id,
+        requested_extra_cols=extra_cols_list,
+        expected_count=n_rows,
+        feature_npz_path=npz_path
+    )
+
+    metadata = record.get("metadata") or {}
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except Exception:
+            metadata = {}
+
+    data_cols = DataManager._resolve_preview_columns(metadata, n_cols)
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+
+    header = ["input_id"] + selected_extra_cols + data_cols
+    has_labels = labels is not None and len(labels) == n_rows
+    if has_labels:
+        header.append("label")
+    writer.writerow(header)
+
+    for i in range(n_rows):
+        row: List[Any] = [sample_ids[i]]
+        for col in selected_extra_cols:
+            vals = extra_dict.get(col, [])
+            row.append(vals[i] if i < len(vals) else "")
+        row.extend([float(v) if np.isfinite(v) else "" for v in data[i]])
+        if has_labels:
+            lbl = labels[i]
+            if isinstance(lbl, (np.integer, int)):
+                row.append(int(lbl))
+            elif isinstance(lbl, (np.floating, float)):
+                row.append(float(lbl) if np.isfinite(lbl) else "")
+            else:
+                row.append(str(lbl))
+        writer.writerow(row)
+
+    output.seek(0)
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(record.get("name") or dataset_id)).strip("_") or dataset_id
+    return StreamingResponse(
+        iter([output.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}.csv"'}
+    )
 
 
 

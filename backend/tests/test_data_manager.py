@@ -985,6 +985,369 @@ def test_data_manager_template_cleanup_and_controls():
     assert '<option value="categorical"' in html
     assert 'id="schema-inspector-panel" class="tile mb-4 is-hidden"' in html
     assert 'id="column-mgmt-panel" class="tile mb-4 is-hidden"' in html
+    assert 'value="export_only"' in html
+    assert 'id="btn-toggle-split-builder"' in html
+    assert 'id="split-builder-panel"' in html
+    assert 'id="active-splits-bar"' in html
+    assert '/export_csv' in html
+
+
+def test_apply_column_splits_rules_and_edge_cases():
+    """
+    Tests DataManager.apply_column_splits for strip_suffix, extract_number, strip_prefix,
+    short/missing parts, NaN handling, keep_source=False, regex, new_columns shorthand,
+    unique/existing column names, and strict row index preservation.
+    """
+    df = pd.DataFrame(
+        {
+            "id": ["R1", "R2", "R3", "R4"],
+            "source": ["BKG_Cs137_6000V", "SIG_Co60", None, "CALIB_Eu152_10.5kV"],
+            "s0": [1.0, 2.0, 3.0, 4.0],
+        },
+        index=[10, 20, 30, 40],
+    )
+
+    # 1. strip_suffix="V" with keep_source=True
+    rules_suffix = [
+        {
+            "source_col": "source",
+            "delimiter": "_",
+            "targets": [
+                {"name": "type", "strip_suffix": "", "strip_prefix": "", "extract_number": False},
+                {"name": "isotope", "strip_suffix": "", "strip_prefix": "", "extract_number": False},
+                {"name": "voltage", "strip_suffix": "V", "strip_prefix": "", "extract_number": False},
+            ],
+            "keep_source": True,
+            "export_only": True,
+        }
+    ]
+    out_df, created, export_only = DataManager.apply_column_splits(df, rules_suffix)
+    assert created == ["type", "isotope", "voltage"]
+    assert export_only == ["type", "isotope", "voltage"]
+    assert list(out_df.index) == [10, 20, 30, 40]
+    assert list(out_df.columns) == ["id", "source", "type", "isotope", "voltage", "s0"]
+    assert out_df["type"].tolist() == ["BKG", "SIG", "", "CALIB"]
+    assert out_df["isotope"].tolist() == ["Cs137", "Co60", "", "Eu152"]
+    assert out_df["voltage"].tolist() == ["6000", "", "", "10.5k"]
+
+    # 2. extract_number=True with keep_source=False and strip_prefix
+    rules_num = [
+        {
+            "source_col": "source",
+            "delimiter": "_",
+            "targets": [
+                {"name": "type", "strip_prefix": ""},
+                {"name": "isotope", "strip_prefix": ""},
+                {"name": "voltage", "extract_number": True},
+            ],
+            "keep_source": False,
+            "export_only": True,
+        }
+    ]
+    out_df2, created2, export_only2 = DataManager.apply_column_splits(df, rules_num)
+    assert "source" not in out_df2.columns
+    assert list(out_df2.columns) == ["id", "type", "isotope", "voltage", "s0"]
+    assert out_df2["voltage"].tolist() == ["6000", "", "", "10.5"]
+
+    # 3. new_columns shorthand, use_regex=True, and existing/duplicate column names
+    df_dup = pd.DataFrame({"type": ["existing"], "tag": ["A-B_C"]})
+    out_dup, created_dup, export_only_dup = DataManager.apply_column_splits(
+        df_dup,
+        [
+            {
+                "source_col": "tag",
+                "delimiter": r"[_-]",
+                "use_regex": True,
+                "new_columns": ["type", "mid", "end"],
+                "export_only": False,
+            }
+        ],
+    )
+    assert created_dup == ["type_1", "mid", "end"]
+    assert export_only_dup == []
+    assert out_dup["type"].tolist() == ["existing"]
+    assert out_dup["type_1"].tolist() == ["A"]
+    assert out_dup["mid"].tolist() == ["B"]
+    assert out_dup["end"].tolist() == ["C"]
+
+
+def test_preview_raw_file_with_column_splits_and_api(tmp_path):
+    """
+    Tests preview_raw_file and POST /api/data/preview_raw with column_splits,
+    verifying inferred_role='export_only' and live split values in preview_rows.
+    """
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    csv_path = tmp_path / "split_preview.csv"
+    csv_path.write_text(
+        "id,source,s0,s1,label\n"
+        "R1,BKG_Cs137_6000V,1.0,2.0,0\n"
+        "R2,SIG_Co60_5500V,3.0,4.0,1\n",
+        encoding="utf-8",
+    )
+
+    splits = [
+        {
+            "source_col": "source",
+            "delimiter": "_",
+            "targets": [
+                {"name": "type"},
+                {"name": "isotope"},
+                {"name": "voltage", "strip_suffix": "V"},
+            ],
+            "keep_source": True,
+            "export_only": True,
+        }
+    ]
+
+    prev = DataManager.preview_raw_file(csv_path, has_header=True, column_splits=splits)
+    assert prev["split_columns"] == ["type", "isotope", "voltage"]
+    assert prev["export_only_columns"] == ["type", "isotope", "voltage"]
+    schema_map = {c["name"]: c for c in prev["column_schema"]}
+    assert schema_map["type"]["inferred_role"] == "export_only"
+    assert schema_map["isotope"]["inferred_role"] == "export_only"
+    assert schema_map["voltage"]["inferred_role"] == "export_only"
+    assert schema_map["id"]["inferred_role"] == "id"
+    assert schema_map["label"]["inferred_role"] == "output"
+
+    # Split values must be visible in preview_rows aligned with active_columns
+    active_cols = prev["active_columns"]
+    assert prev["preview_rows"][0][active_cols.index("type")] == "BKG"
+    assert prev["preview_rows"][0][active_cols.index("isotope")] == "Cs137"
+    assert prev["preview_rows"][0][active_cols.index("voltage")] == "6000"
+
+    # Also test via FastAPI /api/data/preview_raw
+    client = TestClient(app)
+    resp = client.post(
+        "/api/data/preview_raw",
+        json={
+            "file_path": str(csv_path),
+            "delimiter": ",",
+            "has_header": True,
+            "column_splits": splits,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["split_columns"] == ["type", "isotope", "voltage"]
+    assert body["export_only_columns"] == ["type", "isotope", "voltage"]
+
+
+def test_register_dataset_column_splits_missing_drop_and_export_csv(tmp_path):
+    """
+    Tests register_dataset (Path B) with column_splits + missing_strategy='drop':
+    - export_only split columns never enter data / X_seq / X_tabular / labels
+    - NaN row drops remove identical indices from data, sample_ids, and split columns
+    - get_export_only_columns() returns ['type', 'isotope', 'voltage']
+    - GET /api/data/{ds_id}/export_csv automatically includes split columns aligned 1-to-1
+    """
+    import csv as _csv
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    csv_path = tmp_path / "split_reg_drop.csv"
+    csv_path.write_text(
+        "id,source,s0,s1,s2,label\n"
+        "ROW_1,BKG_Cs137_6000V,1.0,2.0,3.0,0\n"
+        "ROW_2,SIG_Co60_5500V,,5.0,6.0,1\n"
+        "ROW_3,BKG_Na22_7000V,7.0,8.0,9.0,0\n"
+        "ROW_4,,10.0,11.0,12.0,1\n"
+        "ROW_5,SIG_Eu152_10.5kV,13.0,,15.0,1\n",
+        encoding="utf-8",
+    )
+
+    column_splits = [
+        {
+            "source_col": "source",
+            "delimiter": "_",
+            "targets": [
+                {"name": "type"},
+                {"name": "isotope"},
+                {"name": "voltage", "extract_number": True},
+            ],
+            "keep_source": True,
+            "export_only": True,
+        }
+    ]
+    schema_config = {
+        "columns": {
+            "id": {"role": "id", "type": "categorical"},
+            "source": {"role": "ignore", "type": "categorical"},
+            "type": {"role": "export_only", "type": "categorical"},
+            "isotope": {"role": "export_only", "type": "categorical"},
+            "voltage": {"role": "export_only", "type": "numeric"},
+            "s0": {"role": "input", "type": "sequence"},
+            "s1": {"role": "input", "type": "sequence"},
+            "s2": {"role": "input", "type": "sequence"},
+            "label": {"role": "output", "type": "categorical"},
+        },
+        "sequence_groups": [{"name": "channel_s", "columns": ["s0", "s1", "s2"], "normalization": "none"}],
+        "sequence_normalization": "none",
+        "column_splits": column_splits,
+    }
+
+    res = DataManager.register_dataset(
+        project_id="test-proj-split-b",
+        name="Split Drop Dataset",
+        source_path=csv_path,
+        has_header=True,
+        schema_config=schema_config,
+        missing_strategy="drop",
+    )
+    ds_id = res["id"]
+
+    # ROW_2 and ROW_5 dropped (NaN in s0/s1); ROW_4 kept despite empty source/split cols!
+    assert res["row_count"] == 3
+    assert res["col_count"] == 3
+
+    tensors = DataManager.load_dataset_tensors(ds_id)
+    assert tensors["data"].shape == (3, 3)
+    assert tensors["X_seq"].shape == (3, 3, 1)
+    assert tensors["X_tabular"] is None
+    assert tensors["sample_ids"].tolist() == ["ROW_1", "ROW_3", "ROW_4"]
+    assert tensors["labels"].tolist() == [0, 0, 1]
+    np.testing.assert_allclose(tensors["data"][:, 0], [1.0, 7.0, 10.0])
+
+    assert DataManager.get_export_only_columns(ds_id) == ["type", "isotope", "voltage"]
+
+    # Check GET /api/data/{ds_id}/export_csv includes export_only cols automatically
+    client = TestClient(app)
+    csv_resp = client.get(f"/api/data/{ds_id}/export_csv")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+
+    rows = list(_csv.reader(io.StringIO(csv_resp.text)))
+    assert rows[0] == ["input_id", "type", "isotope", "voltage", "s0", "s1", "s2", "label"]
+    assert len(rows) == 4
+    assert rows[1][:4] == ["ROW_1", "BKG", "Cs137", "6000"]
+    assert float(rows[1][4]) == pytest.approx(1.0)
+    assert rows[2][:4] == ["ROW_3", "BKG", "Na22", "7000"]
+    assert float(rows[2][4]) == pytest.approx(7.0)
+    assert rows[3][:4] == ["ROW_4", "", "", ""]
+    assert float(rows[3][4]) == pytest.approx(10.0)
+
+    # Extra cols deduplicates already-included export_only col and adds 'source'
+    csv_resp2 = client.get(f"/api/data/{ds_id}/export_csv?extra_cols=source,type")
+    assert csv_resp2.status_code == 200
+    rows2 = list(_csv.reader(io.StringIO(csv_resp2.text)))
+    assert rows2[0] == ["input_id", "type", "isotope", "voltage", "source", "s0", "s1", "s2", "label"]
+    assert rows2[1][:5] == ["ROW_1", "BKG", "Cs137", "6000", "BKG_Cs137_6000V"]
+
+
+def test_register_dataset_path_a_column_splits_and_lineage_resolve(tmp_path):
+    """
+    Tests Path A (no schema_config) registration via POST /api/data/register with column_splits,
+    plus lineage resolution in get_export_only_columns and resolve_export_columns.
+    """
+    import csv as _csv
+    import uuid
+    from datetime import datetime, timezone
+    from fastapi.testclient import TestClient
+    from app.core.database import get_db_connection
+    from app.main import app
+
+    csv_path = tmp_path / "split_path_a.csv"
+    csv_path.write_text(
+        "id,source,s0,s1,label\n"
+        "A1,BKG_Cs137_6000V,1.0,2.0,0\n"
+        "A2,SIG_Co60_5500V,,4.0,1\n"
+        "A3,CALIB_Na22_7000V,5.0,6.0,0\n",
+        encoding="utf-8",
+    )
+
+    splits = [
+        {
+            "source_col": "source",
+            "delimiter": "_",
+            "targets": [
+                {"name": "type"},
+                {"name": "isotope"},
+                {"name": "voltage", "strip_suffix": "V"},
+            ],
+            "keep_source": True,
+            "export_only": True,
+        }
+    ]
+
+    client = TestClient(app)
+    reg_resp = client.post(
+        "/api/data/register",
+        data={
+            "project_id": "test-proj-split-a",
+            "name": "PathA Split",
+            "file_path": str(csv_path),
+            "delimiter": ",",
+            "has_header": "true",
+            "label_col": "label",
+            "missing_strategy": "drop",
+            "column_splits": json.dumps(splits),
+        },
+    )
+    assert reg_resp.status_code == 200
+    reg_body = reg_resp.json()
+    ds_id = reg_body["id"]
+
+    assert reg_body["row_count"] == 2
+    assert reg_body["col_count"] == 2  # s0, s1 only; NOT source/type/isotope/voltage
+    assert DataManager.get_export_only_columns(ds_id) == ["type", "isotope", "voltage"]
+
+    # Create a derived child dataset pointing to ds_id via original_dataset_id
+    child_id = str(uuid.uuid4())
+    child_npz = tmp_path / f"{child_id}.npz"
+    np.savez_compressed(str(child_npz), data=np.array([[10.0, 20.0], [50.0, 60.0]], dtype=np.float32))
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO datasets (id, project_id, name, file_path, file_format, row_count, col_count, has_header, label_col, created_at, metadata_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                child_id,
+                "test-proj-split-a",
+                "Child Derived",
+                str(child_npz),
+                "npz",
+                2,
+                2,
+                1,
+                "label",
+                now,
+                json.dumps({"original_dataset_id": ds_id}),
+            ),
+        )
+        conn.commit()
+
+    # Lineage walk resolves parent's export_only columns
+    assert DataManager.get_export_only_columns(child_id) == ["type", "isotope", "voltage"]
+
+    # resolve_export_columns reads from feature_npz_path first and fills missing from parent dataset
+    feat_npz = tmp_path / "feat.npz"
+    np.savez_compressed(
+        str(feat_npz),
+        extra_columns_json=np.array(json.dumps({"type": ["BKG_OVERRIDE", "CALIB_OVERRIDE"]})),
+    )
+    cols_out, dict_out = DataManager.resolve_export_columns(
+        dataset_id=child_id,
+        requested_extra_cols=["source"],
+        expected_count=2,
+        feature_npz_path=feat_npz,
+    )
+    assert cols_out == ["type", "isotope", "voltage", "source"]
+    assert dict_out["type"] == ["BKG_OVERRIDE", "CALIB_OVERRIDE"]
+    assert dict_out["isotope"] == ["Cs137", "Na22"]
+    assert dict_out["voltage"] == ["6000", "7000"]
+    assert dict_out["source"] == ["BKG_Cs137_6000V", "CALIB_Na22_7000V"]
+
+    # Direct CSV export on Path A dataset
+    csv_resp = client.get(f"/api/data/{ds_id}/export_csv")
+    assert csv_resp.status_code == 200
+    rows = list(_csv.reader(io.StringIO(csv_resp.text)))
+    assert rows[0] == ["input_id", "type", "isotope", "voltage", "s0", "s1", "label"]
+    assert rows[1][:4] == ["A1", "BKG", "Cs137", "6000"]
+    assert rows[2][:4] == ["A3", "CALIB", "Na22", "7000"]
+
 
 
 
