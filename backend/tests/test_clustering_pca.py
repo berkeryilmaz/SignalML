@@ -1320,6 +1320,67 @@ def test_clustering_on_processed_dataset_and_features_preserves_sample_ids_and_e
     assert df_idec["Source"].tolist() == ["sensor_A", "sensor_B", "sensor_A", "sensor_C", "sensor_B", "sensor_C"]
 
 
+def test_silhouette_exclude_vs_include_noise(tmp_path):
+    """
+    Verifies exclude_noise_silhouette toggle for DBSCAN runs containing noise (-1):
+    - Default (exclude_noise_silhouette=True) excludes -1 samples from silhouette_score.
+    - exclude_noise_silhouette=False includes -1 samples as a label in silhouette_score.
+    - Both silhouette_score_excl_noise and silhouette_score_incl_noise are returned in metrics.
+    """
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+
+    np.random.seed(42)
+    c1 = np.random.normal(loc=-5.0, scale=0.1, size=(12, 4))
+    c2 = np.random.normal(loc=5.0, scale=0.1, size=(12, 4))
+    outliers = np.array([
+        [0.0, 20.0, -20.0, 0.0],
+        [20.0, -20.0, 0.0, 20.0],
+        [-20.0, 0.0, 20.0, -20.0],
+    ])
+    X = np.vstack([c1, c2, outliers]).astype(np.float32)
+
+    csv_path = tmp_path / "dbscan_noise_sil.csv"
+    pd.DataFrame(X).to_csv(csv_path, header=False, index=False)
+    ds = DataManager.register_dataset(proj_id, "DBSCAN Noise Silhouette", csv_path)
+
+    res_excl = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds["id"],
+        algorithm="dbscan",
+        eps=0.5,
+        min_samples=3,
+        standardize=False,
+        exclude_noise_silhouette=True,
+    )
+    assert_no_nans_or_infs(res_excl)
+    assert -1 in res_excl["cluster_distribution"]
+    assert res_excl["metrics"]["silhouette_score_excl_noise"] is not None
+    assert res_excl["metrics"]["silhouette_score_incl_noise"] is not None
+    assert res_excl["metrics"]["silhouette_score"] == res_excl["metrics"]["silhouette_score_excl_noise"]
+    assert res_excl["metrics"]["silhouette_score_excl_noise"] != res_excl["metrics"]["silhouette_score_incl_noise"]
+
+    res_incl = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds["id"],
+        algorithm="dbscan",
+        eps=0.5,
+        min_samples=3,
+        standardize=False,
+        exclude_noise_silhouette=False,
+    )
+    assert_no_nans_or_infs(res_incl)
+    assert res_incl["metrics"]["silhouette_score"] == res_incl["metrics"]["silhouette_score_incl_noise"]
+    assert res_incl["metrics"]["silhouette_score_excl_noise"] == res_excl["metrics"]["silhouette_score_excl_noise"]
+
+    detail_incl = ClusteringService.get_clustering_detail(res_incl["clustering_id"])
+    assert detail_incl["params"]["exclude_noise_silhouette"] is False
+    assert detail_incl["metrics"]["silhouette_score"] == res_incl["metrics"]["silhouette_score_incl_noise"]
+
+
+
 
 
 

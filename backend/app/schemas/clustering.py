@@ -52,3 +52,6 @@ class ClusteringRequest(BaseModel):
     
     # Ground Truth Control
     include_ground_truth: bool = Field(default=True)
+
+    # Metrics Control
+    exclude_noise_silhouette: bool = Field(default=True)

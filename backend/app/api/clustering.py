@@ -48,6 +48,7 @@ def run_clustering(payload: ClusteringRequest):
             random_state=payload.random_state,
             compute_pca=payload.compute_pca,
             include_ground_truth=payload.include_ground_truth,
+            exclude_noise_silhouette=payload.exclude_noise_silhouette,
             model_id=payload.model_id,
             epochs=payload.epochs,
             pretrain_epochs=payload.pretrain_epochs,
