@@ -1,9 +1,9 @@
 import os
-import shutil
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
 from app.core.config import DATA_DIR, STORAGE_DIR, MAX_UPLOAD_SIZE, ALLOWED_DATA_EXTENSIONS, resolve_storage_path
+from app.core.security import resolve_safe_path, SecurityError
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
 from app.schemas.data import DatasetCreateConfig, DatasetPreview, DataFolderItem, RawPreviewRequest, DatasetUpdateConfig
@@ -29,26 +29,58 @@ async def upload_file(
     """
     Uploads a data file or ZIP archive.
     If ZIP, extracts safely with zip-slip and zip-bomb protection.
+    Enforces filename sanitization and MAX_UPLOAD_SIZE limit.
     """
-    temp_dir = STORAGE_DIR / "temp" / project_id
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    temp_path = temp_dir / file.filename
+    safe_project_id = Path(project_id).name
+    if not safe_project_id or safe_project_id in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid project_id")
 
-    # Save uploaded file
+    safe_filename = Path(file.filename or "").name
+    if not safe_filename or safe_filename in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    temp_root = STORAGE_DIR / "temp"
+    temp_root.mkdir(parents=True, exist_ok=True)
+    try:
+        temp_dir = resolve_safe_path(temp_root, safe_project_id)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = resolve_safe_path(temp_dir, safe_filename)
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # Stream uploaded file with MAX_UPLOAD_SIZE enforcement
+    total_bytes = 0
+    chunk_size = 1024 * 1024
     try:
         with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_UPLOAD_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds maximum upload size of {MAX_UPLOAD_SIZE // (1024 * 1024)} MB"
+                    )
+                buffer.write(chunk)
+    except HTTPException:
+        if temp_path.exists():
+            os.remove(temp_path)
+        raise
     except Exception as e:
+        if temp_path.exists():
+            os.remove(temp_path)
         raise HTTPException(status_code=500, detail=f"Failed to save file: {str(e)}")
 
-    ext = Path(file.filename).suffix.lower()
+    ext = Path(safe_filename).suffix.lower()
 
     if ext == ".zip":
         try:
-            extracted_files = DataManager.handle_zip_upload(temp_path, project_id)
+            extracted_files = DataManager.handle_zip_upload(temp_path, safe_project_id)
             return {
                 "type": "zip",
-                "filename": file.filename,
+                "filename": safe_filename,
                 "extracted_count": len(extracted_files),
                 "files": extracted_files
             }
@@ -64,7 +96,7 @@ async def upload_file(
 
         return {
             "type": "file",
-            "filename": file.filename,
+            "filename": safe_filename,
             "temp_path": str(temp_path),
             "analysis": analysis
         }
@@ -120,6 +152,8 @@ def register_dataset(
     Supports excluding columns (e.g. ID, timestamp), specifying label columns, missing value strategy,
     train/val split config, and multi-modal schema config.
     """
+    if not file_path or not file_path.strip():
+        raise HTTPException(status_code=400, detail="file_path is required")
     src = resolve_storage_path(file_path) or Path(file_path)
     if not src.exists():
         # Check in DATA_DIR

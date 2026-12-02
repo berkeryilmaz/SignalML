@@ -17,7 +17,7 @@ class DatasetCreateConfig(BaseModel):
 
 class ColumnSchemaItem(BaseModel):
     name: str
-    inferred_type: str = "numeric"  # numeric | sequence
+    inferred_type: str = "numeric"  # numeric | categorical | sequence
     inferred_role: str = "input"    # id | input | output | ignore
     unique_count: int = 0
     sample_values: List[Any] = []
@@ -61,6 +61,12 @@ class DatasetPreview(BaseModel):
     max_rows: int = 10
     preview_labels: Optional[List[Any]] = None
     excluded_columns: Optional[List[str]] = None
+    missing_strategy: Optional[str] = "zero"
+    seq_shape: Optional[List[int]] = None
+    tabular_shape: Optional[List[int]] = None
+    task_type: Optional[str] = None
+    has_labels: Optional[bool] = None
+    schema_config: Optional[Dict[str, Any]] = None
     sample_waveforms: Optional[List[Dict[str, Any]]] = None
 
 

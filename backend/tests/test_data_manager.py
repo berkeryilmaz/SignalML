@@ -621,5 +621,372 @@ def test_raw_signal_preservation_without_scaling(tmp_path):
     assert np.isclose(data[1, 0], -50.2)
 
 
+def test_headerless_csv_raw_preview_exclusion_and_schema_registration(tmp_path):
+    """
+    Verifies headerless CSV (has_header=False) consistency across preview_raw_file and register_dataset:
+    - preview_raw_file excludes integer-indexed string columns (e.g. '0') cleanly.
+    - register_dataset with schema_config resolves both '0' and 'sample_0' aliases for
+      columns, exclude_cols, and sequence_groups.
+    """
+    csv_file = tmp_path / "headerless_multimodal.csv"
+    rows = [
+        [1001, 10.0, 20.0, 30.0, 0],
+        [1002, 11.0, 21.0, 31.0, 1],
+        [1003, 12.0, 22.0, 32.0, 0],
+        [1004, 13.0, 23.0, 33.0, 1],
+    ]
+    pd.DataFrame(rows).to_csv(csv_file, header=False, index=False)
+
+    # 1. Raw preview with exclusion of column "0" (integer column index as string)
+    raw_prev = DataManager.preview_raw_file(
+        csv_file,
+        has_header=False,
+        exclude_cols=["0"],
+        label_col="4",
+    )
+    assert raw_prev["all_columns"] == ["0", "1", "2", "3", "4"]
+    assert raw_prev["active_columns"] == ["1", "2", "3"]
+    assert raw_prev["total_cols"] == 3
+    assert len(raw_prev["preview_rows"]) == 4
+    assert len(raw_prev["preview_rows"][0]) == 3
+    assert raw_prev["preview_rows"][0] == [10.0, 20.0, 30.0]
+
+    # 2. Register with schema_config using numeric string column keys ("0", "1", ..., "4")
+    schema_config = {
+        "columns": {
+            "0": {"role": "id", "type": "categorical"},
+            "1": {"role": "input", "type": "sequence"},
+            "2": {"role": "input", "type": "sequence"},
+            "3": {"role": "input", "type": "sequence"},
+            "4": {"role": "output", "type": "categorical"},
+        },
+        "sequence_groups": [
+            {"name": "channel_indexed", "columns": ["1", "2", "3"], "normalization": "none"}
+        ],
+        "sequence_normalization": "none",
+    }
+    res = DataManager.register_dataset(
+        project_id="test-proj-headerless",
+        name="Headerless Schema Dataset",
+        source_path=csv_file,
+        has_header=False,
+        exclude_cols=["0"],
+        schema_config=schema_config,
+    )
+    assert res["row_count"] == 4
+    assert res["col_count"] == 3
+    tensors = DataManager.load_dataset_tensors(res["id"])
+    assert tensors["X_seq"].shape == (4, 3, 1)
+    assert np.allclose(tensors["X_seq"][0, :, 0], [10.0, 20.0, 30.0])
+    assert tensors["sample_ids"].tolist() == ["1001", "1002", "1003", "1004"]
+    assert tensors["y"].tolist() == [0, 1, 0, 1]
+
+    # 3. Also verify "sample_0" style aliases resolve cleanly
+    schema_config_sample = {
+        "columns": {
+            "sample_0": {"role": "ignore", "type": "numeric"},
+            "sample_1": {"role": "input", "type": "sequence"},
+            "sample_2": {"role": "input", "type": "sequence"},
+            "sample_3": {"role": "input", "type": "sequence"},
+            "sample_4": {"role": "output", "type": "categorical"},
+        },
+        "sequence_groups": [
+            {"name": "channel_sample", "columns": ["sample_1", "sample_2", "sample_3"], "normalization": "none"}
+        ],
+        "sequence_normalization": "none",
+    }
+    res2 = DataManager.register_dataset(
+        project_id="test-proj-headerless",
+        name="Headerless Sample Alias Dataset",
+        source_path=csv_file,
+        has_header=False,
+        schema_config=schema_config_sample,
+    )
+    tensors2 = DataManager.load_dataset_tensors(res2["id"])
+    assert tensors2["X_seq"].shape == (4, 3, 1)
+    assert np.allclose(tensors2["X_seq"][1, :, 0], [11.0, 21.0, 31.0])
+
+
+def test_missing_strategy_mean_and_ffill_with_schema_config(tmp_path):
+    """
+    Verifies missing_strategy='mean' and 'ffill' in schema_config registration path
+    for both tabular and sequence blocks.
+    """
+    csv_file = tmp_path / "missing_mean_ffill.csv"
+    df = pd.DataFrame({
+        "tab": [10.0, np.nan, 30.0, 40.0],
+        "s0": [1.0, np.nan, 5.0, 7.0],
+        "s1": [2.0, 4.0, np.nan, 8.0],
+        "s2": [np.nan, 6.0, 12.0, np.nan],
+    })
+    df.to_csv(csv_file, index=False)
+
+    schema_config = {
+        "columns": {
+            "tab": {"role": "input", "type": "numeric", "scaler": "none"},
+            "s0": {"role": "input", "type": "sequence"},
+            "s1": {"role": "input", "type": "sequence"},
+            "s2": {"role": "input", "type": "sequence"},
+        },
+        "sequence_groups": [
+            {"name": "channel_s", "columns": ["s0", "s1", "s2"], "normalization": "none"}
+        ],
+        "sequence_normalization": "none",
+        "default_numeric_scaler": "none",
+    }
+
+    # 1. Mean imputation
+    res_mean = DataManager.register_dataset(
+        project_id="test-proj-impute",
+        name="Mean Imputed",
+        source_path=csv_file,
+        has_header=True,
+        missing_strategy="mean",
+        schema_config=schema_config,
+    )
+    t_mean = DataManager.load_dataset_tensors(res_mean["id"])
+    # tab mean = (10+30+40)/3 = 26.6667
+    assert np.isclose(t_mean["X_tabular"][1, 0], 80.0 / 3.0, atol=1e-4)
+    # s0 mean = (1+5+7)/3 = 13/3, s1 mean = (2+4+8)/3 = 14/3, s2 mean = (6+12)/2 = 9.0
+    assert np.isclose(t_mean["X_seq"][1, 0, 0], 13.0 / 3.0, atol=1e-4)
+    assert np.isclose(t_mean["X_seq"][2, 1, 0], 14.0 / 3.0, atol=1e-4)
+    assert np.isclose(t_mean["X_seq"][0, 2, 0], 9.0, atol=1e-4)
+    assert np.isclose(t_mean["X_seq"][3, 2, 0], 9.0, atol=1e-4)
+
+    # 2. Forward fill (+ backfill for leading NaNs)
+    res_ffill = DataManager.register_dataset(
+        project_id="test-proj-impute",
+        name="FFill Imputed",
+        source_path=csv_file,
+        has_header=True,
+        missing_strategy="ffill",
+        schema_config=schema_config,
+    )
+    t_ffill = DataManager.load_dataset_tensors(res_ffill["id"])
+    # tab: [10, NaN, 30, 40] -> [10, 10, 30, 40]
+    assert np.isclose(t_ffill["X_tabular"][1, 0], 10.0)
+    # s0: [1, NaN, 5, 7] -> [1, 1, 5, 7]
+    assert np.isclose(t_ffill["X_seq"][1, 0, 0], 1.0)
+    # s1: [2, 4, NaN, 8] -> [2, 4, 4, 8]
+    assert np.isclose(t_ffill["X_seq"][2, 1, 0], 4.0)
+    # s2: [NaN, 6, 12, NaN] -> bfill leading -> 6.0, ffill trailing -> 12.0
+    assert np.isclose(t_ffill["X_seq"][0, 2, 0], 6.0)
+    assert np.isclose(t_ffill["X_seq"][3, 2, 0], 12.0)
+
+
+def test_json_and_jsonl_and_bin_preview_and_registration(tmp_path):
+    """
+    Verifies .json, .jsonl, and .bin raw preview and dataset registration.
+    """
+    # 1. JSON file
+    json_file = tmp_path / "signals.json"
+    records = [
+        {"id": "J1", "s0": 1.0, "s1": 2.0, "s2": 3.0, "label": 0},
+        {"id": "J2", "s0": 4.0, "s1": 5.0, "s2": 6.0, "label": 1},
+        {"id": "J3", "s0": 7.0, "s1": 8.0, "s2": 9.0, "label": 0},
+    ]
+    json_file.write_text(json.dumps(records), encoding="utf-8")
+
+    raw_prev = DataManager.preview_raw_file(json_file, has_header=False)
+    assert raw_prev["total_rows"] == 3
+    assert raw_prev["all_columns"] == ["id", "s0", "s1", "s2", "label"]
+
+    schema_config = {
+        "columns": {
+            "id": {"role": "id", "type": "categorical"},
+            "s0": {"role": "input", "type": "sequence"},
+            "s1": {"role": "input", "type": "sequence"},
+            "s2": {"role": "input", "type": "sequence"},
+            "label": {"role": "output", "type": "categorical"},
+        },
+        "sequence_groups": [{"name": "channel_s", "columns": ["s0", "s1", "s2"], "normalization": "none"}],
+        "sequence_normalization": "none",
+    }
+    res_json = DataManager.register_dataset(
+        project_id="test-proj-json",
+        name="JSON Signals",
+        source_path=json_file,
+        has_header=False,
+        schema_config=schema_config,
+    )
+    assert res_json["row_count"] == 3
+    assert res_json["col_count"] == 3
+    t_json = DataManager.load_dataset_tensors(res_json["id"])
+    assert t_json["sample_ids"].tolist() == ["J1", "J2", "J3"]
+    assert np.allclose(t_json["X_seq"][1, :, 0], [4.0, 5.0, 6.0])
+
+    # 2. JSONL file
+    jsonl_file = tmp_path / "signals.jsonl"
+    jsonl_file.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    raw_jsonl = DataManager.preview_raw_file(jsonl_file)
+    assert raw_jsonl["total_rows"] == 3
+
+    # 3. Valid float32 .bin and invalid-length .bin
+    bin_file = tmp_path / "signal.bin"
+    arr = np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float32)
+    arr.tofile(bin_file)
+    raw_bin = DataManager.preview_raw_file(bin_file)
+    assert raw_bin["total_rows"] == 1
+    assert raw_bin["total_cols"] == 4
+    assert np.allclose(raw_bin["preview_rows"][0], [1.5, 2.5, 3.5, 4.5])
+
+    bad_bin = tmp_path / "bad.bin"
+    bad_bin.write_bytes(b"abc")  # 3 bytes, not divisible by 4
+    with pytest.raises(ValueError, match="divisible by 4"):
+        DataManager.preview_raw_file(bad_bin)
+
+
+def test_get_preview_column_alignment_matches_preview_rows_width(tmp_path):
+    """
+    Verifies DataManager.get_preview() aligns columns strictly to data.shape[1]
+    even when metadata stores pre-drop raw columns (with id/extra/output columns).
+    """
+    csv_file = tmp_path / "pre_drop_alignment.csv"
+    df = pd.DataFrame({
+        "patient_id": ["P1", "P2", "P3"],
+        "meta_note": ["A", "B", "C"],
+        "s0": [1.0, 2.0, 3.0],
+        "s1": [4.0, 5.0, 6.0],
+        "s2": [7.0, 8.0, 9.0],
+        "target": [0, 1, 0],
+    })
+    df.to_csv(csv_file, index=False)
+
+    schema_config = {
+        "columns": {
+            "patient_id": {"role": "id", "type": "categorical"},
+            "meta_note": {"role": "ignore", "type": "categorical"},
+            "s0": {"role": "input", "type": "sequence"},
+            "s1": {"role": "input", "type": "sequence"},
+            "s2": {"role": "input", "type": "sequence"},
+            "target": {"role": "output", "type": "categorical"},
+        },
+        "sequence_groups": [{"name": "channel_s", "columns": ["s0", "s1", "s2"], "normalization": "none"}],
+        "sequence_normalization": "none",
+    }
+    res = DataManager.register_dataset(
+        project_id="test-proj-align",
+        name="Column Alignment Test",
+        source_path=csv_file,
+        has_header=True,
+        schema_config=schema_config,
+    )
+
+    preview = DataManager.get_preview(res["id"], max_rows=3)
+    assert preview["col_count"] == 3
+    assert len(preview["columns"]) == 3
+    assert preview["columns"] == ["s0", "s1", "s2"]
+    for row in preview["preview_rows"]:
+        assert len(row) == len(preview["columns"])
+
+    # Also test fallback when metadata["columns"] has arbitrary mismatched length without sequence_groups
+    DataManager.update_dataset(
+        res["id"],
+        metadata={"columns": ["raw_a", "raw_b", "raw_c", "raw_d", "raw_e"], "has_sequence": False, "pipeline_state": {}},
+    )
+    preview_fallback = DataManager.get_preview(res["id"], max_rows=3)
+    assert len(preview_fallback["columns"]) == len(preview_fallback["preview_rows"][0]) == 3
+    assert preview_fallback["columns"] == ["col_0", "col_1", "col_2"]
+
+
+def test_resolve_sequence_columns_digits_in_prefix():
+    """
+    Verifies range regex in resolve_sequence_columns supports digits inside the prefix (e.g. ch1_0-ch1_15).
+    """
+    cols = ["id"] + [f"ch1_{i}" for i in range(16)] + [f"ch2_{i}" for i in range(16)] + ["label"]
+    res1 = DataManager.resolve_sequence_columns(cols, "ch1_0-ch1_15")
+    assert res1 == [f"ch1_{i}" for i in range(16)]
+
+    res2 = DataManager.resolve_sequence_columns(cols, "ch2_4-ch2_7")
+    assert res2 == [f"ch2_{i}" for i in range(4, 8)]
+
+    res_multi = DataManager.resolve_sequence_columns(cols, "ch1_0-ch1_2, ch2_0-ch2_2")
+    assert res_multi == ["ch1_0", "ch1_1", "ch1_2", "ch2_0", "ch2_1", "ch2_2"]
+
+
+def test_comma_decimal_does_not_corrupt_nan_values(tmp_path):
+    """
+    Verifies preview_raw_file preserves NaNs (does not stringify NaN to 'nan')
+    while converting valid numeric comma-decimal entries like '1,25'.
+    """
+    csv_file = tmp_path / "comma_nan.csv"
+    csv_file.write_text("cat;val\nA;1,25\n;2,50\nB;\n", encoding="utf-8")
+
+    prev = DataManager.preview_raw_file(csv_file, delimiter=";", has_header=True)
+    assert prev["preview_rows"][0] == ["A", "1.25"]
+    assert prev["preview_rows"][1] == [None, "2.50"]
+    assert prev["preview_rows"][2] == ["B", None]
+    schema_map = {c["name"]: c for c in prev["column_schema"]}
+    assert schema_map["cat"]["unique_count"] == 2
+    assert "nan" not in [str(v).lower() for v in schema_map["cat"]["sample_values"]]
+    assert schema_map["val"]["inferred_type"] == "numeric"
+
+
+def test_upload_sanitizes_filename_and_enforces_max_size(tmp_path, monkeypatch):
+    """
+    Verifies /api/data/upload sanitizes path traversal filenames and enforces MAX_UPLOAD_SIZE.
+    """
+    from fastapi.testclient import TestClient
+    from app.main import app
+    import app.api.data as data_api
+
+    client = TestClient(app)
+
+    # 1. Path traversal filename gets sanitized to basename
+    res = client.post(
+        "/api/data/upload",
+        data={"project_id": "test-proj-upload"},
+        files={"file": ("../../evil/../../signals.csv", b"1,2,3\n4,5,6\n", "text/csv")},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["filename"] == "signals.csv"
+    assert Path(body["temp_path"]).name == "signals.csv"
+
+    # 2. Enforce MAX_UPLOAD_SIZE
+    monkeypatch.setattr(data_api, "MAX_UPLOAD_SIZE", 10)
+    res_big = client.post(
+        "/api/data/upload",
+        data={"project_id": "test-proj-upload"},
+        files={"file": ("too_big.csv", b"01234567890123456789", "text/csv")},
+    )
+    assert res_big.status_code == 413
+    assert "exceeds maximum upload size" in res_big.json()["detail"].lower()
+
+
+def test_data_manager_template_cleanup_and_controls():
+    """
+    Verifies Data Manager HTML decluttering and bugfix markup rendered cleanly.
+    """
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+    res = client.get("/data-manager")
+    assert res.status_code == 200
+    html = res.text
+
+    # Removed clutter & dead elements
+    assert "SignalML Workflow Guide" not in html
+    assert "reg-auto-cnn-btn" not in html
+    assert "Preview &amp; Filter Columns" not in html
+    assert "reg-split" not in html
+    assert "useSequenceSuggestion" not in html
+    for bad_cls in ("bg-subtle", "btn-accent", "align-items-center", "py-0", "opacity-75"):
+        assert bad_cls not in html
+
+    # Expected elements & fixes
+    assert 'id="zip-extracted-list"' in html
+    assert 'id="dataset-info-bar"' in html
+    assert 'id="btn-autogroup-all-channels"' in html
+    assert 'id="rename-dataset-modal"' in html
+    assert 'id="delete-dataset-modal"' in html
+    assert 'value="&#9;"' in html
+    assert '<option value="categorical"' in html
+    assert 'id="schema-inspector-panel" class="tile mb-4 is-hidden"' in html
+    assert 'id="column-mgmt-panel" class="tile mb-4 is-hidden"' in html
+
+
+
 
 
