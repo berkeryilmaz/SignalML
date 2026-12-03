@@ -108,7 +108,6 @@
         </div>
         <div class="row" id="preview-raw-toggles">
             <button type="button" class="btn btn-secondary btn-sm text-accent" id="btn-toggle-schema-pane" aria-expanded="false" aria-controls="schema-inspector-panel">{{ icon('brain', 'icon-xs') }} <span>Schema Inspector</span></button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-columns-pane" aria-expanded="false" aria-controls="column-mgmt-panel">Filter Columns</button>
         </div>
     </div>
 
@@ -220,9 +219,13 @@
         </div>
 
         <!-- Per-Column Schema Inspector Table -->
-        <div class="row-between mb-2 gap-2">
-            <div class="text-xs text-muted">Configure column roles (Input, Target, ID Key, Excluded) and signal types (raw values preserved):</div>
-            <input type="text" id="schema-col-search" class="form-control form-control-sm max-w-sm" placeholder="Filter schema columns...">
+        <div class="row-between mb-2 flex-wrap gap-2">
+            <div class="text-xs text-muted">Configure column roles (Input, Target, ID Key, Export Only, Ignored) and signal types (raw values preserved):</div>
+            <div class="row flex-wrap gap-2">
+                <button type="button" class="btn btn-secondary btn-sm text-accent" id="btn-auto-exclude-ids">{{ icon('ban', 'icon-xs') }} <span>Auto-disable ID columns</span></button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all-cols">{{ icon('check', 'icon-xs') }} <span>Enable all</span></button>
+                <input type="text" id="schema-col-search" class="form-control form-control-sm max-w-sm" placeholder="Filter schema columns...">
+            </div>
         </div>
         <div class="table-responsive max-h-sm scroll-y" id="schema-table-wrap">
             <table class="data-table" id="schema-table">
@@ -241,28 +244,6 @@
                 </tbody>
             </table>
         </div>
-    </div>
-
-    <!-- Column Exclusion & Management Panel (Collapsed by default) -->
-    <div id="column-mgmt-panel" class="tile mb-4 is-hidden">
-        <div class="row-between mb-2 flex-wrap gap-2">
-            <div>
-                <strong class="text-sm">Column Exclusion</strong>
-                <p class="text-muted text-xs m-0">
-                    Click a column chip to toggle it. Excluded columns (such as ID, index, timestamp) will not be treated as signals.
-                </p>
-            </div>
-            <div class="cluster">
-                <button type="button" class="btn btn-secondary btn-sm text-accent" id="btn-auto-exclude-ids">{{ icon('ban', 'icon-xs') }} <span>Auto-disable ID columns</span></button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-enable-all-cols">{{ icon('check', 'icon-xs') }} <span>Enable all</span></button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-invert-cols">{{ icon('arrow-left-right', 'icon-xs') }} <span>Invert</span></button>
-            </div>
-        </div>
-        <!-- Column Chips Search & Container -->
-        <div class="mb-2">
-            <input type="text" id="col-search-input" class="form-control form-control-sm max-w-sm" placeholder="Search columns...">
-        </div>
-        <div id="column-chips-container" class="cluster max-h-xs scroll-y py-1"></div>
     </div>
 
     <!-- Data Browsing & Pagination Bar -->
@@ -606,8 +587,7 @@
         sequenceGroups: [],
         sequenceStackMode: "multichannel",
         columnSplits: [],
-        showAllSchemaCols: false,
-        showAllChipCols: false
+        showAllSchemaCols: false
     };
 
     function setPaneOpen(panelId, btnId, isOpen) {
@@ -633,14 +613,7 @@
         setPaneOpen("schema-inspector-panel", "btn-toggle-schema-pane", p.classList.contains("is-hidden"));
     }
 
-    function toggleColumnPanel() {
-        const p = document.getElementById("column-mgmt-panel");
-        if (!p) return;
-        setPaneOpen("column-mgmt-panel", "btn-toggle-columns-pane", p.classList.contains("is-hidden"));
-    }
-
     document.getElementById("btn-toggle-schema-pane").addEventListener("click", toggleSchemaPanel);
-    document.getElementById("btn-toggle-columns-pane").addEventListener("click", toggleColumnPanel);
 
     function renderSchemaInspector(filterText = "") {
         const tbody = document.getElementById("schema-tbody");
@@ -842,7 +815,6 @@
         const searchVal = document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "";
         renderSchemaInspector(searchVal);
         renderSequenceSuggestions();
-        renderColumnChips(document.getElementById("col-search-input") ? document.getElementById("col-search-input").value : "");
 
         if (needsPreviewRefresh && previewState.mode === "raw") {
             triggerRawPreview();
@@ -975,7 +947,6 @@
         });
         if (excludedChanged) {
             syncExclusionDisplays();
-            renderColumnChips(document.getElementById("col-search-input") ? document.getElementById("col-search-input").value : "");
         }
     }
 
@@ -1158,7 +1129,6 @@
                 }
             });
             syncExclusionDisplays();
-            renderColumnChips(document.getElementById("col-search-input") ? document.getElementById("col-search-input").value : "");
             SignalML.toast(`Added channel ${SignalML.escapeHtml(chName)} (${target.columns.length} cols)`, "success");
         }
 
@@ -1682,7 +1652,6 @@
         const missingEl = document.getElementById("reg-missing");
         const seqPatternEl = document.getElementById("seq-pattern-input");
         const schemaSearchEl = document.getElementById("schema-col-search");
-        const chipSearchEl = document.getElementById("col-search-input");
         const rowJumpEl = document.getElementById("row-jump-input");
 
         const isTsv = String(name || "").toLowerCase().endsWith(".tsv");
@@ -1693,7 +1662,6 @@
         missingEl.value = "zero";
         if (seqPatternEl) seqPatternEl.value = "";
         if (schemaSearchEl) schemaSearchEl.value = "";
-        if (chipSearchEl) chipSearchEl.value = "";
         if (rowJumpEl) rowJumpEl.value = "";
 
         if (analysis) {
@@ -1728,13 +1696,11 @@
         previewState.selectedRowIdx = 0;
         previewState.pendingRowIdx = 0;
         previewState.showAllSchemaCols = false;
-        previewState.showAllChipCols = false;
 
         syncExclusionDisplays();
         renderActiveSplitsBar();
         toggleSplitBuilder(false);
         setPaneOpen("schema-inspector-panel", "btn-toggle-schema-pane", false);
-        setPaneOpen("column-mgmt-panel", "btn-toggle-columns-pane", false);
 
         triggerRawPreview({ scrollIntoView: true });
     }
@@ -1850,7 +1816,6 @@
                 previewState.suggestedSequenceGroups = data.suggested_sequence_groups || [];
                 previewState.sequenceGroups = [];
                 previewState.showAllSchemaCols = false;
-                previewState.showAllChipCols = false;
                 (previewState.columnSchema || []).forEach(c => {
                     if (c.inferred_role === "export_only") {
                         previewState.excludedColumns.add(c.name);
@@ -1953,7 +1918,6 @@
         if (isDatasetMode) {
             if (togglesRow) togglesRow.classList.add("is-hidden");
             setPaneOpen("schema-inspector-panel", "btn-toggle-schema-pane", false);
-            setPaneOpen("column-mgmt-panel", "btn-toggle-columns-pane", false);
             if (datasetInfoBar) {
                 let shapeStr = `(${totalR}, ${totalC})`;
                 if (Array.isArray(data.seq_shape) && data.seq_shape.length > 0) {
@@ -2029,7 +1993,6 @@
             renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
             renderSequenceSuggestions();
             updateOutputTaskBadge();
-            renderColumnChips(document.getElementById("col-search-input") ? document.getElementById("col-search-input").value : "");
         }
 
         updatePaginationUI();
@@ -2050,72 +2013,6 @@
         }
     }
 
-    function renderColumnChips(filterText = "") {
-        const container = document.getElementById("column-chips-container");
-        if (!container) return;
-
-        const ft = filterText.toLowerCase().trim();
-        const colsToRender = previewState.allColumns.filter(c => !ft || String(c).toLowerCase().includes(ft));
-
-        if (colsToRender.length === 0) {
-            container.innerHTML = `<span class="text-muted text-xs">No matching columns found.</span>`;
-            return;
-        }
-
-        const isCapped = !previewState.showAllChipCols && colsToRender.length > WIDE_COL_RENDER_CAP;
-        const visibleCols = isCapped ? colsToRender.slice(0, WIDE_COL_RENDER_CAP) : colsToRender;
-
-        let html = visibleCols.map(c => {
-            const cStr = String(c);
-            const escapedCol = SignalML.escapeHtml(cStr);
-            const isEx = previewState.excludedColumns.has(cStr);
-            const isSuggestedId = previewState.suggestedIdCols.includes(cStr);
-            const btnClass = isEx
-                ? "btn btn-danger btn-xs"
-                : (isSuggestedId ? "btn btn-secondary btn-xs text-warning" : "btn btn-secondary btn-xs");
-            return `
-                <button type="button" class="${btnClass}" data-chip-col="${escapedCol}">
-                    ${SignalML.icon(isEx ? 'x' : 'check', 'icon-xs')}
-                    <strong class="mono">${escapedCol}</strong>
-                    ${isSuggestedId ? '<span class="text-xs text-muted">[ID]</span>' : ''}
-                </button>
-            `;
-        }).join("");
-
-        if (colsToRender.length > WIDE_COL_RENDER_CAP) {
-            if (isCapped) {
-                html += `
-                    <span class="text-xs text-muted ml-1">Showing ${WIDE_COL_RENDER_CAP} of ${colsToRender.length}</span>
-                    <button type="button" class="btn btn-secondary btn-xs" data-chips-toggle-cap="expand">Show all ${colsToRender.length}</button>
-                `;
-            } else {
-                html += `
-                    <button type="button" class="btn btn-secondary btn-xs ml-1" data-chips-toggle-cap="collapse">Collapse to ${WIDE_COL_RENDER_CAP}</button>
-                `;
-            }
-        }
-
-        container.innerHTML = html;
-    }
-
-    document.getElementById("column-chips-container").addEventListener("click", (e) => {
-        const capBtn = e.target.closest("button[data-chips-toggle-cap]");
-        if (capBtn) {
-            previewState.showAllChipCols = capBtn.dataset.chipsToggleCap === "expand";
-            const searchEl = document.getElementById("col-search-input");
-            renderColumnChips(searchEl ? searchEl.value : "");
-            return;
-        }
-        const chipBtn = e.target.closest("button[data-chip-col]");
-        if (chipBtn) {
-            toggleColumn(chipBtn.dataset.chipCol);
-        }
-    });
-
-    document.getElementById("col-search-input").addEventListener("input", (e) => {
-        renderColumnChips(e.target.value);
-    });
-
     function syncSchemaRolesFromExcludedColumns() {
         const labelVal = document.getElementById("reg-label") ? document.getElementById("reg-label").value.trim() : "";
         let labelCleared = false;
@@ -2126,9 +2023,11 @@
                 }
                 if (col.inferred_role !== "id" && col.inferred_role !== "ignore" && col.inferred_role !== "export_only") {
                     col.inferred_role = "ignore";
+                    col._userSetRole = true;
                 }
             } else if (col.inferred_role === "ignore" || col.inferred_role === "id" || col.inferred_role === "export_only") {
                 col.inferred_role = "input";
+                col._userSetRole = true;
             }
         });
         if (labelCleared && labelVal && previewState.excludedColumns.has(labelVal)) {
@@ -2137,37 +2036,18 @@
         removeColumnsFromSequenceGroups(previewState.excludedColumns);
     }
 
-    function toggleColumn(colName) {
-        const cStr = String(colName);
-        if (previewState.excludedColumns.has(cStr)) {
-            previewState.excludedColumns.delete(cStr);
-        } else {
-            previewState.excludedColumns.add(cStr);
-        }
-        syncSchemaRolesFromExcludedColumns();
-        syncExclusionDisplays();
-        renderColumnChips(document.getElementById("col-search-input").value);
-        renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
-        renderSequenceSuggestions();
-        updateOutputTaskBadge();
-
-        if (previewState.mode === "raw") {
-            triggerRawPreview();
-        } else {
-            renderTable();
-        }
-    }
-
     function autoExcludeIdColumns() {
         let count = 0;
+        const suggestedIds = new Set(previewState.suggestedIdCols || []);
         for (const c of previewState.allColumns) {
             const cStr = String(c);
             const low = cStr.toLowerCase().trim();
-            if (low === "id" || low === "_id" || low === "index" || low === "idx" || low === "uid" || low.includes("id_") || low.includes("_id") || low.includes("timestamp")) {
+            if (suggestedIds.has(cStr) || low === "id" || low === "_id" || low === "index" || low === "idx" || low === "uid" || low.includes("id_") || low.includes("_id") || low.includes("timestamp")) {
                 previewState.excludedColumns.add(cStr);
                 const schemaItem = (previewState.columnSchema || []).find(item => item.name === cStr);
                 if (schemaItem && schemaItem.inferred_role !== "id") {
                     schemaItem.inferred_role = "id";
+                    schemaItem._userSetRole = true;
                 }
                 count++;
             }
@@ -2175,7 +2055,6 @@
         syncSchemaRolesFromExcludedColumns();
         SignalML.toast(`Auto-disabled ${count} ID/index column(s)`, "info");
         syncExclusionDisplays();
-        renderColumnChips(document.getElementById("col-search-input").value);
         renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
         renderSequenceSuggestions();
         updateOutputTaskBadge();
@@ -2186,25 +2065,6 @@
         previewState.excludedColumns.clear();
         syncSchemaRolesFromExcludedColumns();
         syncExclusionDisplays();
-        renderColumnChips(document.getElementById("col-search-input").value);
-        renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
-        renderSequenceSuggestions();
-        updateOutputTaskBadge();
-        if (previewState.mode === "raw") triggerRawPreview(); else renderTable();
-    }
-
-    function invertColumnSelection() {
-        for (const c of previewState.allColumns) {
-            const cStr = String(c);
-            if (previewState.excludedColumns.has(cStr)) {
-                previewState.excludedColumns.delete(cStr);
-            } else {
-                previewState.excludedColumns.add(cStr);
-            }
-        }
-        syncSchemaRolesFromExcludedColumns();
-        syncExclusionDisplays();
-        renderColumnChips(document.getElementById("col-search-input").value);
         renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
         renderSequenceSuggestions();
         updateOutputTaskBadge();
@@ -2213,7 +2073,6 @@
 
     document.getElementById("btn-auto-exclude-ids").addEventListener("click", autoExcludeIdColumns);
     document.getElementById("btn-enable-all-cols").addEventListener("click", enableAllColumns);
-    document.getElementById("btn-invert-cols").addEventListener("click", invertColumnSelection);
 
     function updatePaginationUI() {
         const total = previewState.totalRows;
