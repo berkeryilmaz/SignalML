@@ -1,0 +1,2122 @@
+/* ============================================================================
+ * SignalML — Cluster Pivot Table & Dynamic Custom Chart Studio
+ * Academic rigor: sample_id-aligned data, explicit (Missing) grouping,
+ * sample standard deviation (ddof=1), CSV/LaTeX export, and standard
+ * Highcharts.chart(...) rendering for automatic export hook compatibility.
+ * ============================================================================ */
+
+(function () {
+    "use strict";
+
+    const MISSING_LABEL = "(Missing)";
+    const NUMERIC_AGGS = new Set(["mean", "median", "std", "min", "max", "sum"]);
+    const PCT_AGGS = new Set(["pct_total", "pct_row", "pct_col"]);
+    const MISSING_STRINGS = new Set(["", "nan", "none", "null", "na", "n/a", "<na>"]);
+
+    const CHART_PALETTE = [
+        "#0090ff", "#30a46c", "#ffc53d", "#e5484d",
+        "#8e4ec6", "#00b8d9", "#f76b15", "#a0a7b4",
+        "#3dd68c", "#ff9592", "#70b8ff", "#d4a72c"
+    ];
+
+    const state = {
+        runs: [],
+        currentRunId: null,
+        schema: null,
+        colMap: {},
+        rows: [],
+        // Pivot configuration
+        rowCols: ["cluster_label"],
+        colCol: "",
+        agg: "count",
+        valueCol: "",
+        filters: {}, // { colName: [val1, val2, ...] }
+        pivotData: null,
+        sortCol: null,
+        sortDir: "asc",
+        pivotChartMode: "grouped",
+        pivotChartInstance: null,
+        // Dynamic Custom Charts
+        customCharts: [],
+        customChartInstances: {}, // { cardId: Highcharts.Chart }
+        nextChartSeq: 1,
+        // Pending filter builder UI selection
+        filterDraftSelected: new Set()
+    };
+
+    /* ------------------------------------------------------------------------
+     * Formatting & Statistical Helpers
+     * ------------------------------------------------------------------------ */
+
+    function isMissing(v) {
+        if (v === null || v === undefined) return true;
+        if (typeof v === "number") return !Number.isFinite(v);
+        if (typeof v === "boolean") return false;
+        const s = String(v).trim().toLowerCase();
+        return MISSING_STRINGS.has(s);
+    }
+
+    function toFiniteNumber(v) {
+        if (isMissing(v) || typeof v === "boolean") return null;
+        if (typeof v === "number") return Number.isFinite(v) ? v : null;
+        let s = String(v).trim();
+        if (/^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$/.test(s)) {
+            s = s.replace(",", ".");
+        }
+        const n = Number(s);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function formatGroupKey(v) {
+        if (isMissing(v)) return MISSING_LABEL;
+        if (typeof v === "boolean") return v ? "True" : "False";
+        if (typeof v === "number") {
+            if (Number.isInteger(v)) return String(v);
+            return Number(v.toPrecision(6)).toString();
+        }
+        const s = String(v).trim();
+        return MISSING_STRINGS.has(s.toLowerCase()) ? MISSING_LABEL : s;
+    }
+
+    function naturalCompare(a, b) {
+        if (a === b) return 0;
+        if (a === MISSING_LABEL) return 1;
+        if (b === MISSING_LABEL) return -1;
+        const na = toFiniteNumber(a);
+        const nb = toFiniteNumber(b);
+        if (na !== null && nb !== null) {
+            if (na !== nb) return na - nb;
+        } else if (na !== null) {
+            return -1;
+        } else if (nb !== null) {
+            return 1;
+        }
+        const cmp = String(a).toLowerCase().localeCompare(String(b).toLowerCase());
+        return cmp !== 0 ? cmp : String(a).localeCompare(String(b));
+    }
+
+    function displayCategoryValue(colName, rawKey) {
+        if (rawKey === MISSING_LABEL) return MISSING_LABEL;
+        if (colName === "cluster_label") {
+            const n = Number(rawKey);
+            if (Number.isInteger(n)) {
+                return n === -1 ? "Noise (-1)" : `Cluster ${n}`;
+            }
+        }
+        return String(rawKey);
+    }
+
+    function getColLabel(colName) {
+        if (!colName) return "";
+        if (colName === "__count__") return "Count (n)";
+        if (colName === "__pct__") return "Percentage (%)";
+        const c = state.colMap[colName];
+        return c ? c.label : colName;
+    }
+
+    function formatMetricValue(val, agg) {
+        if (val === null || val === undefined || (typeof val === "number" && !Number.isFinite(val))) {
+            return "—";
+        }
+        if (agg === "count") {
+            return Number(val).toLocaleString("en-US");
+        }
+        if (PCT_AGGS.has(agg)) {
+            return `${Number(val).toFixed(2)}%`;
+        }
+        const n = Number(val);
+        if (Math.abs(n) >= 1000) {
+            return n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+        }
+        if (Math.abs(n) > 0 && Math.abs(n) < 0.001) {
+            return n.toExponential(3);
+        }
+        return n.toFixed(4).replace(/\.?0+$/, (m) => (m.startsWith(".") ? "" : m));
+    }
+
+    function formatFixed4(val) {
+        if (val === null || val === undefined || !Number.isFinite(Number(val))) return "—";
+        return Number(val).toFixed(4);
+    }
+
+    function computeStats(nums) {
+        const n = nums.length;
+        if (n === 0) {
+            return { n: 0, mean: null, median: null, std: null, min: null, max: null, sum: null };
+        }
+        let sum = 0;
+        let minV = nums[0];
+        let maxV = nums[0];
+        for (let i = 0; i < n; i++) {
+            const v = nums[i];
+            sum += v;
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
+        }
+        const mean = sum / n;
+        let std = null;
+        if (n >= 2) {
+            let sq = 0;
+            for (let i = 0; i < n; i++) {
+                const d = nums[i] - mean;
+                sq += d * d;
+            }
+            std = Math.sqrt(sq / (n - 1)); // sample std ddof=1
+        }
+        const sorted = nums.slice().sort((a, b) => a - b);
+        const mid = Math.floor(n / 2);
+        const median = n % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+        return { n, mean, median, std, min: minV, max: maxV, sum };
+    }
+
+    function aggregateValues(nums, agg) {
+        const st = computeStats(nums);
+        if (agg === "mean") return st.mean;
+        if (agg === "median") return st.median;
+        if (agg === "std") return st.std;
+        if (agg === "min") return st.min;
+        if (agg === "max") return st.max;
+        if (agg === "sum") return st.sum;
+        return st.mean;
+    }
+
+    function getFilteredRows() {
+        const filterEntries = Object.entries(state.filters).filter(
+            ([, vals]) => Array.isArray(vals) && vals.length > 0
+        );
+        if (filterEntries.length === 0) return state.rows;
+        const filterSets = filterEntries.map(([col, vals]) => [col, new Set(vals.map(formatGroupKey))]);
+        return state.rows.filter((r) =>
+            filterSets.every(([col, vSet]) => vSet.has(formatGroupKey(r[col])))
+        );
+    }
+
+    function escapeLatex(str) {
+        return String(str === null || str === undefined ? "" : str)
+            .replace(/\\/g, "\\textbackslash{}")
+            .replace(/&/g, "\\&")
+            .replace(/%/g, "\\%")
+            .replace(/\$/g, "\\$")
+            .replace(/#/g, "\\#")
+            .replace(/_/g, "\\_")
+            .replace(/\{/g, "\\{")
+            .replace(/\}/g, "\\}")
+            .replace(/~/g, "\\textasciitilde{}")
+            .replace(/\^/g, "\\textasciicircum{}");
+    }
+
+    function escapeCsvCell(val) {
+        const s = val === null || val === undefined ? "" : String(val);
+        if (/[",\r\n]/.test(s)) {
+            return `"${s.replace(/"/g, '""')}"`;
+        }
+        return s;
+    }
+
+    function formatTimestamp(ts) {
+        if (!ts) return "";
+        try {
+            const d = new Date(ts);
+            if (Number.isNaN(d.getTime())) return String(ts);
+            return d.toLocaleString(undefined, {
+                year: "numeric",
+                month: "short",
+                day: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit"
+            });
+        } catch (_) {
+            return String(ts);
+        }
+    }
+
+    function hexToRgb(hex) {
+        const h = hex.replace("#", "");
+        return [
+            parseInt(h.slice(0, 2), 16),
+            parseInt(h.slice(2, 4), 16),
+            parseInt(h.slice(4, 6), 16)
+        ];
+    }
+
+    function interpolateColor(hexA, hexB, t) {
+        const clamped = Math.max(0, Math.min(1, t));
+        const a = hexToRgb(hexA);
+        const b = hexToRgb(hexB);
+        const r = Math.round(a[0] + (b[0] - a[0]) * clamped);
+        const g = Math.round(a[1] + (b[1] - a[1]) * clamped);
+        const bl = Math.round(a[2] + (b[2] - a[2]) * clamped);
+        return `rgb(${r}, ${g}, ${bl})`;
+    }
+
+    function isLightRgb(rgbStr) {
+        const m = rgbStr.match(/(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+        if (!m) return false;
+        const lum = (0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])) / 255;
+        return lum > 0.56;
+    }
+
+    /* ------------------------------------------------------------------------
+     * Data Loading & Initialization
+     * ------------------------------------------------------------------------ */
+
+    async function loadClusteringRuns() {
+        const select = document.getElementById("ca-run-select");
+        const projectId = SignalML.getProjectId();
+        select.innerHTML = `<option value="">Loading runs...</option>`;
+
+        try {
+            let runs;
+            try {
+                runs = await SignalML.api(`/api/analysis/clusterings/${encodeURIComponent(projectId)}`);
+            } catch (_) {
+                runs = await SignalML.api(`/api/clustering/list/${encodeURIComponent(projectId)}`);
+            }
+            state.runs = Array.isArray(runs) ? runs : [];
+
+            if (state.runs.length === 0) {
+                select.innerHTML = `<option value="">No clustering runs available</option>`;
+                document.getElementById("ca-empty-state").style.display = "block";
+                document.getElementById("ca-workspace").style.display = "none";
+                return;
+            }
+
+            document.getElementById("ca-empty-state").style.display = "none";
+            document.getElementById("ca-workspace").style.display = "block";
+
+            select.innerHTML = state.runs
+                .map((r) => {
+                    const algo = String(r.algorithm || "clustering").toUpperCase();
+                    const ds = r.source_name || r.dataset_name || (r.source_id ? String(r.source_id).slice(0, 8) : "Dataset");
+                    const nStr = r.num_samples !== null && r.num_samples !== undefined
+                        ? ` (${Number(r.num_samples).toLocaleString("en-US")} samples)`
+                        : "";
+                    const ts = r.created_at ? ` · ${formatTimestamp(r.created_at)}` : "";
+                    return `<option value="${SignalML.escapeHtml(r.id)}">${SignalML.escapeHtml(`${algo} — ${ds}${nStr}${ts}`)}</option>`;
+                })
+                .join("");
+
+            const urlParams = new URLSearchParams(window.location.search);
+            const requestedId = urlParams.get("clustering_id");
+            const chosen = state.runs.find((r) => r.id === requestedId) || state.runs[0];
+            select.value = chosen.id;
+            await selectClusteringRun(chosen.id);
+        } catch (err) {
+            SignalML.toast(`Failed to load clustering runs: ${err.message}`, "error");
+            select.innerHTML = `<option value="">Error loading runs</option>`;
+        }
+    }
+
+    async function selectClusteringRun(clusteringId) {
+        if (!clusteringId) return;
+        state.currentRunId = clusteringId;
+        state.filters = {};
+        state.rowCols = ["cluster_label"];
+        state.colCol = "";
+        state.agg = "count";
+        state.valueCol = "";
+        state.sortCol = null;
+        state.sortDir = "asc";
+
+        try {
+            const [schemaRes, rowsRes] = await Promise.all([
+                SignalML.api(`/api/analysis/clustering/${encodeURIComponent(clusteringId)}/schema`),
+                SignalML.api(`/api/analysis/clustering/${encodeURIComponent(clusteringId)}/rows`)
+            ]);
+
+            state.schema = schemaRes;
+            state.rows = Array.isArray(rowsRes.rows) ? rowsRes.rows : [];
+            state.colMap = {};
+            (schemaRes.columns || []).forEach((c) => {
+                state.colMap[c.name] = c;
+            });
+
+            renderMetaStrip();
+            populatePivotControls();
+            renderActiveFilterChips();
+            await refreshPivotTable();
+            initDefaultCustomCharts();
+        } catch (err) {
+            SignalML.toast(`Failed to load clustering analysis data: ${err.message}`, "error");
+        }
+    }
+
+    function renderMetaStrip() {
+        const el = document.getElementById("ca-meta-strip");
+        if (!el || !state.schema) return;
+        const s = state.schema;
+        const algo = String(s.algorithm || "—").toUpperCase();
+        const dsName = s.dataset_name || "(Unknown Dataset)";
+        const projMethod = String(s.reduction_method || "pca").toUpperCase();
+        const totalN = Number(s.num_samples || 0);
+        const filteredN = getFilteredRows().length;
+        const sil = s.metrics && s.metrics.silhouette_score !== null && s.metrics.silhouette_score !== undefined
+            ? Number(s.metrics.silhouette_score).toFixed(4)
+            : null;
+
+        let html = `
+            <span class="badge badge-accent">${SignalML.escapeHtml(algo)}</span>
+            <span class="badge">${SignalML.escapeHtml(dsName)}</span>
+            <span class="badge mono">${filteredN === totalN ? `${totalN.toLocaleString("en-US")} samples` : `${filteredN.toLocaleString("en-US")} / ${totalN.toLocaleString("en-US")} filtered`}</span>
+            <span class="badge">Projection: ${SignalML.escapeHtml(projMethod)}</span>
+            <span class="badge">${(s.columns || []).length} aligned columns</span>
+        `;
+        if (sil !== null) {
+            html += `<span class="badge">Silhouette: <span class="mono">${sil}</span></span>`;
+        }
+        el.innerHTML = html;
+    }
+
+    /* ------------------------------------------------------------------------
+     * Pivot Controls & Column Selectors
+     * ------------------------------------------------------------------------ */
+
+    function getGroupableColumns() {
+        if (!state.schema) return [];
+        return (state.schema.columns || []).filter((c) => c.kind !== "id");
+    }
+
+    function getNumericColumns() {
+        if (!state.schema) return [];
+        return (state.schema.columns || []).filter((c) => c.kind === "numeric");
+    }
+
+    function buildGroupedColumnOptions(columns, includeBlankLabel = null, selectedVal = "") {
+        const groupLabels = {
+            clustering: "Clustering Results",
+            export_only: "Export-Only / Split Metadata",
+            metadata: "Dataset Columns",
+            tabular: "Tabular Features",
+            signal_stats: "Signal Summary Stats",
+            projection: "Projection Coordinates"
+        };
+        const groups = {};
+        const groupOrder = ["clustering", "export_only", "metadata", "tabular", "signal_stats", "projection"];
+        columns.forEach((c) => {
+            const g = c.group || "metadata";
+            if (!groups[g]) groups[g] = [];
+            groups[g].push(c);
+        });
+
+        let html = "";
+        if (includeBlankLabel !== null) {
+            html += `<option value=""${selectedVal === "" ? " selected" : ""}>${SignalML.escapeHtml(includeBlankLabel)}</option>`;
+        }
+        groupOrder.forEach((gKey) => {
+            const cols = groups[gKey];
+            if (!cols || cols.length === 0) return;
+            html += `<optgroup label="${SignalML.escapeHtml(groupLabels[gKey] || gKey)}">`;
+            cols.forEach((c) => {
+                const sel = c.name === selectedVal ? " selected" : "";
+                html += `<option value="${SignalML.escapeHtml(c.name)}"${sel}>${SignalML.escapeHtml(c.label)}</option>`;
+            });
+            html += `</optgroup>`;
+        });
+        return html;
+    }
+
+    function populatePivotControls() {
+        const groupable = getGroupableColumns();
+        const numeric = getNumericColumns();
+
+        // Pivot Column (Cross-Tab)
+        const colSel = document.getElementById("ca-col-col-select");
+        colSel.innerHTML = buildGroupedColumnOptions(groupable, "(None — Summary)", state.colCol);
+
+        // Numeric Value Column
+        const valSel = document.getElementById("ca-value-col-select");
+        if (numeric.length > 0) {
+            if (!state.valueCol || !numeric.some((c) => c.name === state.valueCol)) {
+                const pref = numeric.find((c) => c.name === "sig_rms") || numeric.find((c) => c.name === "confidence") || numeric[0];
+                state.valueCol = pref ? pref.name : "";
+            }
+            valSel.innerHTML = buildGroupedColumnOptions(numeric, null, state.valueCol);
+        } else {
+            valSel.innerHTML = `<option value="">No numeric columns</option>`;
+            state.valueCol = "";
+        }
+
+        // Agg selector
+        document.getElementById("ca-agg-select").value = state.agg;
+        syncValueColEnabled();
+
+        // Filter column selector
+        const filterColSel = document.getElementById("ca-filter-col-select");
+        filterColSel.innerHTML = buildGroupedColumnOptions(groupable, null, groupable[0] ? groupable[0].name : "");
+        if (groupable.length > 0) {
+            renderFilterValueCheckboxes(groupable[0].name);
+        }
+
+        renderRowColChips();
+    }
+
+    function syncValueColEnabled() {
+        const valSel = document.getElementById("ca-value-col-select");
+        const needsVal = NUMERIC_AGGS.has(state.agg);
+        valSel.disabled = !needsVal;
+        valSel.style.opacity = needsVal ? "1" : "0.55";
+    }
+
+    function renderRowColChips() {
+        const container = document.getElementById("ca-row-cols-chips");
+        const addSel = document.getElementById("ca-add-row-col-select");
+        const groupable = getGroupableColumns();
+
+        container.innerHTML = state.rowCols
+            .map((col, idx) => {
+                const label = getColLabel(col);
+                const canLeft = idx > 0;
+                const canRight = idx < state.rowCols.length - 1;
+                const canRemove = state.rowCols.length > 1;
+                return `
+                    <span class="ca-chip" data-col="${SignalML.escapeHtml(col)}">
+                        <span>${SignalML.escapeHtml(label)}</span>
+                        ${canLeft ? `<button type="button" class="ca-chip-btn" data-action="move-left" data-idx="${idx}" title="Move left">&larr;</button>` : ""}
+                        ${canRight ? `<button type="button" class="ca-chip-btn" data-action="move-right" data-idx="${idx}" title="Move right">&rarr;</button>` : ""}
+                        ${canRemove ? `<button type="button" class="ca-chip-btn" data-action="remove" data-idx="${idx}" title="Remove">&times;</button>` : ""}
+                    </span>
+                `;
+            })
+            .join("");
+
+        const availableToAdd = groupable.filter((c) => !state.rowCols.includes(c.name));
+        addSel.innerHTML = buildGroupedColumnOptions(availableToAdd, "+ Add Row Group...", "");
+        addSel.disabled = availableToAdd.length === 0;
+    }
+
+    /* ------------------------------------------------------------------------
+     * Column Value Filter Controls
+     * ------------------------------------------------------------------------ */
+
+    function renderFilterValueCheckboxes(colName) {
+        const list = document.getElementById("ca-filter-values-list");
+        const colInfo = state.colMap[colName];
+        if (!colInfo) {
+            list.innerHTML = `<span class="text-xs text-muted">No values available</span>`;
+            return;
+        }
+        const distinct = Array.isArray(colInfo.distinct_values) ? colInfo.distinct_values : [];
+        const existing = state.filters[colName];
+        state.filterDraftSelected = new Set(existing && existing.length > 0 ? existing : distinct);
+
+        if (distinct.length === 0) {
+            list.innerHTML = `<span class="text-xs text-muted">No values in column</span>`;
+            return;
+        }
+
+        list.innerHTML = distinct
+            .map((val) => {
+                const checked = state.filterDraftSelected.has(val);
+                const disp = displayCategoryValue(colName, val);
+                return `
+                    <button type="button" class="ca-val-toggle${checked ? " selected" : ""}" data-val="${SignalML.escapeHtml(val)}">
+                        <span>${SignalML.escapeHtml(disp)}</span>
+                    </button>
+                `;
+            })
+            .join("");
+
+        list.querySelectorAll(".ca-val-toggle").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const v = btn.getAttribute("data-val");
+                if (state.filterDraftSelected.has(v)) {
+                    state.filterDraftSelected.delete(v);
+                    btn.classList.remove("selected");
+                } else {
+                    state.filterDraftSelected.add(v);
+                    btn.classList.add("selected");
+                }
+            });
+        });
+    }
+
+    function renderActiveFilterChips() {
+        const bar = document.getElementById("ca-active-filters-bar");
+        const chipsEl = document.getElementById("ca-active-filters-chips");
+        const badge = document.getElementById("ca-filter-count-badge");
+        const entries = Object.entries(state.filters).filter(([, v]) => Array.isArray(v) && v.length > 0);
+
+        if (entries.length === 0) {
+            bar.style.display = "none";
+            badge.style.display = "none";
+            chipsEl.innerHTML = "";
+            return;
+        }
+
+        badge.textContent = String(entries.length);
+        badge.style.display = "inline-flex";
+        bar.style.display = "flex";
+
+        chipsEl.innerHTML = entries
+            .map(([col, vals]) => {
+                const preview = vals.slice(0, 3).map((v) => displayCategoryValue(col, v)).join(", ");
+                const more = vals.length > 3 ? ` +${vals.length - 3}` : "";
+                return `
+                    <span class="ca-chip ca-chip-filter">
+                        <span><strong>${SignalML.escapeHtml(getColLabel(col))}</strong>: ${SignalML.escapeHtml(preview + more)}</span>
+                        <button type="button" class="ca-chip-btn" data-remove-filter="${SignalML.escapeHtml(col)}" title="Remove filter">&times;</button>
+                    </span>
+                `;
+            })
+            .join("");
+
+        chipsEl.querySelectorAll("[data-remove-filter]").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+                const col = btn.getAttribute("data-remove-filter");
+                delete state.filters[col];
+                renderActiveFilterChips();
+                const selCol = document.getElementById("ca-filter-col-select").value;
+                if (selCol === col) renderFilterValueCheckboxes(col);
+                renderMetaStrip();
+                await refreshPivotTable();
+                renderAllCustomCharts();
+            });
+        });
+    }
+
+    /* ------------------------------------------------------------------------
+     * Pivot Table Computation & Rendering
+     * ------------------------------------------------------------------------ */
+
+    async function refreshPivotTable() {
+        if (!state.currentRunId) return;
+
+        const payload = {
+            row_cols: state.rowCols,
+            col_col: state.colCol || null,
+            value_col: NUMERIC_AGGS.has(state.agg) ? (state.valueCol || null) : null,
+            agg: state.agg,
+            filters: Object.keys(state.filters).length > 0 ? state.filters : null
+        };
+
+        try {
+            const pivot = await SignalML.api(
+                `/api/analysis/clustering/${encodeURIComponent(state.currentRunId)}/pivot`,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(payload)
+                }
+            );
+            state.pivotData = pivot;
+            renderPivotTable();
+            renderPivotSummaryChart();
+        } catch (err) {
+            SignalML.toast(`Pivot error: ${err.message}`, "error");
+        }
+    }
+
+    function getSortedPivotRows(pivot) {
+        const rows = (pivot.rows || []).slice();
+        if (!state.sortCol) return rows;
+
+        const dir = state.sortDir === "desc" ? -1 : 1;
+        const sc = state.sortCol;
+
+        rows.sort((a, b) => {
+            let va, vb;
+            if (sc.startsWith("row:")) {
+                const rc = sc.slice(4);
+                va = a.row_keys[rc];
+                vb = b.row_keys[rc];
+                return naturalCompare(va, vb) * dir;
+            }
+            if (sc.startsWith("cell:")) {
+                const ck = sc.slice(5);
+                va = a.cells ? a.cells[ck] : null;
+                vb = b.cells ? b.cells[ck] : null;
+            } else if (sc === "row_total") {
+                va = a.row_total;
+                vb = b.row_total;
+            } else if (sc === "count") {
+                va = a.count;
+                vb = b.count;
+            } else if (sc === "pct_total") {
+                va = a.pct_total;
+                vb = b.pct_total;
+            } else if (sc === "mean_confidence") {
+                va = a.mean_confidence;
+                vb = b.mean_confidence;
+            } else if (sc === "mean_uncertainty") {
+                va = a.mean_uncertainty;
+                vb = b.mean_uncertainty;
+            } else if (sc === "value") {
+                va = a.value;
+                vb = b.value;
+            } else if (sc === "value_std") {
+                va = a.value_stats ? a.value_stats.std : null;
+                vb = b.value_stats ? b.value_stats.std : null;
+            } else if (sc === "n_valid") {
+                va = a.n_valid;
+                vb = b.n_valid;
+            }
+            const na = toFiniteNumber(va);
+            const nb = toFiniteNumber(vb);
+            if (na === null && nb === null) return 0;
+            if (na === null) return 1;
+            if (nb === null) return -1;
+            return (na - nb) * dir;
+        });
+        return rows;
+    }
+
+    function buildPivotTableMatrix() {
+        const p = state.pivotData;
+        if (!p) return null;
+
+        const sortedRows = getSortedPivotRows(p);
+        const rowCols = p.row_cols || ["cluster_label"];
+        const agg = p.agg || "count";
+        const isCrosstab = Boolean(p.is_crosstab);
+
+        // Build column descriptors: { id, label, numeric, isRowTotal }
+        const columns = [];
+        rowCols.forEach((rc) => {
+            columns.push({ id: `row:${rc}`, label: getColLabel(rc), numeric: false, rowColName: rc });
+        });
+
+        const bodyRows = [];
+        const footCells = [];
+
+        if (!isCrosstab) {
+            const isDefaultSummary = agg === "count" || agg === "pct_total" || agg === "pct_row" || agg === "pct_col";
+            if (isDefaultSummary) {
+                columns.push({ id: "count", label: "Count (n)", numeric: true });
+                columns.push({ id: "pct_total", label: "% of Total", numeric: true });
+                columns.push({ id: "mean_confidence", label: "Mean Confidence", numeric: true });
+                columns.push({ id: "mean_uncertainty", label: "Mean Uncertainty", numeric: true });
+
+                sortedRows.forEach((r) => {
+                    const cells = rowCols.map((rc) => ({
+                        raw: r.row_keys[rc],
+                        display: displayCategoryValue(rc, r.row_keys[rc]),
+                        missing: r.row_keys[rc] === MISSING_LABEL
+                    }));
+                    cells.push({ raw: r.count, display: formatMetricValue(r.count, "count"), numeric: true });
+                    cells.push({ raw: r.pct_total, display: formatMetricValue(r.pct_total, "pct_total"), numeric: true });
+                    cells.push({ raw: r.mean_confidence, display: formatFixed4(r.mean_confidence), numeric: true });
+                    cells.push({ raw: r.mean_uncertainty, display: formatFixed4(r.mean_uncertainty), numeric: true });
+                    bodyRows.push(cells);
+                });
+
+                const gt = p.grand_total || {};
+                rowCols.forEach((_, i) => footCells.push({ display: i === 0 ? "Grand Total" : "" }));
+                footCells.push({ display: formatMetricValue(gt.count, "count"), numeric: true });
+                footCells.push({ display: formatMetricValue(gt.pct_total, "pct_total"), numeric: true });
+                footCells.push({ display: formatFixed4(gt.mean_confidence), numeric: true });
+                footCells.push({ display: formatFixed4(gt.mean_uncertainty), numeric: true });
+            } else {
+                const metricTitle = `${agg.toUpperCase()}(${getColLabel(p.value_col)})`;
+                columns.push({ id: "count", label: "Count (n)", numeric: true });
+                columns.push({ id: "pct_total", label: "% of Total", numeric: true });
+                columns.push({ id: "value", label: metricTitle, numeric: true });
+                columns.push({ id: "value_std", label: `Std (ddof=1)`, numeric: true });
+                columns.push({ id: "n_valid", label: "Valid n", numeric: true });
+
+                sortedRows.forEach((r) => {
+                    const cells = rowCols.map((rc) => ({
+                        raw: r.row_keys[rc],
+                        display: displayCategoryValue(rc, r.row_keys[rc]),
+                        missing: r.row_keys[rc] === MISSING_LABEL
+                    }));
+                    const vStd = r.value_stats ? r.value_stats.std : null;
+                    cells.push({ raw: r.count, display: formatMetricValue(r.count, "count"), numeric: true });
+                    cells.push({ raw: r.pct_total, display: formatMetricValue(r.pct_total, "pct_total"), numeric: true });
+                    cells.push({ raw: r.value, display: formatMetricValue(r.value, agg), numeric: true });
+                    cells.push({ raw: vStd, display: formatMetricValue(vStd, "std"), numeric: true });
+                    cells.push({ raw: r.n_valid, display: formatMetricValue(r.n_valid, "count"), numeric: true });
+                    bodyRows.push(cells);
+                });
+
+                const gt = p.grand_total || {};
+                const gtStd = gt.value_stats ? gt.value_stats.std : null;
+                rowCols.forEach((_, i) => footCells.push({ display: i === 0 ? "Grand Total" : "" }));
+                footCells.push({ display: formatMetricValue(gt.count, "count"), numeric: true });
+                footCells.push({ display: formatMetricValue(gt.pct_total, "pct_total"), numeric: true });
+                footCells.push({ display: formatMetricValue(gt.value, agg), numeric: true });
+                footCells.push({ display: formatMetricValue(gtStd, "std"), numeric: true });
+                footCells.push({ display: formatMetricValue(gt.n_valid, "count"), numeric: true });
+            }
+        } else {
+            // 2D Cross-Tab Mode
+            const colKeys = p.col_keys || [];
+            colKeys.forEach((ck) => {
+                columns.push({
+                    id: `cell:${ck}`,
+                    label: displayCategoryValue(p.col_col, ck),
+                    numeric: true,
+                    colKey: ck
+                });
+            });
+            columns.push({
+                id: "row_total",
+                label: agg === "count" ? "Row Total" : (PCT_AGGS.has(agg) ? "Row Total" : `Row ${agg.toUpperCase()}`),
+                numeric: true,
+                isRowTotal: true
+            });
+
+            sortedRows.forEach((r) => {
+                const cells = rowCols.map((rc) => ({
+                    raw: r.row_keys[rc],
+                    display: displayCategoryValue(rc, r.row_keys[rc]),
+                    missing: r.row_keys[rc] === MISSING_LABEL
+                }));
+                colKeys.forEach((ck) => {
+                    const v = r.cells ? r.cells[ck] : null;
+                    cells.push({ raw: v, display: formatMetricValue(v, agg), numeric: true });
+                });
+                cells.push({
+                    raw: r.row_total,
+                    display: formatMetricValue(r.row_total, agg),
+                    numeric: true,
+                    isRowTotal: true
+                });
+                bodyRows.push(cells);
+            });
+
+            const colTotals = p.col_totals || {};
+            const gt = p.grand_total || {};
+            rowCols.forEach((_, i) => footCells.push({ display: i === 0 ? "Column Total" : "" }));
+            colKeys.forEach((ck) => {
+                footCells.push({ display: formatMetricValue(colTotals[ck], agg), numeric: true });
+            });
+            footCells.push({
+                display: formatMetricValue(gt.value, agg),
+                numeric: true,
+                isRowTotal: true
+            });
+        }
+
+        return { columns, bodyRows, footCells, pivot: p };
+    }
+
+    function renderPivotTable() {
+        const thead = document.getElementById("ca-pivot-thead");
+        const tbody = document.getElementById("ca-pivot-tbody");
+        const tfoot = document.getElementById("ca-pivot-tfoot");
+        const statusEl = document.getElementById("ca-pivot-status");
+
+        const matrix = buildPivotTableMatrix();
+        if (!matrix) return;
+
+        const { columns, bodyRows, footCells, pivot } = matrix;
+
+        const metricDesc = NUMERIC_AGGS.has(pivot.agg)
+            ? `${pivot.agg.toUpperCase()}(${getColLabel(pivot.value_col)})`
+            : pivot.agg.replace("_", " ").toUpperCase();
+        statusEl.textContent = `${bodyRows.length} groups · ${Number(pivot.total_rows || 0).toLocaleString("en-US")} of ${Number(pivot.total_unfiltered_rows || 0).toLocaleString("en-US")} samples · Metric: ${metricDesc}`;
+
+        // Render header
+        thead.innerHTML = `<tr>${columns
+            .map((col) => {
+                const isSorted = state.sortCol === col.id;
+                const ind = isSorted ? (state.sortDir === "asc" ? "▲" : "▼") : "⇅";
+                const cls = [
+                    "ca-sortable",
+                    col.numeric ? "num" : "",
+                    col.isRowTotal ? "ca-row-total-col" : ""
+                ].filter(Boolean).join(" ");
+                return `<th class="${cls}" data-sort-col="${SignalML.escapeHtml(col.id)}">${SignalML.escapeHtml(col.label)}<span class="ca-sort-ind">${ind}</span></th>`;
+            })
+            .join("")}</tr>`;
+
+        thead.querySelectorAll("th.ca-sortable").forEach((th) => {
+            th.addEventListener("click", () => {
+                const colId = th.getAttribute("data-sort-col");
+                if (state.sortCol === colId) {
+                    state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
+                } else {
+                    state.sortCol = colId;
+                    state.sortDir = colId.startsWith("row:") ? "asc" : "desc";
+                }
+                renderPivotTable();
+                renderPivotSummaryChart();
+            });
+        });
+
+        // Render body
+        if (bodyRows.length === 0) {
+            tbody.innerHTML = `<tr><td colspan="${columns.length}" class="text-center text-muted" style="padding: 24px;">No samples match the current filters.</td></tr>`;
+            tfoot.innerHTML = "";
+            return;
+        }
+
+        tbody.innerHTML = bodyRows
+            .map((rowCells) => `<tr>${rowCells
+                .map((cell) => {
+                    const cls = [
+                        cell.numeric ? "num mono tabular" : "fw-500",
+                        cell.isRowTotal ? "ca-row-total-col" : "",
+                        cell.missing ? "ca-missing-cell" : ""
+                    ].filter(Boolean).join(" ");
+                    return `<td class="${cls}">${SignalML.escapeHtml(cell.display)}</td>`;
+                })
+                .join("")}</tr>`)
+            .join("");
+
+        tfoot.innerHTML = `<tr>${footCells
+            .map((cell) => {
+                const cls = [
+                    cell.numeric ? "num mono tabular" : "",
+                    cell.isRowTotal ? "ca-row-total-col" : ""
+                ].filter(Boolean).join(" ");
+                return `<td class="${cls}">${SignalML.escapeHtml(cell.display)}</td>`;
+            })
+            .join("")}</tr>`;
+    }
+
+    function exportPivotCsv() {
+        const matrix = buildPivotTableMatrix();
+        if (!matrix) return;
+        const lines = [];
+        lines.push(matrix.columns.map((c) => escapeCsvCell(c.label)).join(","));
+        matrix.bodyRows.forEach((row) => {
+            lines.push(row.map((cell) => escapeCsvCell(cell.display)).join(","));
+        });
+        if (matrix.footCells.length > 0) {
+            lines.push(matrix.footCells.map((cell) => escapeCsvCell(cell.display)).join(","));
+        }
+        const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv;charset=utf-8;" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `pivot_${(state.currentRunId || "clustering").slice(0, 8)}_${state.agg}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        SignalML.toast("Pivot table exported as CSV", "success");
+    }
+
+    async function copyPivotLatex() {
+        const matrix = buildPivotTableMatrix();
+        if (!matrix) return;
+        const { columns, bodyRows, footCells, pivot } = matrix;
+        const colSpec = columns.map((c) => (c.numeric ? "r" : "l")).join("");
+        const caption = `Pivot table (${pivot.row_cols.map(getColLabel).join(" × ")}${pivot.col_col ? ` by ${getColLabel(pivot.col_col)}` : ""}, metric: ${pivot.agg}${pivot.value_col ? ` of ${getColLabel(pivot.value_col)}` : ""}, $N=${pivot.total_rows}$).`;
+
+        const lines = [
+            "\\begin{table}[htbp]",
+            "  \\centering",
+            `  \\caption{${escapeLatex(caption)}}`,
+            `  \\begin{tabular}{${colSpec}}`,
+            "    \\toprule",
+            "    " + columns.map((c) => `\\textbf{${escapeLatex(c.label)}}`).join(" & ") + " \\\\",
+            "    \\midrule"
+        ];
+        bodyRows.forEach((row) => {
+            lines.push("    " + row.map((cell) => escapeLatex(cell.display)).join(" & ") + " \\\\");
+        });
+        if (footCells.length > 0) {
+            lines.push("    \\midrule");
+            lines.push("    " + footCells.map((cell) => `\\textbf{${escapeLatex(cell.display)}}`).join(" & ") + " \\\\");
+        }
+        lines.push("    \\bottomrule");
+        lines.push("  \\end{tabular}");
+        lines.push("\\end{table}");
+
+        const latexText = lines.join("\n");
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(latexText);
+            } else {
+                const ta = document.createElement("textarea");
+                ta.value = latexText;
+                ta.style.position = "fixed";
+                ta.style.left = "-9999px";
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand("copy");
+                ta.remove();
+            }
+            SignalML.toast("LaTeX table (booktabs) copied to clipboard", "success");
+        } catch (err) {
+            SignalML.toast(`Clipboard copy failed: ${err.message}`, "error");
+        }
+    }
+
+    /* ------------------------------------------------------------------------
+     * Live Pivot Summary Chart (Synced with Pivot Table)
+     * ------------------------------------------------------------------------ */
+
+    function renderPivotSummaryChart() {
+        const container = document.getElementById("ca-pivot-chart-container");
+        if (!container || !state.pivotData) return;
+
+        if (state.pivotChartInstance) {
+            try { state.pivotChartInstance.destroy(); } catch (_) {}
+            state.pivotChartInstance = null;
+        }
+
+        const p = state.pivotData;
+        const sortedRows = getSortedPivotRows(p);
+        const rowCols = p.row_cols || ["cluster_label"];
+        const categories = sortedRows.map((r) =>
+            rowCols.map((rc) => displayCategoryValue(rc, r.row_keys[rc])).join(" / ")
+        );
+
+        const mode = state.pivotChartMode || "grouped";
+        const chartType = mode === "bar" ? "bar" : "column";
+        let stacking = undefined;
+        if (p.is_crosstab && (mode === "stacked" || mode === "percent")) {
+            stacking = mode === "percent" ? "percent" : "normal";
+        }
+
+        const agg = p.agg || "count";
+        const yAxisLabel = mode === "percent" && stacking === "percent"
+            ? "Share (%)"
+            : (NUMERIC_AGGS.has(agg)
+                ? `${agg.toUpperCase()} (${getColLabel(p.value_col)})`
+                : (PCT_AGGS.has(agg) ? "% of Samples" : "Sample Count (n)"));
+
+        let series = [];
+        if (p.is_crosstab) {
+            const colKeys = p.col_keys || [];
+            series = colKeys.map((ck, idx) => ({
+                name: displayCategoryValue(p.col_col, ck),
+                color: CHART_PALETTE[idx % CHART_PALETTE.length],
+                data: sortedRows.map((r) => {
+                    const v = r.cells ? r.cells[ck] : null;
+                    return toFiniteNumber(v);
+                })
+            }));
+        } else {
+            const isDefaultCount = !NUMERIC_AGGS.has(agg);
+            series = [
+                {
+                    name: isDefaultCount ? (agg === "count" ? "Sample Count" : "% of Total") : `${agg.toUpperCase()}(${getColLabel(p.value_col)})`,
+                    colorByPoint: sortedRows.length <= 16,
+                    data: sortedRows.map((r, idx) => ({
+                        y: toFiniteNumber(isDefaultCount ? (agg === "count" ? r.count : r.pct_total) : r.value),
+                        color: CHART_PALETTE[idx % CHART_PALETTE.length]
+                    }))
+                }
+            ];
+        }
+
+        const chartTitle = `${rowCols.map(getColLabel).join(" × ")}${p.col_col ? ` by ${getColLabel(p.col_col)}` : ""} — ${yAxisLabel}`;
+
+        state.pivotChartInstance = Highcharts.chart(container, {
+            chart: {
+                type: chartType,
+                animation: false
+            },
+            title: {
+                text: chartTitle,
+                align: "left"
+            },
+            subtitle: {
+                text: `N = ${Number(p.total_rows || 0).toLocaleString("en-US")} samples`,
+                align: "left"
+            },
+            xAxis: {
+                categories: categories,
+                title: { text: rowCols.map(getColLabel).join(" / ") }
+            },
+            yAxis: {
+                title: { text: yAxisLabel },
+                allowDecimals: agg !== "count" || stacking === "percent"
+            },
+            legend: {
+                enabled: p.is_crosstab
+            },
+            tooltip: {
+                shared: Boolean(p.is_crosstab),
+                pointFormatter: function () {
+                    const valStr = stacking === "percent"
+                        ? `${Number(this.percentage || 0).toFixed(2)}% (${formatMetricValue(this.y, agg)})`
+                        : formatMetricValue(this.y, agg);
+                    return `<span style="color:${this.color}">\u25CF</span> ${SignalML.escapeHtml(this.series.name)}: <b>${valStr}</b><br/>`;
+                }
+            },
+            plotOptions: {
+                column: { stacking: stacking, borderWidth: 0, borderRadius: 2 },
+                bar: { stacking: stacking, borderWidth: 0, borderRadius: 2 }
+            },
+            series: series
+        });
+    }
+
+    /* ------------------------------------------------------------------------
+     * Dynamic Custom Chart Workspace (Unlimited Independent Chart Cards)
+     * ------------------------------------------------------------------------ */
+
+    function initDefaultCustomCharts() {
+        // Destroy existing instances
+        Object.values(state.customChartInstances).forEach((ch) => {
+            try { ch.destroy(); } catch (_) {}
+        });
+        state.customChartInstances = {};
+        state.customCharts = [];
+        state.nextChartSeq = 1;
+
+        const cols = state.schema ? state.schema.columns || [] : [];
+        const hasCol = (n) => Boolean(state.colMap[n]);
+        const extraCat = cols.find((c) => c.kind === "categorical" && c.name !== "cluster_label" && c.name !== "ground_truth");
+        const secondCat = extraCat ? extraCat.name : (hasCol("ground_truth") ? "ground_truth" : "");
+        const defaultNum = hasCol("sig_rms") ? "sig_rms" : (hasCol("confidence") ? "confidence" : (getNumericColumns()[0]?.name || "__count__"));
+
+        // Seed 2 rich, immediately useful starter charts
+        addCustomChart({
+            title: secondCat ? `Cluster Distribution by ${getColLabel(secondCat)}` : "Cluster Distribution (Donut)",
+            chartType: secondCat ? "stacked_column" : "pie",
+            xCol: "cluster_label",
+            yCol: "__count__",
+            yAgg: "mean",
+            groupCol: secondCat,
+            xLabel: "",
+            yLabel: ""
+        }, false);
+
+        if (hasCol("proj_x") && hasCol("proj_y")) {
+            addCustomChart({
+                title: `${getColLabel("proj_x")} vs ${getColLabel("proj_y")} by Cluster`,
+                chartType: "scatter",
+                xCol: "proj_x",
+                yCol: "proj_y",
+                yAgg: "raw",
+                groupCol: "cluster_label",
+                xLabel: "",
+                yLabel: ""
+            }, false);
+        } else if (defaultNum !== "__count__") {
+            addCustomChart({
+                title: `${getColLabel(defaultNum)} (Mean ± SD) by Cluster`,
+                chartType: "errorbar",
+                xCol: "cluster_label",
+                yCol: defaultNum,
+                yAgg: "mean",
+                groupCol: "",
+                xLabel: "",
+                yLabel: ""
+            }, false);
+        }
+
+        renderCustomChartsWorkspace();
+    }
+
+    function addCustomChart(overrides = {}, shouldRender = true) {
+        const id = `ca-chart-${state.nextChartSeq++}`;
+        const cols = getGroupableColumns();
+        const numCols = getNumericColumns();
+        const defaultX = state.colMap["cluster_label"] ? "cluster_label" : (cols[0]?.name || "cluster_label");
+        const defaultY = overrides.yCol !== undefined ? overrides.yCol : "__count__";
+        const defaultNum = numCols.find((c) => c.name === "sig_rms")?.name || numCols[0]?.name || "__count__";
+
+        const chartCfg = {
+            id: id,
+            title: overrides.title || `Custom Chart #${state.nextChartSeq - 1}`,
+            chartType: overrides.chartType || "column",
+            xCol: overrides.xCol || defaultX,
+            yCol: defaultY === "__auto_num__" ? defaultNum : defaultY,
+            yAgg: overrides.yAgg || "mean",
+            groupCol: overrides.groupCol !== undefined ? overrides.groupCol : "",
+            xLabel: overrides.xLabel || "",
+            yLabel: overrides.yLabel || "",
+            wide: Boolean(overrides.wide)
+        };
+        state.customCharts.push(chartCfg);
+
+        if (shouldRender) {
+            renderCustomChartsWorkspace();
+            const cardEl = document.getElementById(id);
+            if (cardEl && typeof cardEl.scrollIntoView === "function") {
+                cardEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+        }
+        return chartCfg;
+    }
+
+    function duplicateCustomChart(chartId) {
+        const orig = state.customCharts.find((c) => c.id === chartId);
+        if (!orig) return;
+        addCustomChart({
+            ...orig,
+            title: `${orig.title} (Copy)`
+        }, true);
+    }
+
+    function removeCustomChart(chartId) {
+        if (state.customChartInstances[chartId]) {
+            try { state.customChartInstances[chartId].destroy(); } catch (_) {}
+            delete state.customChartInstances[chartId];
+        }
+        state.customCharts = state.customCharts.filter((c) => c.id !== chartId);
+        renderCustomChartsWorkspace();
+    }
+
+    function renderCustomChartsWorkspace() {
+        const grid = document.getElementById("ca-custom-charts-grid");
+        if (!grid) return;
+
+        // Destroy old instances before rebuilding DOM
+        Object.values(state.customChartInstances).forEach((ch) => {
+            try { ch.destroy(); } catch (_) {}
+        });
+        state.customChartInstances = {};
+
+        if (state.customCharts.length === 0) {
+            grid.innerHTML = `
+                <div class="empty-state" style="grid-column: 1 / -1; padding: 36px 16px;">
+                    ${SignalML.icon("chart-column", "icon-xl")}
+                    <div class="empty-state-title">No custom charts yet</div>
+                    <div class="empty-state-hint">Click <strong>+ Add Chart</strong> above to create column, stacked, line, scatter, donut, Mean±SD error bar, or 2D heatmap charts.</div>
+                </div>
+            `;
+            return;
+        }
+
+        const allGroupable = getGroupableColumns();
+        const numericCols = getNumericColumns();
+
+        grid.innerHTML = state.customCharts
+            .map((cfg) => {
+                const isHeatmap = cfg.chartType === "heatmap";
+                const isScatter = cfg.chartType === "scatter";
+                const isErrorBar = cfg.chartType === "errorbar";
+                const isCountOrPct = cfg.yCol === "__count__" || cfg.yCol === "__pct__";
+
+                const yOptions = `
+                    <optgroup label="Frequency Metrics">
+                        <option value="__count__"${cfg.yCol === "__count__" ? " selected" : ""}>Count (n)</option>
+                        <option value="__pct__"${cfg.yCol === "__pct__" ? " selected" : ""}>Percentage (%)</option>
+                    </optgroup>
+                    ${buildGroupedColumnOptions(numericCols, null, cfg.yCol)}
+                `;
+
+                const groupLabel = isHeatmap ? "Y-Axis Category (Rows)" : "Group / Color By (Series)";
+
+                return `
+                    <div class="card ca-chart-card${cfg.wide ? " is-wide" : ""}" id="${SignalML.escapeHtml(cfg.id)}">
+                        <div class="ca-chart-card-header">
+                            <input type="text" class="ca-chart-title-input" data-field="title" value="${SignalML.escapeHtml(cfg.title)}" aria-label="Chart title" />
+                            <div class="row gap-1">
+                                <button type="button" class="btn btn-ghost btn-xs" data-action="toggle-wide" title="${cfg.wide ? "Half width" : "Full width"}">
+                                    ${cfg.wide ? "Half" : "Wide"}
+                                </button>
+                                <button type="button" class="btn btn-ghost btn-xs" data-action="duplicate" title="Duplicate chart">
+                                    ${SignalML.icon("copy", "icon-xs")}
+                                    <span>Duplicate</span>
+                                </button>
+                                <button type="button" class="btn btn-ghost btn-xs text-danger" data-action="remove" title="Remove chart">
+                                    ${SignalML.icon("trash", "icon-xs")}
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="ca-chart-config-grid">
+                            <div class="form-group mb-0">
+                                <label class="form-label">Chart Type</label>
+                                <select class="form-control form-control-sm" data-field="chartType">
+                                    <option value="column"${cfg.chartType === "column" ? " selected" : ""}>Column / Bar</option>
+                                    <option value="stacked_column"${cfg.chartType === "stacked_column" ? " selected" : ""}>Stacked Column</option>
+                                    <option value="bar"${cfg.chartType === "bar" ? " selected" : ""}>Horizontal Bar</option>
+                                    <option value="line"${cfg.chartType === "line" ? " selected" : ""}>Line</option>
+                                    <option value="scatter"${cfg.chartType === "scatter" ? " selected" : ""}>Scatter</option>
+                                    <option value="pie"${cfg.chartType === "pie" ? " selected" : ""}>Pie / Donut</option>
+                                    <option value="errorbar"${cfg.chartType === "errorbar" ? " selected" : ""}>Mean ± Std Error Bar</option>
+                                    <option value="heatmap"${cfg.chartType === "heatmap" ? " selected" : ""}>Heatmap (2D Cross-tab)</option>
+                                </select>
+                            </div>
+
+                            <div class="form-group mb-0">
+                                <label class="form-label">Horizontal Axis (X)</label>
+                                <select class="form-control form-control-sm" data-field="xCol">
+                                    ${buildGroupedColumnOptions(allGroupable, null, cfg.xCol)}
+                                </select>
+                            </div>
+
+                            <div class="form-group mb-0">
+                                <label class="form-label">${isHeatmap ? "Cell Value Metric" : "Vertical Axis (Y)"}</label>
+                                <select class="form-control form-control-sm" data-field="yCol">
+                                    ${yOptions}
+                                </select>
+                            </div>
+
+                            <div class="form-group mb-0">
+                                <label class="form-label">Y Aggregation</label>
+                                <select class="form-control form-control-sm" data-field="yAgg"${(isCountOrPct || isErrorBar) ? " disabled" : ""}>
+                                    <option value="mean"${cfg.yAgg === "mean" ? " selected" : ""}>Mean</option>
+                                    <option value="median"${cfg.yAgg === "median" ? " selected" : ""}>Median</option>
+                                    <option value="sum"${cfg.yAgg === "sum" ? " selected" : ""}>Sum</option>
+                                    <option value="std"${cfg.yAgg === "std" ? " selected" : ""}>Std Dev (ddof=1)</option>
+                                    <option value="min"${cfg.yAgg === "min" ? " selected" : ""}>Min</option>
+                                    <option value="max"${cfg.yAgg === "max" ? " selected" : ""}>Max</option>
+                                    <option value="raw"${cfg.yAgg === "raw" ? " selected" : ""}>Raw Points</option>
+                                </select>
+                            </div>
+
+                            <div class="form-group mb-0">
+                                <label class="form-label">${SignalML.escapeHtml(groupLabel)}</label>
+                                <select class="form-control form-control-sm" data-field="groupCol">
+                                    ${buildGroupedColumnOptions(allGroupable, isHeatmap ? "(Select Y-Category...)" : "(None)", cfg.groupCol)}
+                                </select>
+                            </div>
+
+                            <div class="form-group mb-0">
+                                <label class="form-label">Custom X / Y Labels</label>
+                                <div class="row gap-1">
+                                    <input type="text" class="form-control form-control-sm" data-field="xLabel" placeholder="X label" value="${SignalML.escapeHtml(cfg.xLabel)}" />
+                                    <input type="text" class="form-control form-control-sm" data-field="yLabel" placeholder="Y label" value="${SignalML.escapeHtml(cfg.yLabel)}" />
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="ca-chart-canvas" id="${SignalML.escapeHtml(cfg.id)}-canvas"></div>
+                    </div>
+                `;
+            })
+            .join("");
+
+        // Wire card event handlers & render charts
+        state.customCharts.forEach((cfg) => {
+            const cardEl = document.getElementById(cfg.id);
+            if (!cardEl) return;
+
+            cardEl.querySelectorAll("[data-field]").forEach((input) => {
+                const field = input.getAttribute("data-field");
+                const evName = input.tagName === "INPUT" ? "input" : "change";
+                input.addEventListener(evName, () => {
+                    cfg[field] = input.value;
+                    if (field === "chartType") {
+                        // Sensible automatic adjustments when switching chart type
+                        if (cfg.chartType === "scatter") {
+                            if (cfg.yCol === "__count__" || cfg.yCol === "__pct__") {
+                                const nums = getNumericColumns();
+                                cfg.yCol = nums.find((c) => c.name === "proj_y")?.name || nums[0]?.name || cfg.yCol;
+                            }
+                            cfg.yAgg = "raw";
+                        } else if (cfg.chartType === "errorbar") {
+                            if (cfg.yCol === "__count__" || cfg.yCol === "__pct__") {
+                                const nums = getNumericColumns();
+                                cfg.yCol = nums.find((c) => c.name === "sig_rms")?.name || nums.find((c) => c.name === "confidence")?.name || nums[0]?.name || cfg.yCol;
+                            }
+                            cfg.yAgg = "mean";
+                        } else if (cfg.chartType === "heatmap") {
+                            if (!cfg.groupCol) {
+                                const other = getGroupableColumns().find((c) => c.name !== cfg.xCol);
+                                if (other) cfg.groupCol = other.name;
+                            }
+                        }
+                        renderCustomChartsWorkspace();
+                        return;
+                    }
+                    if (field === "yCol") {
+                        const aggSel = cardEl.querySelector('[data-field="yAgg"]');
+                        if (aggSel) {
+                            aggSel.disabled = cfg.yCol === "__count__" || cfg.yCol === "__pct__" || cfg.chartType === "errorbar";
+                        }
+                    }
+                    renderSingleCustomChart(cfg);
+                });
+            });
+
+            const dupBtn = cardEl.querySelector('[data-action="duplicate"]');
+            if (dupBtn) dupBtn.addEventListener("click", () => duplicateCustomChart(cfg.id));
+
+            const remBtn = cardEl.querySelector('[data-action="remove"]');
+            if (remBtn) remBtn.addEventListener("click", () => removeCustomChart(cfg.id));
+
+            const wideBtn = cardEl.querySelector('[data-action="toggle-wide"]');
+            if (wideBtn) {
+                wideBtn.addEventListener("click", () => {
+                    cfg.wide = !cfg.wide;
+                    renderCustomChartsWorkspace();
+                });
+            }
+
+            renderSingleCustomChart(cfg);
+        });
+    }
+
+    function renderAllCustomCharts() {
+        state.customCharts.forEach((cfg) => renderSingleCustomChart(cfg));
+    }
+
+    function renderSingleCustomChart(cfg) {
+        const canvasEl = document.getElementById(`${cfg.id}-canvas`);
+        if (!canvasEl) return;
+
+        if (state.customChartInstances[cfg.id]) {
+            try { state.customChartInstances[cfg.id].destroy(); } catch (_) {}
+            delete state.customChartInstances[cfg.id];
+        }
+
+        const rows = getFilteredRows();
+        const xTitle = cfg.xLabel.trim() || getColLabel(cfg.xCol);
+        const defaultYTitle = cfg.yCol === "__count__"
+            ? "Count (n)"
+            : (cfg.yCol === "__pct__"
+                ? "Percentage (%)"
+                : (cfg.chartType === "errorbar"
+                    ? `${getColLabel(cfg.yCol)} (Mean ± SD)`
+                    : (cfg.yAgg === "raw"
+                        ? getColLabel(cfg.yCol)
+                        : `${cfg.yAgg.toUpperCase()} (${getColLabel(cfg.yCol)})`)));
+        const yTitle = cfg.yLabel.trim() || defaultYTitle;
+
+        if (rows.length === 0) {
+            state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
+                chart: { type: "column", animation: false },
+                title: { text: cfg.title || "Custom Chart", align: "left" },
+                subtitle: { text: "No samples match current filters", align: "left" },
+                series: []
+            });
+            return;
+        }
+
+        if (cfg.chartType === "pie") {
+            renderPieCustomChart(canvasEl, cfg, rows);
+        } else if (cfg.chartType === "scatter") {
+            renderScatterCustomChart(canvasEl, cfg, rows, xTitle, yTitle);
+        } else if (cfg.chartType === "errorbar") {
+            renderErrorBarCustomChart(canvasEl, cfg, rows, xTitle, yTitle);
+        } else if (cfg.chartType === "heatmap") {
+            renderHeatmapCustomChart(canvasEl, cfg, rows, xTitle, yTitle);
+        } else {
+            renderCategorySeriesChart(canvasEl, cfg, rows, xTitle, yTitle);
+        }
+    }
+
+    function computeBucketValue(bucketRows, yCol, yAgg, totalRowsCount) {
+        if (yCol === "__count__") return bucketRows.length;
+        if (yCol === "__pct__") return totalRowsCount > 0 ? (100.0 * bucketRows.length) / totalRowsCount : 0.0;
+        const nums = [];
+        for (let i = 0; i < bucketRows.length; i++) {
+            const v = toFiniteNumber(bucketRows[i][yCol]);
+            if (v !== null) nums.push(v);
+        }
+        return aggregateValues(nums, yAgg === "raw" ? "mean" : yAgg);
+    }
+
+    function renderCategorySeriesChart(canvasEl, cfg, rows, xTitle, yTitle) {
+        const xCol = cfg.xCol;
+        const groupCol = cfg.groupCol || "";
+        const xKeysSet = new Set();
+        const gKeysSet = new Set();
+        const buckets = new Map();
+
+        rows.forEach((r) => {
+            const xk = formatGroupKey(r[xCol]);
+            const gk = groupCol ? formatGroupKey(r[groupCol]) : "__all__";
+            xKeysSet.add(xk);
+            gKeysSet.add(gk);
+            const bKey = `${xk}\u0000${gk}`;
+            if (!buckets.has(bKey)) buckets.set(bKey, []);
+            buckets.get(bKey).push(r);
+        });
+
+        const xKeys = Array.from(xKeysSet).sort(naturalCompare);
+        const gKeys = Array.from(gKeysSet).sort(naturalCompare);
+        const categories = xKeys.map((xk) => displayCategoryValue(xCol, xk));
+
+        const hcType = cfg.chartType === "stacked_column" ? "column" : cfg.chartType;
+        const stacking = cfg.chartType === "stacked_column" ? "normal" : undefined;
+
+        const series = gKeys.map((gk, gIdx) => {
+            const isSingle = !groupCol;
+            return {
+                name: isSingle ? yTitle : displayCategoryValue(groupCol, gk),
+                color: CHART_PALETTE[gIdx % CHART_PALETTE.length],
+                colorByPoint: isSingle && hcType !== "line" && xKeys.length <= 16,
+                data: xKeys.map((xk, xIdx) => {
+                    const bucket = buckets.get(`${xk}\u0000${gk}`) || [];
+                    const val = computeBucketValue(bucket, cfg.yCol, cfg.yAgg, rows.length);
+                    if (isSingle && hcType !== "line" && xKeys.length <= 16) {
+                        return { y: val, n: bucket.length, color: CHART_PALETTE[xIdx % CHART_PALETTE.length] };
+                    }
+                    return { y: val, n: bucket.length };
+                })
+            };
+        });
+
+        const fmtAgg = cfg.yCol === "__count__" ? "count" : (cfg.yCol === "__pct__" ? "pct_total" : cfg.yAgg);
+
+        state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
+            chart: { type: hcType, animation: false },
+            title: { text: cfg.title || "Custom Chart", align: "left" },
+            subtitle: { text: `N = ${rows.length.toLocaleString("en-US")} samples`, align: "left" },
+            xAxis: {
+                categories: categories,
+                title: { text: xTitle }
+            },
+            yAxis: {
+                title: { text: yTitle },
+                allowDecimals: cfg.yCol !== "__count__"
+            },
+            legend: { enabled: Boolean(groupCol) },
+            tooltip: {
+                shared: Boolean(groupCol) && hcType !== "line",
+                pointFormatter: function () {
+                    const nTxt = this.n !== undefined ? ` (n=${this.n})` : "";
+                    return `<span style="color:${this.color}">\u25CF</span> ${SignalML.escapeHtml(this.series.name)}: <b>${formatMetricValue(this.y, fmtAgg)}</b>${nTxt}<br/>`;
+                }
+            },
+            plotOptions: {
+                column: { stacking: stacking, borderWidth: 0, borderRadius: 2 },
+                bar: { stacking: stacking, borderWidth: 0, borderRadius: 2 },
+                line: { marker: { enabled: xKeys.length <= 40, radius: 3 } }
+            },
+            series: series
+        });
+    }
+
+    function renderPieCustomChart(canvasEl, cfg, rows) {
+        const keyCol = cfg.xCol;
+        const buckets = new Map();
+        rows.forEach((r) => {
+            const k = formatGroupKey(r[keyCol]);
+            if (!buckets.has(k)) buckets.set(k, []);
+            buckets.get(k).push(r);
+        });
+        const keys = Array.from(buckets.keys()).sort(naturalCompare);
+        const fmtAgg = cfg.yCol === "__count__" ? "count" : (cfg.yCol === "__pct__" ? "pct_total" : cfg.yAgg);
+
+        const data = keys.map((k, idx) => {
+            const bucket = buckets.get(k);
+            const val = computeBucketValue(bucket, cfg.yCol, cfg.yAgg, rows.length);
+            return {
+                name: displayCategoryValue(keyCol, k),
+                y: val !== null && val >= 0 ? val : 0,
+                n: bucket.length,
+                color: CHART_PALETTE[idx % CHART_PALETTE.length]
+            };
+        });
+
+        state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
+            chart: { type: "pie", animation: false },
+            title: { text: cfg.title || "Distribution", align: "left" },
+            subtitle: { text: `${getColLabel(keyCol)} · N = ${rows.length.toLocaleString("en-US")}`, align: "left" },
+            tooltip: {
+                pointFormatter: function () {
+                    return `<b>${SignalML.escapeHtml(this.name)}</b>: ${formatMetricValue(this.y, fmtAgg)} (${Number(this.percentage || 0).toFixed(2)}%, n=${this.n})`;
+                }
+            },
+            plotOptions: {
+                pie: {
+                    innerSize: "42%",
+                    allowPointSelect: true,
+                    borderWidth: 1,
+                    borderColor: SignalML.getThemePalette().surface2,
+                    dataLabels: {
+                        enabled: keys.length <= 14,
+                        format: "{point.name}: {point.percentage:.1f}%",
+                        style: {
+                            color: SignalML.getThemePalette().textSecondary,
+                            textOutline: "none",
+                            fontSize: "11px"
+                        }
+                    }
+                }
+            },
+            series: [{ name: getColLabel(keyCol), data: data }]
+        });
+    }
+
+    function renderScatterCustomChart(canvasEl, cfg, rows, xTitle, yTitle) {
+        const xInfo = state.colMap[cfg.xCol];
+        const xIsNumeric = xInfo && xInfo.kind === "numeric";
+        const groupCol = cfg.groupCol || "";
+
+        // If Y is raw numeric -> sample-level scatter; otherwise aggregated scatter per X/Group
+        const useRaw = cfg.yAgg === "raw" && cfg.yCol !== "__count__" && cfg.yCol !== "__pct__";
+
+        let xCategories = null;
+        let xCatIndexMap = null;
+        if (!xIsNumeric) {
+            const keys = Array.from(new Set(rows.map((r) => formatGroupKey(r[cfg.xCol])))).sort(naturalCompare);
+            xCategories = keys.map((k) => displayCategoryValue(cfg.xCol, k));
+            xCatIndexMap = new Map(keys.map((k, idx) => [k, idx]));
+        }
+
+        const seriesMap = new Map();
+        if (useRaw) {
+            rows.forEach((r, rowIdx) => {
+                const yv = toFiniteNumber(r[cfg.yCol]);
+                if (yv === null) return;
+                let xv;
+                if (xIsNumeric) {
+                    xv = toFiniteNumber(r[cfg.xCol]);
+                    if (xv === null) return;
+                } else {
+                    const baseIdx = xCatIndexMap.get(formatGroupKey(r[cfg.xCol]));
+                    if (baseIdx === undefined) return;
+                    // Deterministic subtle jitter within [-0.22, 0.22] so overlapping points are visible
+                    const jitter = (((rowIdx * 2654435761) % 1000) / 1000 - 0.5) * 0.44;
+                    xv = baseIdx + jitter;
+                }
+                const gk = groupCol ? formatGroupKey(r[groupCol]) : "__all__";
+                if (!seriesMap.has(gk)) seriesMap.set(gk, []);
+                seriesMap.get(gk).push({
+                    x: xv,
+                    y: yv,
+                    sampleId: r.sample_id,
+                    clusterDisplay: displayCategoryValue("cluster_label", formatGroupKey(r.cluster_label))
+                });
+            });
+        } else {
+            // Aggregated scatter
+            const grouped = new Map();
+            rows.forEach((r) => {
+                const xk = formatGroupKey(r[cfg.xCol]);
+                const gk = groupCol ? formatGroupKey(r[groupCol]) : "__all__";
+                const bKey = `${xk}\u0000${gk}`;
+                if (!grouped.has(bKey)) grouped.set(bKey, { xk, gk, items: [] });
+                grouped.get(bKey).items.push(r);
+            });
+            grouped.forEach(({ xk, gk, items }) => {
+                const yv = computeBucketValue(items, cfg.yCol, cfg.yAgg, rows.length);
+                if (yv === null) return;
+                const xv = xIsNumeric ? toFiniteNumber(xk) : xCatIndexMap.get(xk);
+                if (xv === null || xv === undefined) return;
+                if (!seriesMap.has(gk)) seriesMap.set(gk, []);
+                seriesMap.get(gk).push({ x: xv, y: yv, n: items.length });
+            });
+        }
+
+        const gKeys = Array.from(seriesMap.keys()).sort(naturalCompare);
+        const series = gKeys.map((gk, idx) => ({
+            name: groupCol ? displayCategoryValue(groupCol, gk) : yTitle,
+            color: CHART_PALETTE[idx % CHART_PALETTE.length],
+            data: seriesMap.get(gk),
+            marker: { radius: useRaw ? 3.5 : 5, symbol: "circle" }
+        }));
+
+        state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
+            chart: { type: "scatter", zoomType: "xy", animation: false },
+            title: { text: cfg.title || "Scatter Plot", align: "left" },
+            subtitle: { text: `${useRaw ? "Sample-level" : `Aggregated (${cfg.yAgg})`} · N = ${rows.length.toLocaleString("en-US")}`, align: "left" },
+            xAxis: xCategories
+                ? { categories: xCategories, title: { text: xTitle } }
+                : { title: { text: xTitle } },
+            yAxis: { title: { text: yTitle } },
+            legend: { enabled: Boolean(groupCol) },
+            tooltip: {
+                pointFormatter: function () {
+                    const idPart = this.sampleId !== undefined ? `ID: <b>${SignalML.escapeHtml(this.sampleId)}</b> (${SignalML.escapeHtml(this.clusterDisplay)})<br/>` : "";
+                    const nPart = this.n !== undefined ? `<br/>n = ${this.n}` : "";
+                    const xDisp = xCategories ? xCategories[Math.round(this.x)] : formatMetricValue(this.x, "mean");
+                    return `${idPart}${SignalML.escapeHtml(xTitle)}: <b>${xDisp}</b><br/>${SignalML.escapeHtml(yTitle)}: <b>${formatMetricValue(this.y, "mean")}</b>${nPart}`;
+                }
+            },
+            plotOptions: {
+                scatter: {
+                    turboThreshold: 0
+                }
+            },
+            series: series
+        });
+    }
+
+    /**
+     * Renders a publication-grade Mean ± 1 SD (sample std, ddof=1) Error Bar chart
+     * using ONLY core Highcharts series types (column + native line whisker segments),
+     * ensuring 100% offline compatibility and exact SVG/PDF cloning for Academic Save.
+     */
+    function renderErrorBarCustomChart(canvasEl, cfg, rows, xTitle, yTitle) {
+        const yCol = cfg.yCol;
+        if (yCol === "__count__" || yCol === "__pct__") {
+            state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
+                chart: { type: "column", animation: false },
+                title: { text: cfg.title || "Mean ± Std Error Bar", align: "left" },
+                subtitle: { text: "Select a numeric Y-Axis column for Mean ± SD error bars", align: "left" },
+                series: []
+            });
+            return;
+        }
+
+        const xCol = cfg.xCol;
+        const groupCol = cfg.groupCol || "";
+        const xKeysSet = new Set();
+        const gKeysSet = new Set();
+        const buckets = new Map();
+
+        rows.forEach((r) => {
+            const xk = formatGroupKey(r[xCol]);
+            const gk = groupCol ? formatGroupKey(r[groupCol]) : "__all__";
+            xKeysSet.add(xk);
+            gKeysSet.add(gk);
+            const bKey = `${xk}\u0000${gk}`;
+            if (!buckets.has(bKey)) buckets.set(bKey, []);
+            const fv = toFiniteNumber(r[yCol]);
+            if (fv !== null) buckets.get(bKey).push(fv);
+        });
+
+        const xKeys = Array.from(xKeysSet).sort(naturalCompare);
+        const gKeys = Array.from(gKeysSet).sort(naturalCompare);
+        const categories = xKeys.map((xk) => displayCategoryValue(xCol, xk));
+
+        const pal = SignalML.getThemePalette();
+        const whiskerColor = pal.textPrimary;
+        const numSeries = gKeys.length;
+        const groupWidth = 0.72; // matches Highcharts groupPadding: 0.14
+        const slotWidth = groupWidth / Math.max(1, numSeries);
+        const capHalf = Math.min(0.12, slotWidth * 0.28);
+
+        const series = [];
+        const whiskerPoints = [];
+
+        gKeys.forEach((gk, gIdx) => {
+            const isSingle = !groupCol;
+            const offset = numSeries === 1 ? 0 : -groupWidth / 2 + slotWidth * (gIdx + 0.5);
+
+            const colData = xKeys.map((xk, xIdx) => {
+                const vals = buckets.get(`${xk}\u0000${gk}`) || [];
+                const st = computeStats(vals);
+                if (st.mean !== null && st.std !== null && st.std > 0) {
+                    const cx = xIdx + offset;
+                    const lo = st.mean - st.std;
+                    const hi = st.mean + st.std;
+                    // Vertical stem
+                    whiskerPoints.push([cx, lo], [cx, hi], [cx, null]);
+                    // Top cap
+                    whiskerPoints.push([cx - capHalf, hi], [cx + capHalf, hi], [cx, null]);
+                    // Bottom cap
+                    whiskerPoints.push([cx - capHalf, lo], [cx + capHalf, lo], [cx, null]);
+                }
+                return {
+                    y: st.mean,
+                    std: st.std,
+                    n: st.n,
+                    color: isSingle && xKeys.length <= 16 ? CHART_PALETTE[xIdx % CHART_PALETTE.length] : undefined
+                };
+            });
+
+            series.push({
+                type: "column",
+                name: isSingle ? `${getColLabel(yCol)} (Mean)` : displayCategoryValue(groupCol, gk),
+                color: CHART_PALETTE[gIdx % CHART_PALETTE.length],
+                colorByPoint: isSingle && xKeys.length <= 16,
+                data: colData,
+                zIndex: 1
+            });
+        });
+
+        if (whiskerPoints.length > 0) {
+            series.push({
+                type: "line",
+                name: "±1 SD (ddof=1)",
+                color: whiskerColor,
+                lineWidth: 1.75,
+                marker: { enabled: false },
+                states: { hover: { enabled: false } },
+                enableMouseTracking: false,
+                showInLegend: true,
+                connectNulls: false,
+                zIndex: 5,
+                data: whiskerPoints
+            });
+        }
+
+        state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
+            chart: { type: "column", animation: false },
+            title: { text: cfg.title || `${getColLabel(yCol)} (Mean ± SD)`, align: "left" },
+            subtitle: { text: `Error bars show ±1 sample SD (ddof=1) · N = ${rows.length.toLocaleString("en-US")}`, align: "left" },
+            xAxis: {
+                categories: categories,
+                title: { text: xTitle }
+            },
+            yAxis: {
+                title: { text: yTitle }
+            },
+            legend: { enabled: true },
+            plotOptions: {
+                column: {
+                    groupPadding: 0.14,
+                    pointPadding: 0.06,
+                    borderWidth: 0,
+                    borderRadius: 2
+                }
+            },
+            tooltip: {
+                pointFormatter: function () {
+                    const meanStr = formatMetricValue(this.y, "mean");
+                    const stdStr = this.std !== null && this.std !== undefined ? formatMetricValue(this.std, "std") : "— (n<2)";
+                    return `<span style="color:${this.color}">\u25CF</span> ${SignalML.escapeHtml(this.series.name)}: <b>${meanStr} ± ${stdStr}</b> (n=${this.n})<br/>`;
+                }
+            },
+            series: series
+        });
+    }
+
+    /**
+     * Renders a 2D Cross-Tab Heatmap using core Highcharts (scatter + SVG rect cell renderer
+     * in chart.events.render) so it works 100% offline without modules/heatmap.js AND clones
+     * cleanly at any journal aspect ratio when exported.
+     */
+    function renderHeatmapCustomChart(canvasEl, cfg, rows, xTitle, yTitle) {
+        const xCol = cfg.xCol;
+        const yCatCol = cfg.groupCol || getGroupableColumns().find((c) => c.name !== xCol)?.name || xCol;
+        const xKeysSet = new Set();
+        const yKeysSet = new Set();
+        const cellBuckets = new Map();
+
+        rows.forEach((r) => {
+            const xk = formatGroupKey(r[xCol]);
+            const yk = formatGroupKey(r[yCatCol]);
+            xKeysSet.add(xk);
+            yKeysSet.add(yk);
+            const key = `${xk}\u0000${yk}`;
+            if (!cellBuckets.has(key)) cellBuckets.set(key, []);
+            cellBuckets.get(key).push(r);
+        });
+
+        const xKeys = Array.from(xKeysSet).sort(naturalCompare);
+        const yKeys = Array.from(yKeysSet).sort(naturalCompare);
+        const xCats = xKeys.map((k) => displayCategoryValue(xCol, k));
+        const yCats = yKeys.map((k) => displayCategoryValue(yCatCol, k));
+
+        const fmtAgg = cfg.yCol === "__count__" ? "count" : (cfg.yCol === "__pct__" ? "pct_total" : cfg.yAgg);
+        const cells = [];
+        let minVal = Infinity;
+        let maxVal = -Infinity;
+
+        xKeys.forEach((xk, xi) => {
+            yKeys.forEach((yk, yi) => {
+                const bucket = cellBuckets.get(`${xk}\u0000${yk}`) || [];
+                const val = computeBucketValue(bucket, cfg.yCol, cfg.yAgg, rows.length);
+                if (val !== null && Number.isFinite(val)) {
+                    if (val < minVal) minVal = val;
+                    if (val > maxVal) maxVal = val;
+                }
+                cells.push({
+                    x: xi,
+                    y: yi,
+                    val: val,
+                    n: bucket.length,
+                    pct: rows.length > 0 ? (100.0 * bucket.length) / rows.length : 0,
+                    xName: xCats[xi],
+                    yName: yCats[yi]
+                });
+            });
+        });
+
+        const pal = SignalML.getThemePalette();
+        const isDark = pal.theme === "dark";
+        const lowHex = isDark ? "#1a2332" : "#e8f3ff";
+        const highHex = "#0077e6";
+        const span = maxVal > minVal ? (maxVal - minVal) : 1;
+
+        const points = cells.map((c) => {
+            const t = c.val === null ? 0 : (maxVal === minVal ? (c.val > 0 ? 0.75 : 0) : (c.val - minVal) / span);
+            const fill = c.val === null ? pal.surface3 : interpolateColor(lowHex, highHex, t);
+            const textColor = c.val === null ? pal.textMuted : (isLightRgb(fill) ? "#111113" : "#ffffff");
+            return {
+                x: c.x,
+                y: c.y,
+                val: c.val,
+                n: c.n,
+                pct: c.pct,
+                xName: c.xName,
+                yName: c.yName,
+                cellFill: fill,
+                cellTextColor: textColor,
+                cellLabel: formatMetricValue(c.val, fmtAgg),
+                marker: {
+                    symbol: "square",
+                    radius: 10,
+                    fillColor: "rgba(0,0,0,0)",
+                    lineWidth: 0
+                }
+            };
+        });
+
+        const yAxisLabel = cfg.yLabel.trim() || getColLabel(yCatCol);
+
+        state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
+            chart: {
+                type: "scatter",
+                animation: false,
+                events: {
+                    render: function () {
+                        const chart = this;
+                        if (chart._hmGroup) {
+                            chart._hmGroup.destroy();
+                            chart._hmGroup = null;
+                        }
+                        const xAx = chart.xAxis && chart.xAxis[0];
+                        const yAx = chart.yAxis && chart.yAxis[0];
+                        const ser = chart.series && chart.series[0];
+                        if (!xAx || !yAx || !ser || !ser.points) return;
+
+                        const grp = chart.renderer.g("heatmap-cells").attr({ zIndex: 2 }).add();
+                        chart._hmGroup = grp;
+                        const borderStroke = SignalML.getThemePalette().surface2;
+                        const showText = xCats.length * yCats.length <= 120;
+
+                        ser.points.forEach((pt) => {
+                            const x1 = xAx.toPixels(pt.x - 0.5, false);
+                            const x2 = xAx.toPixels(pt.x + 0.5, false);
+                            const y1 = yAx.toPixels(pt.y - 0.5, false);
+                            const y2 = yAx.toPixels(pt.y + 0.5, false);
+                            const rx = Math.min(x1, x2);
+                            const ry = Math.min(y1, y2);
+                            const rw = Math.max(2, Math.abs(x2 - x1));
+                            const rh = Math.max(2, Math.abs(y2 - y1));
+
+                            chart.renderer
+                                .rect(rx, ry, rw, rh, 2)
+                                .attr({
+                                    fill: pt.cellFill || "#0090ff",
+                                    stroke: borderStroke,
+                                    "stroke-width": 1
+                                })
+                                .add(grp);
+
+                            if (showText && rw >= 26 && rh >= 18) {
+                                chart.renderer
+                                    .text(pt.cellLabel, rx + rw / 2, ry + rh / 2 + 4)
+                                    .attr({ align: "center", zIndex: 3 })
+                                    .css({
+                                        color: pt.cellTextColor || "#ffffff",
+                                        fontSize: rw < 42 ? "10px" : "11px",
+                                        fontWeight: "600",
+                                        fontFamily: '"JetBrains Mono", monospace',
+                                        pointerEvents: "none"
+                                    })
+                                    .add(grp);
+                            }
+                        });
+                    }
+                }
+            },
+            title: { text: cfg.title || `${getColLabel(xCol)} × ${getColLabel(yCatCol)}`, align: "left" },
+            subtitle: { text: `Cell value: ${yTitle} · N = ${rows.length.toLocaleString("en-US")}`, align: "left" },
+            xAxis: {
+                categories: xCats,
+                min: 0,
+                max: Math.max(0, xCats.length - 1),
+                gridLineWidth: 0,
+                title: { text: xTitle }
+            },
+            yAxis: {
+                categories: yCats,
+                min: 0,
+                max: Math.max(0, yCats.length - 1),
+                reversed: true,
+                gridLineWidth: 0,
+                title: { text: yAxisLabel }
+            },
+            legend: { enabled: false },
+            tooltip: {
+                pointFormatter: function () {
+                    return `<b>${SignalML.escapeHtml(this.xName)} × ${SignalML.escapeHtml(this.yName)}</b><br/>` +
+                        `${SignalML.escapeHtml(yTitle)}: <b>${SignalML.escapeHtml(this.cellLabel)}</b><br/>` +
+                        `Samples: <b>${this.n}</b> (${Number(this.pct).toFixed(2)}%)`;
+                }
+            },
+            plotOptions: {
+                scatter: {
+                    turboThreshold: 0,
+                    states: { hover: { enabled: false } }
+                }
+            },
+            series: [{ name: yTitle, data: points, zIndex: 4 }]
+        });
+    }
+
+    /* ------------------------------------------------------------------------
+     * Event Binding
+     * ------------------------------------------------------------------------ */
+
+    function bindEvents() {
+        document.getElementById("ca-run-select").addEventListener("change", (e) => {
+            if (e.target.value) selectClusteringRun(e.target.value);
+        });
+
+        document.getElementById("ca-refresh-btn").addEventListener("click", () => {
+            loadClusteringRuns();
+        });
+
+        // Row Grouping Chips (move left/right/remove)
+        document.getElementById("ca-row-cols-chips").addEventListener("click", async (e) => {
+            const btn = e.target.closest("[data-action]");
+            if (!btn) return;
+            const action = btn.getAttribute("data-action");
+            const idx = Number(btn.getAttribute("data-idx"));
+            if (!Number.isInteger(idx) || idx < 0 || idx >= state.rowCols.length) return;
+
+            if (action === "move-left" && idx > 0) {
+                const tmp = state.rowCols[idx - 1];
+                state.rowCols[idx - 1] = state.rowCols[idx];
+                state.rowCols[idx] = tmp;
+            } else if (action === "move-right" && idx < state.rowCols.length - 1) {
+                const tmp = state.rowCols[idx + 1];
+                state.rowCols[idx + 1] = state.rowCols[idx];
+                state.rowCols[idx] = tmp;
+            } else if (action === "remove" && state.rowCols.length > 1) {
+                state.rowCols.splice(idx, 1);
+            }
+            state.sortCol = null;
+            renderRowColChips();
+            await refreshPivotTable();
+        });
+
+        // Add Row Grouping Column
+        document.getElementById("ca-add-row-col-select").addEventListener("change", async (e) => {
+            const col = e.target.value;
+            if (!col) return;
+            if (!state.rowCols.includes(col)) {
+                state.rowCols.push(col);
+            }
+            e.target.value = "";
+            state.sortCol = null;
+            renderRowColChips();
+            await refreshPivotTable();
+        });
+
+        // Pivot Column (Cross-Tab)
+        document.getElementById("ca-col-col-select").addEventListener("change", async (e) => {
+            state.colCol = e.target.value || "";
+            state.sortCol = null;
+            await refreshPivotTable();
+        });
+
+        // Value Metric (Aggregation)
+        document.getElementById("ca-agg-select").addEventListener("change", async (e) => {
+            state.agg = e.target.value || "count";
+            syncValueColEnabled();
+            state.sortCol = null;
+            await refreshPivotTable();
+        });
+
+        // Numeric Value Column
+        document.getElementById("ca-value-col-select").addEventListener("change", async (e) => {
+            state.valueCol = e.target.value || "";
+            await refreshPivotTable();
+        });
+
+        // Reset Pivot
+        document.getElementById("ca-reset-pivot-btn").addEventListener("click", async () => {
+            state.rowCols = ["cluster_label"];
+            state.colCol = "";
+            state.agg = "count";
+            state.filters = {};
+            state.sortCol = null;
+            populatePivotControls();
+            renderActiveFilterChips();
+            renderMetaStrip();
+            await refreshPivotTable();
+            renderAllCustomCharts();
+        });
+
+        // Export CSV & Copy LaTeX
+        document.getElementById("ca-export-csv-btn").addEventListener("click", exportPivotCsv);
+        document.getElementById("ca-copy-latex-btn").addEventListener("click", copyPivotLatex);
+
+        // Pivot Summary Chart Mode
+        document.getElementById("ca-pivot-chart-mode").addEventListener("change", (e) => {
+            state.pivotChartMode = e.target.value || "grouped";
+            renderPivotSummaryChart();
+        });
+
+        // Filter Panel Toggle
+        document.getElementById("ca-toggle-filter-btn").addEventListener("click", () => {
+            const panel = document.getElementById("ca-filter-panel");
+            panel.style.display = panel.style.display === "none" ? "block" : "none";
+        });
+
+        document.getElementById("ca-filter-col-select").addEventListener("change", (e) => {
+            renderFilterValueCheckboxes(e.target.value);
+        });
+
+        document.getElementById("ca-filter-select-all-btn").addEventListener("click", () => {
+            const col = document.getElementById("ca-filter-col-select").value;
+            const info = state.colMap[col];
+            if (!info) return;
+            state.filterDraftSelected = new Set(info.distinct_values || []);
+            document.querySelectorAll("#ca-filter-values-list .ca-val-toggle").forEach((b) => b.classList.add("selected"));
+        });
+
+        document.getElementById("ca-filter-clear-col-btn").addEventListener("click", () => {
+            state.filterDraftSelected.clear();
+            document.querySelectorAll("#ca-filter-values-list .ca-val-toggle").forEach((b) => b.classList.remove("selected"));
+        });
+
+        document.getElementById("ca-filter-apply-btn").addEventListener("click", async () => {
+            const col = document.getElementById("ca-filter-col-select").value;
+            const info = state.colMap[col];
+            if (!col || !info) return;
+            const allDistinct = info.distinct_values || [];
+            const selected = Array.from(state.filterDraftSelected);
+
+            if (selected.length === 0) {
+                SignalML.toast("Select at least one value, or click 'Remove Column Filter'", "warning");
+                return;
+            }
+            if (selected.length >= allDistinct.length) {
+                delete state.filters[col];
+            } else {
+                state.filters[col] = selected;
+            }
+            renderActiveFilterChips();
+            renderMetaStrip();
+            await refreshPivotTable();
+            renderAllCustomCharts();
+        });
+
+        document.getElementById("ca-filter-remove-col-btn").addEventListener("click", async () => {
+            const col = document.getElementById("ca-filter-col-select").value;
+            if (!col) return;
+            delete state.filters[col];
+            renderFilterValueCheckboxes(col);
+            renderActiveFilterChips();
+            renderMetaStrip();
+            await refreshPivotTable();
+            renderAllCustomCharts();
+        });
+
+        document.getElementById("ca-clear-all-filters-btn").addEventListener("click", async () => {
+            state.filters = {};
+            const col = document.getElementById("ca-filter-col-select").value;
+            if (col) renderFilterValueCheckboxes(col);
+            renderActiveFilterChips();
+            renderMetaStrip();
+            await refreshPivotTable();
+            renderAllCustomCharts();
+        });
+
+        // Dynamic Custom Chart Workspace buttons
+        document.getElementById("ca-add-chart-btn").addEventListener("click", () => {
+            addCustomChart({}, true);
+        });
+
+        document.getElementById("ca-preset-errorbar-btn").addEventListener("click", () => {
+            const nums = getNumericColumns();
+            const targetNum = nums.find((c) => c.name === "sig_rms")?.name || nums.find((c) => c.name === "confidence")?.name || nums[0]?.name || "__count__";
+            addCustomChart({
+                title: `${getColLabel(targetNum)} (Mean ± SD) by Cluster`,
+                chartType: "errorbar",
+                xCol: "cluster_label",
+                yCol: targetNum,
+                yAgg: "mean",
+                groupCol: ""
+            }, true);
+        });
+
+        document.getElementById("ca-preset-heatmap-btn").addEventListener("click", () => {
+            const otherCat = getGroupableColumns().find((c) => c.kind === "categorical" && c.name !== "cluster_label")
+                || getGroupableColumns().find((c) => c.name !== "cluster_label");
+            const yCat = otherCat ? otherCat.name : "cluster_label";
+            addCustomChart({
+                title: `Cluster × ${getColLabel(yCat)} Heatmap`,
+                chartType: "heatmap",
+                xCol: "cluster_label",
+                yCol: "__count__",
+                yAgg: "mean",
+                groupCol: yCat
+            }, true);
+        });
+
+        // Re-render custom charts & pivot chart on dark/light theme toggle
+        window.addEventListener("signalml:themechange", () => {
+            if (state.pivotData) renderPivotSummaryChart();
+            renderAllCustomCharts();
+        });
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+        bindEvents();
+        loadClusteringRuns();
+    });
+})();
