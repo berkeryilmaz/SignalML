@@ -385,7 +385,7 @@
                 <tr>
                     <th>Date</th>
                     <th>Algorithm</th>
-                    <th>Source</th>
+                    <th>Dataset / Source</th>
                     <th>Parameters</th>
                     <th class="num">Silhouette</th>
                     <th class="text-right">Actions</th>
@@ -1197,6 +1197,42 @@
     // =========================================================================
     // Saved Clustering Runs CRUD
     // =========================================================================
+    function formatSavedRunSource(r) {
+        const escape = (s) => (window.SignalML && typeof SignalML.escapeHtml === "function")
+            ? SignalML.escapeHtml(s == null ? "" : String(s))
+            : String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+        const rawDatasetName = (r && r.dataset_name) ? String(r.dataset_name) : "(Deleted Dataset)";
+        const isDeleted = !r || !r.dataset_name || rawDatasetName === "(Deleted Dataset)";
+        const countNum = (r && r.num_samples !== null && r.num_samples !== undefined && Number.isFinite(Number(r.num_samples)))
+            ? Number(r.num_samples)
+            : null;
+        const countSuffix = countNum !== null ? ` (${countNum.toLocaleString()})` : "";
+
+        const isFeatures = r && (r.source_type === "features" || r.source_type === "feature");
+        let featureSuffix = "";
+        if (isFeatures && r.source_name) {
+            const marker = " · Features: ";
+            const idx = String(r.source_name).indexOf(marker);
+            if (idx !== -1) {
+                featureSuffix = String(r.source_name).slice(idx);
+            } else if (String(r.source_name) !== rawDatasetName) {
+                featureSuffix = ` · Features: ${r.source_name}`;
+            }
+        }
+
+        const fullTitle = `${rawDatasetName}${countSuffix}${featureSuffix}`;
+        const nameClass = isDeleted ? "text-muted" : "fw-500";
+        const nameStyle = isDeleted ? ' style="font-style: italic;"' : "";
+        const countHtml = countSuffix ? `<span class="text-secondary">${escape(countSuffix)}</span>` : "";
+        const featureHtml = featureSuffix ? `<span class="text-muted">${escape(featureSuffix)}</span>` : "";
+
+        return {
+            title: escape(fullTitle),
+            html: `<span class="${nameClass}"${nameStyle}>${escape(rawDatasetName)}</span>${countHtml}${featureHtml}`
+        };
+    }
+
     async function loadSavedClusterings() {
         const tbody = document.getElementById("saved-clusterings-body");
         const badge = document.getElementById("saved-runs-count-badge");
@@ -1225,12 +1261,13 @@
                 }
 
                 const silColorClass = sil !== "—" && Number(sil) > 0.4 ? "text-success fw-600" : "mono";
+                const sourceDisplay = formatSavedRunSource(r);
 
                 return `
                     <tr>
                         <td class="text-sm text-secondary">${dateStr}</td>
                         <td>${algoBadge}</td>
-                        <td class="text-sm">${r.source_type || 'dataset'}</td>
+                        <td class="text-sm" title="${sourceDisplay.title}">${sourceDisplay.html}</td>
                         <td class="mono text-micro text-muted truncate max-w-sm" title="${paramsSummary}">${paramsSummary || '—'}</td>
                         <td class="num ${silColorClass}">${sil}</td>
                         <td class="text-right">
