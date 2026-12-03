@@ -259,27 +259,91 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
     },
     # Neural Networks & Features
     "nn_model": {
-        "display_name": "Neural Network Model",
+        "display_name": "Load Saved Model",
         "category": "Model & Inference",
-        "description": "Loads a trained neural network model",
+        "description": "Loads a saved neural network model from the project",
         "inputs": [],
         "outputs": [{"name": "model", "type": PortType.MODEL}],
         "parameters": {
-            "model_id": {"type": "string", "default": ""}
+            "model_id": {"type": "string", "default": "", "description": "Saved project model"}
+        }
+    },
+    "model_train": {
+        "display_name": "Train Model",
+        "category": "Model & Inference",
+        "description": "Trains a connected/saved Keras model or built-in architecture preset on signals",
+        "inputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY},
+            {"name": "model", "type": PortType.MODEL}
+        ],
+        "outputs": [
+            {"name": "trained_model", "type": PortType.MODEL},
+            {"name": "metrics", "type": PortType.ANY}
+        ],
+        "parameters": {
+            "architecture": {
+                "type": "select",
+                "options": ["autoencoder_1d", "cnn1d_classifier", "mlp_classifier", "saved_model"],
+                "default": "autoencoder_1d"
+            },
+            "model_id": {"type": "string", "default": "", "description": "Optional saved model to train"},
+            "model_name": {"type": "string", "default": "", "description": "Name for trained model"},
+            "epochs": {"type": "int", "default": 10, "min": 1},
+            "batch_size": {"type": "int", "default": 32, "min": 1},
+            "learning_rate": {"type": "float", "default": 0.001, "min": 1e-6},
+            "validation_split": {"type": "float", "default": 0.2, "min": 0.0, "max": 0.5},
+            "latent_dim": {"type": "int", "default": 16, "min": 2},
+            "optimizer": {"type": "select", "options": ["adam", "adamw", "sgd", "rmsprop"], "default": "adam"}
+        }
+    },
+    "model_predict": {
+        "display_name": "Model Predict / Encode",
+        "category": "Model & Inference",
+        "description": "Runs forward pass (classification probabilities, regression, or reconstruction)",
+        "inputs": [
+            {"name": "model", "type": PortType.MODEL},
+            {"name": "signals", "type": PortType.SIGNAL}
+        ],
+        "outputs": [{"name": "predictions", "type": PortType.FEATURE_MATRIX}],
+        "parameters": {
+            "model_id": {"type": "string", "default": ""},
+            "batch_size": {"type": "int", "default": 64, "min": 1}
+        }
+    },
+    "model_evaluate": {
+        "display_name": "Model Evaluate",
+        "category": "Model & Inference",
+        "description": "Computes academic metrics (MSE/MAE/RMSE/R² or Accuracy/Macro-Precision/Recall/F1)",
+        "inputs": [
+            {"name": "model", "type": PortType.MODEL},
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "outputs": [
+            {"name": "metrics", "type": PortType.ANY},
+            {"name": "predictions", "type": PortType.FEATURE_MATRIX}
+        ],
+        "parameters": {
+            "model_id": {"type": "string", "default": ""},
+            "task": {"type": "select", "options": ["auto", "reconstruction", "classification", "regression"], "default": "auto"},
+            "batch_size": {"type": "int", "default": 64, "min": 1}
         }
     },
     "feature_extractor": {
         "display_name": "Feature Extractor",
         "category": "Model & Inference",
-        "description": "Extracts intermediate layer activations from model",
+        "description": "Extracts intermediate layer activations from a model (auto-picks bottleneck if blank)",
         "inputs": [
             {"name": "model", "type": PortType.MODEL},
             {"name": "signals", "type": PortType.SIGNAL}
         ],
         "outputs": [{"name": "features", "type": PortType.FEATURE_MATRIX}],
         "parameters": {
+            "model_id": {"type": "string", "default": ""},
             "layer_name": {"type": "string", "default": ""},
-            "batch_size": {"type": "int", "default": 32}
+            "batch_size": {"type": "int", "default": 32, "min": 1},
+            "save_features": {"type": "boolean", "default": True}
         }
     },
     # Clustering & Analysis
@@ -292,7 +356,8 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
         "parameters": {
             "n_clusters": {"type": "int", "default": 3, "min": 2},
             "standardize": {"type": "boolean", "default": True},
-            "random_state": {"type": "int", "default": 42}
+            "random_state": {"type": "int", "default": 42},
+            "save_run": {"type": "boolean", "default": True}
         }
     },
     "clustering_dbscan": {
@@ -304,7 +369,55 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
         "parameters": {
             "eps": {"type": "float", "default": 0.5, "min": 0.01},
             "min_samples": {"type": "int", "default": 5, "min": 1},
-            "standardize": {"type": "boolean", "default": True}
+            "standardize": {"type": "boolean", "default": True},
+            "save_run": {"type": "boolean", "default": True}
+        }
+    },
+    "clustering_hdbscan": {
+        "display_name": "HDBSCAN Clustering",
+        "category": "Clustering & Analysis",
+        "description": "Hierarchical density-based clustering",
+        "inputs": [{"name": "features", "type": PortType.FEATURE_MATRIX}],
+        "outputs": [{"name": "cluster_results", "type": PortType.CLUSTER_RESULTS}],
+        "parameters": {
+            "min_cluster_size": {"type": "int", "default": 5, "min": 2},
+            "min_samples": {"type": "int", "default": 5, "min": 1},
+            "cluster_selection_epsilon": {"type": "float", "default": 0.0, "min": 0.0},
+            "cluster_selection_method": {"type": "select", "options": ["eom", "leaf"], "default": "eom"},
+            "standardize": {"type": "boolean", "default": True},
+            "save_run": {"type": "boolean", "default": True}
+        }
+    },
+    "clustering_optics": {
+        "display_name": "OPTICS Clustering",
+        "category": "Clustering & Analysis",
+        "description": "Ordering points to identify the clustering structure",
+        "inputs": [{"name": "features", "type": PortType.FEATURE_MATRIX}],
+        "outputs": [{"name": "cluster_results", "type": PortType.CLUSTER_RESULTS}],
+        "parameters": {
+            "min_samples": {"type": "int", "default": 5, "min": 2},
+            "xi": {"type": "float", "default": 0.05, "min": 0.001, "max": 0.99},
+            "max_eps": {"type": "float", "default": 0.0, "min": 0.0},
+            "standardize": {"type": "boolean", "default": True},
+            "save_run": {"type": "boolean", "default": True}
+        }
+    },
+    "clustering_idec": {
+        "display_name": "IDEC Deep Clustering",
+        "category": "Clustering & Analysis",
+        "description": "Deep Embedded Clustering with Autoencoder neural network",
+        "inputs": [
+            {"name": "features", "type": PortType.FEATURE_MATRIX},
+            {"name": "model", "type": PortType.MODEL}
+        ],
+        "outputs": [{"name": "cluster_results", "type": PortType.CLUSTER_RESULTS}],
+        "parameters": {
+            "model_id": {"type": "string", "default": ""},
+            "n_clusters": {"type": "int", "default": 5, "min": 2},
+            "epochs": {"type": "int", "default": 15, "min": 0},
+            "pretrain_epochs": {"type": "int", "default": 5, "min": 0},
+            "gamma": {"type": "float", "default": 0.1, "min": 0.01},
+            "save_run": {"type": "boolean", "default": True}
         }
     },
     "pca_analysis": {
@@ -319,6 +432,19 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
         }
     },
     # Export
+    "save_dataset": {
+        "display_name": "Save Processed Dataset",
+        "category": "Export",
+        "description": "Persists processed signals or features as a dataset in the project",
+        "inputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "outputs": [{"name": "dataset", "type": PortType.DATASET}],
+        "parameters": {
+            "dataset_name": {"type": "string", "default": "Workflow Processed Dataset"}
+        }
+    },
     "signal_export": {
         "display_name": "Signal Export",
         "category": "Export",
@@ -345,13 +471,13 @@ def are_types_compatible(source_type: str, target_type: str) -> bool:
         return True
     if source_type == target_type:
         return True
-    
-    # Feature matrix can accept numeric arrays and signals
-    if target_type in (PortType.FEATURE_MATRIX, PortType.NUMERIC_ARRAY) and source_type in (PortType.SIGNAL, PortType.NUMERIC_ARRAY, PortType.FEATURE_MATRIX):
+
+    array_types = (PortType.SIGNAL, PortType.NUMERIC_ARRAY, PortType.FEATURE_MATRIX, PortType.PCA_COORDINATES)
+    if target_type in (PortType.FEATURE_MATRIX, PortType.NUMERIC_ARRAY, PortType.SIGNAL) and source_type in array_types:
         return True
-    if target_type == PortType.SIGNAL and source_type == PortType.NUMERIC_ARRAY:
+    if target_type == PortType.LABEL_ARRAY and source_type == PortType.CLUSTER_RESULTS:
         return True
-        
+
     return False
 
 
