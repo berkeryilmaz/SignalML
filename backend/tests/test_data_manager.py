@@ -970,6 +970,8 @@ def test_data_manager_template_cleanup_and_controls():
     assert "SignalML Workflow Guide" not in html
     assert "reg-auto-cnn-btn" not in html
     assert "Preview &amp; Filter Columns" not in html
+    assert "column-mgmt-panel" not in html
+    assert "btn-toggle-columns-pane" not in html
     assert "reg-split" not in html
     assert "useSequenceSuggestion" not in html
     for bad_cls in ("bg-subtle", "btn-accent", "align-items-center", "py-0", "opacity-75"):
@@ -984,7 +986,8 @@ def test_data_manager_template_cleanup_and_controls():
     assert 'value="&#9;"' in html
     assert '<option value="categorical"' in html
     assert 'id="schema-inspector-panel" class="tile mb-4 is-hidden"' in html
-    assert 'id="column-mgmt-panel" class="tile mb-4 is-hidden"' in html
+    assert 'id="btn-auto-exclude-ids"' in html
+    assert 'id="btn-enable-all-cols"' in html
     assert 'value="export_only"' in html
     assert 'id="btn-toggle-split-builder"' in html
     assert 'id="split-builder-panel"' in html
