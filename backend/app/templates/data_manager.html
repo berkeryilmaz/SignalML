@@ -199,7 +199,7 @@
         </div>
 
         <!-- 1D-Sequence Column Grouping Bar -->
-        <div class="tile mb-3">
+        <div class="tile mb-3" id="seq-grouping-bar">
             <div class="row-between mb-2 flex-wrap gap-2">
                 <span class="row fw-600 text-xs">{{ icon('zap', 'icon-xs') }} <span>1D-Sequence Channel Grouping (1D-CNN Multi-Channel)</span></span>
                 <span class="text-muted text-xs">Group sequential signal columns into multi-channel tensor inputs (raw amplitudes preserved)</span>
@@ -221,7 +221,7 @@
 
         <!-- Per-Column Schema Inspector Table -->
         <div class="row-between mb-2 gap-2">
-            <div class="text-xs text-muted">Configure column roles (Input, Target, ID Key, Excluded) and signal types (raw values preserved):</div>
+            <div class="text-xs text-muted" id="schema-mode-hint">Configure column roles (Input, Target, ID Key, Excluded) and signal types (raw values preserved):</div>
             <input type="text" id="schema-col-search" class="form-control form-control-sm max-w-sm" placeholder="Filter schema columns...">
         </div>
         <div class="table-responsive max-h-sm scroll-y" id="schema-table-wrap">
@@ -590,6 +590,7 @@
         filePath: null,
         schemaInitKey: null,
         allColumns: [],
+        signalColumns: [],
         excludedColumns: new Set(),
         activeColumns: [],
         suggestedIdCols: [],
@@ -656,28 +657,30 @@
             return;
         }
 
+        const isDatasetMode = previewState.mode === "dataset";
         const isCapped = !previewState.showAllSchemaCols && cols.length > WIDE_COL_RENDER_CAP;
         const visibleCols = isCapped ? cols.slice(0, WIDE_COL_RENDER_CAP) : cols;
 
         let html = visibleCols.map(c => {
             const role = c.inferred_role || "input";
             const type = c.inferred_type || "numeric";
+            const isLocked = isDatasetMode && (c.locked !== undefined ? Boolean(c.locked) : (role === "input" || role === "output" || role === "id"));
 
             let statusHtml = "";
             if (role === "id") {
-                statusHtml = `<span class="badge badge-warning">ID Key (Excluded)</span>`;
+                statusHtml = `<span class="badge badge-warning">${isLocked ? "ID Key (Locked)" : "ID Key (Excluded)"}</span>`;
             } else if (role === "ignore") {
-                statusHtml = `<span class="badge badge-danger">Excluded / Dropped</span>`;
+                statusHtml = `<span class="badge badge-danger">${isDatasetMode ? "Metadata (Ignored)" : "Excluded / Dropped"}</span>`;
             } else if (role === "export_only") {
                 statusHtml = `<span class="badge badge-info" title="Excluded from ML features &amp; always included in exports">Export Only</span>`;
             } else if (role === "output") {
-                statusHtml = `<span class="badge badge-success">Target</span>`;
+                statusHtml = `<span class="badge badge-success">${isLocked ? "Target (Locked)" : "Target"}</span>`;
             } else if (type === "sequence") {
                 const group = (previewState.sequenceGroups || []).find(g => (g.columns || []).includes(c.name));
                 const chName = group ? (group.channel_name || group.name) : "Signal";
-                statusHtml = `<span class="badge badge-accent">1D Signal (${SignalML.escapeHtml(chName)})</span>`;
+                statusHtml = `<span class="badge badge-accent">1D Signal (${SignalML.escapeHtml(chName)})${isLocked ? " — Locked" : ""}</span>`;
             } else {
-                statusHtml = `<span class="badge badge-mono">Raw Signal Value</span>`;
+                statusHtml = `<span class="badge badge-mono">${isLocked ? "Signal / Feature (Locked)" : "Raw Signal Value"}</span>`;
             }
 
             const sampleStr = (c.sample_values || [])
@@ -686,20 +689,35 @@
                 .join(", ") || "—";
             const escapedName = SignalML.escapeHtml(c.name);
 
+            let roleSelectHtml = "";
+            if (isDatasetMode && !isLocked) {
+                roleSelectHtml = `
+                    <select class="form-control form-control-sm text-xs" data-schema-action="role" data-col="${escapedName}">
+                        <option value="export_only" ${role === "export_only" ? "selected" : ""}>Export Only (No ML)</option>
+                        <option value="ignore" ${role === "ignore" ? "selected" : ""}>Ignore (Drop from Export)</option>
+                    </select>
+                `;
+            } else {
+                const lockAttr = isLocked ? ' disabled title="Locked to preserve registered model &amp; clustering alignment"' : "";
+                roleSelectHtml = `
+                    <select class="form-control form-control-sm text-xs" data-schema-action="role" data-col="${escapedName}"${lockAttr}>
+                        <option value="input" ${role === "input" ? "selected" : ""}>Input (Feature)</option>
+                        <option value="output" ${role === "output" ? "selected" : ""}>Output (Target)</option>
+                        <option value="id" ${role === "id" ? "selected" : ""}>ID (Sample ID)</option>
+                        <option value="export_only" ${role === "export_only" ? "selected" : ""}>Export Only (No ML)</option>
+                        <option value="ignore" ${role === "ignore" ? "selected" : ""}>Ignore (Drop)</option>
+                    </select>
+                `;
+            }
+
+            const typeLockAttr = isDatasetMode ? ' disabled title="Column types are fixed after registration"' : "";
+
             return `
                 <tr>
                     <td class="mono fw-600 text-primary">${escapedName}</td>
+                    <td>${roleSelectHtml}</td>
                     <td>
-                        <select class="form-control form-control-sm text-xs" data-schema-action="role" data-col="${escapedName}">
-                            <option value="input" ${role === "input" ? "selected" : ""}>Input (Feature)</option>
-                            <option value="output" ${role === "output" ? "selected" : ""}>Output (Target)</option>
-                            <option value="id" ${role === "id" ? "selected" : ""}>ID (Sample ID)</option>
-                            <option value="export_only" ${role === "export_only" ? "selected" : ""}>Export Only (No ML)</option>
-                            <option value="ignore" ${role === "ignore" ? "selected" : ""}>Ignore (Drop)</option>
-                        </select>
-                    </td>
-                    <td>
-                        <select class="form-control form-control-sm text-xs" data-schema-action="type" data-col="${escapedName}">
+                        <select class="form-control form-control-sm text-xs" data-schema-action="type" data-col="${escapedName}"${typeLockAttr}>
                             <option value="numeric" ${type === "numeric" ? "selected" : ""}>Numeric (Scalar)</option>
                             <option value="categorical" ${type === "categorical" ? "selected" : ""}>Categorical</option>
                             <option value="sequence" ${type === "sequence" ? "selected" : ""}>Sequential (1D-Signal)</option>
@@ -783,11 +801,53 @@
         }
     }
 
-    function updateColumnRole(colName, newRole) {
+    async function updateColumnRole(colName, newRole) {
         const item = (previewState.columnSchema || []).find(c => c.name === colName);
         if (!item) return;
 
         const prevRole = item.inferred_role;
+
+        if (previewState.mode === "dataset" && previewState.datasetId) {
+            const isLocked = item.locked !== undefined
+                ? Boolean(item.locked)
+                : (prevRole === "input" || prevRole === "output" || prevRole === "id");
+            if (isLocked || (newRole !== "export_only" && newRole !== "ignore")) {
+                SignalML.toast("Signal, label, and ID columns are locked after registration", "warning");
+                const searchVal = document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "";
+                renderSchemaInspector(searchVal);
+                return;
+            }
+            try {
+                const res = await fetch(`/api/data/${encodeURIComponent(previewState.datasetId)}/extra_columns`, {
+                    method: "PATCH",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        column_name: colName,
+                        role: newRole,
+                        offset: previewState.offset,
+                        max_rows: previewState.pageSize
+                    })
+                });
+                const data = await SignalML.safeJson(res);
+                if (!res.ok) {
+                    SignalML.toast(`Role update failed: ${SignalML.escapeHtml(data.detail || res.statusText)}`, "error");
+                    const searchVal = document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "";
+                    renderSchemaInspector(searchVal);
+                    return;
+                }
+                applyDatasetPreviewPayload(data);
+                SignalML.toast(
+                    `Updated '${SignalML.escapeHtml(colName)}' to ${newRole === "export_only" ? "Export Only" : "Ignore"}`,
+                    "success"
+                );
+            } catch (e) {
+                SignalML.toast(`Role update error: ${SignalML.escapeHtml(e.message)}`, "error");
+                const searchVal = document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "";
+                renderSchemaInspector(searchVal);
+            }
+            return;
+        }
+
         item.inferred_role = newRole;
         item._userSetRole = true;
 
@@ -1435,6 +1495,19 @@
         if (!tbody || !sourceSel) return;
 
         const sourceCol = sourceSel.value;
+        const keepSourceEl = document.getElementById("split-keep-source");
+        if (keepSourceEl) {
+            const srcSchema = (previewState.columnSchema || []).find(c => c.name === sourceCol);
+            const srcLocked = previewState.mode === "dataset" && srcSchema && Boolean(srcSchema.locked);
+            if (srcLocked) {
+                keepSourceEl.checked = true;
+                keepSourceEl.disabled = true;
+                keepSourceEl.title = "Core signal, label, and ID columns are always preserved on registered datasets";
+            } else {
+                keepSourceEl.disabled = false;
+                keepSourceEl.title = "";
+            }
+        }
         if (!sourceCol) {
             tbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted text-xs p-2">Select a source column to preview split parts...</td></tr>`;
             return;
@@ -1503,7 +1576,10 @@
             return;
         }
         const pills = rules.map((r, idx) => {
-            const targetNames = (r.targets || [])
+            const rawTargets = (Array.isArray(r.created_columns) && r.created_columns.length > 0)
+                ? r.created_columns
+                : (r.targets || r.new_columns || []);
+            const targetNames = rawTargets
                 .map(t => (typeof t === "string" ? t : (t && t.name ? t.name : "")))
                 .filter(Boolean)
                 .join(", ");
@@ -1519,7 +1595,7 @@
         bar.classList.remove("is-hidden");
     }
 
-    function applySplitRule() {
+    async function applySplitRule() {
         const sourceSel = document.getElementById("split-source-col");
         const delimEl = document.getElementById("split-delimiter");
         const regexEl = document.getElementById("split-use-regex");
@@ -1572,14 +1648,64 @@
             keep_source: keepSourceEl ? keepSourceEl.checked : true,
             export_only: exportOnlyEl ? exportOnlyEl.checked : true
         };
+
+        if (previewState.mode === "dataset" && previewState.datasetId) {
+            const applyBtn = document.getElementById("btn-apply-split");
+            if (applyBtn) applyBtn.disabled = true;
+            try {
+                const res = await fetch(`/api/data/${encodeURIComponent(previewState.datasetId)}/split_columns`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        ...rule,
+                        offset: previewState.offset,
+                        max_rows: previewState.pageSize
+                    })
+                });
+                const data = await SignalML.safeJson(res);
+                if (!res.ok) {
+                    SignalML.toast(`Split failed: ${SignalML.escapeHtml(data.detail || data.error || res.statusText)}`, "error");
+                    return;
+                }
+                applyDatasetPreviewPayload(data);
+                toggleSplitBuilder(false);
+                SignalML.toast(`Split '${SignalML.escapeHtml(sourceCol)}' applied and saved to dataset`, "success");
+            } catch (e) {
+                SignalML.toast(`Split Error: ${SignalML.escapeHtml(e.message)}`, "error");
+            } finally {
+                if (applyBtn) applyBtn.disabled = false;
+            }
+            return;
+        }
+
         previewState.columnSplits = [...(previewState.columnSplits || []), rule];
         renderActiveSplitsBar();
         toggleSplitBuilder(false);
         triggerRawPreview();
     }
 
-    function removeSplitRule(idx) {
+    async function removeSplitRule(idx) {
         if (!Array.isArray(previewState.columnSplits) || idx < 0 || idx >= previewState.columnSplits.length) return;
+
+        if (previewState.mode === "dataset" && previewState.datasetId) {
+            try {
+                const res = await fetch(
+                    `/api/data/${encodeURIComponent(previewState.datasetId)}/split_columns/${idx}?offset=${previewState.offset}&max_rows=${previewState.pageSize}`,
+                    { method: "DELETE" }
+                );
+                const data = await SignalML.safeJson(res);
+                if (!res.ok) {
+                    SignalML.toast(`Remove split failed: ${SignalML.escapeHtml(data.detail || data.error || res.statusText)}`, "error");
+                    return;
+                }
+                applyDatasetPreviewPayload(data);
+                SignalML.toast("Split rule removed from dataset", "info");
+            } catch (e) {
+                SignalML.toast(`Remove Split Error: ${SignalML.escapeHtml(e.message)}`, "error");
+            }
+            return;
+        }
+
         previewState.columnSplits.splice(idx, 1);
         renderActiveSplitsBar();
         triggerRawPreview();
@@ -1715,6 +1841,7 @@
         previewState.filePath = path || "";
         previewState.schemaInitKey = null;
         previewState.allColumns = [];
+        previewState.signalColumns = [];
         previewState.activeColumns = [];
         previewState.suggestedIdCols = [];
         previewState.excludedColumns = new Set();
@@ -1877,10 +2004,38 @@
         }
     }
 
+    function applyDatasetPreviewPayload(data) {
+        previewState.allColumns = data.columns || [];
+        previewState.activeColumns = data.columns || [];
+        previewState.signalColumns = data.signal_columns || [];
+        previewState.totalRows = data.row_count ?? data.total_rows ?? data.num_rows ?? 0;
+        previewState.previewRows = data.preview_rows || [];
+        previewState.sampleWaveforms = data.sample_waveforms || [];
+        previewState.offset = data.offset || 0;
+        previewState.columnSchema = Array.isArray(data.column_schema) ? data.column_schema : [];
+        previewState.columnSplits = Array.isArray(data.column_splits) ? data.column_splits : [];
+
+        const excluded = new Set(Array.isArray(data.excluded_columns) ? data.excluded_columns : []);
+        (previewState.columnSchema || []).forEach(c => {
+            if (c.inferred_role === "ignore" || c.inferred_role === "export_only" || c.inferred_role === "id") {
+                excluded.add(c.name);
+            }
+        });
+        previewState.excludedColumns = excluded;
+
+        renderPreviewUI(data, `Registered Dataset: ${data.name || ""}`);
+
+        const splitPanel = document.getElementById("split-builder-panel");
+        if (splitPanel && !splitPanel.classList.contains("is-hidden")) {
+            populateSplitSourceSelect();
+        }
+    }
+
     async function loadPreview(datasetId, offset = 0, opts = {}) {
         const regCard = document.getElementById("register-card");
         if (regCard) regCard.classList.add("is-hidden");
 
+        const isNewDataset = previewState.mode !== "dataset" || previewState.datasetId !== datasetId;
         previewState.mode = "dataset";
         previewState.datasetId = datasetId;
         previewState.offset = offset;
@@ -1889,7 +2044,13 @@
         previewState.sequenceGroups = [];
         previewState.suggestedSequenceGroups = [];
         previewState.columnSchema = [];
+        previewState.columnSplits = [];
         previewState.schemaInitKey = null;
+
+        if (isNewDataset) {
+            previewState.showAllSchemaCols = false;
+            toggleSplitBuilder(false);
+        }
 
         try {
             const res = await fetch(`/api/data/preview/${encodeURIComponent(datasetId)}?offset=${offset}&max_rows=${previewState.pageSize}`);
@@ -1899,18 +2060,7 @@
                 return;
             }
 
-            previewState.allColumns = data.columns || [];
-            previewState.activeColumns = data.columns || [];
-            previewState.totalRows = data.row_count ?? data.total_rows ?? data.num_rows ?? 0;
-            previewState.previewRows = data.preview_rows || [];
-            previewState.sampleWaveforms = data.sample_waveforms || [];
-            previewState.offset = data.offset || 0;
-
-            if (data.excluded_columns && data.excluded_columns.length > 0) {
-                previewState.excludedColumns = new Set(data.excluded_columns);
-            }
-
-            renderPreviewUI(data, `Registered Dataset: ${data.name || ""}`);
+            applyDatasetPreviewPayload(data);
             if (opts.scrollIntoView === true || (opts.scrollIntoView !== false && offset === 0)) {
                 const previewCard = document.getElementById("preview-card");
                 if (previewCard) previewCard.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1948,11 +2098,21 @@
 
         const isDatasetMode = previewState.mode === "dataset";
         const togglesRow = document.getElementById("preview-raw-toggles");
+        const filterColsBtn = document.getElementById("btn-toggle-columns-pane");
+        const seqGroupingBar = document.getElementById("seq-grouping-bar");
+        const schemaModeHint = document.getElementById("schema-mode-hint");
         const datasetInfoBar = document.getElementById("dataset-info-bar");
 
+        if (togglesRow) togglesRow.classList.remove("is-hidden");
+        if (filterColsBtn) filterColsBtn.classList.toggle("is-hidden", isDatasetMode);
+        if (seqGroupingBar) seqGroupingBar.classList.toggle("is-hidden", isDatasetMode);
+        if (schemaModeHint) {
+            schemaModeHint.textContent = isDatasetMode
+                ? "Signal, label, and ID columns are locked to preserve model & clustering alignment. Split any column into metadata or toggle extra columns between Export Only and Ignore:"
+                : "Configure column roles (Input, Target, ID Key, Excluded) and signal types (raw values preserved):";
+        }
+
         if (isDatasetMode) {
-            if (togglesRow) togglesRow.classList.add("is-hidden");
-            setPaneOpen("schema-inspector-panel", "btn-toggle-schema-pane", false);
             setPaneOpen("column-mgmt-panel", "btn-toggle-columns-pane", false);
             if (datasetInfoBar) {
                 let shapeStr = `(${totalR}, ${totalC})`;
@@ -1971,10 +2131,11 @@
                 const exportOnlyHtml = exportOnlyList.length > 0
                     ? `<div><strong>Export Only:</strong> ${exportOnlyList.map(c => `<span class="badge badge-info mono">${SignalML.escapeHtml(c)}</span>`).join(" ")}</div>`
                     : "";
+                const totalTableCols = Array.isArray(data.columns) ? data.columns.length : totalC;
 
                 datasetInfoBar.innerHTML = `
                     <div><strong>Rows:</strong> <span class="mono">${totalR}</span></div>
-                    <div><strong>Columns:</strong> <span class="mono">${totalC}</span></div>
+                    <div><strong>Signal Columns:</strong> <span class="mono">${totalC}</span>${totalTableCols !== totalC ? ` <span class="text-muted">(${totalTableCols} total)</span>` : ""}</div>
                     <div><strong>Tensor Shape:</strong> <span class="mono">${SignalML.escapeHtml(shapeStr)}</span></div>
                     <div><strong>Label Column:</strong> <span class="mono">${labelDisplay}</span></div>
                     <div><strong>Missing Strategy:</strong> <span class="mono">${missingDisplay}</span></div>
@@ -1984,7 +2145,6 @@
                 datasetInfoBar.classList.remove("is-hidden");
             }
         } else {
-            if (togglesRow) togglesRow.classList.remove("is-hidden");
             if (datasetInfoBar) {
                 datasetInfoBar.innerHTML = "";
                 datasetInfoBar.classList.add("is-hidden");
@@ -2004,7 +2164,17 @@
 
         syncExclusionDisplays();
 
-        if (!isDatasetMode) {
+        if (isDatasetMode) {
+            if ((!previewState.columnSchema || previewState.columnSchema.length === 0) && Array.isArray(data.column_schema)) {
+                previewState.columnSchema = data.column_schema;
+            }
+            if (Array.isArray(data.column_splits)) {
+                previewState.columnSplits = data.column_splits;
+            }
+            renderActiveSplitsBar();
+            renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
+            updateOutputTaskBadge();
+        } else {
             if ((!previewState.columnSchema || previewState.columnSchema.length === 0) && data.column_schema && data.column_schema.length > 0) {
                 previewState.columnSchema = data.column_schema;
             } else if ((!previewState.columnSchema || previewState.columnSchema.length === 0) && previewState.allColumns && previewState.allColumns.length > 0) {
@@ -2026,6 +2196,7 @@
                 }
             }
 
+            renderActiveSplitsBar();
             renderSchemaInspector(document.getElementById("schema-col-search") ? document.getElementById("schema-col-search").value : "");
             renderSequenceSuggestions();
             updateOutputTaskBadge();
@@ -2327,8 +2498,13 @@
         const countBadge = document.getElementById("active-cols-count-badge");
         if (countBadge) {
             const exportOnlyCount = cols.filter(c => roleByCol.get(String(c)) === "export_only").length;
+            const sigCount = Array.isArray(previewState.signalColumns) && previewState.signalColumns.length > 0
+                ? previewState.signalColumns.length
+                : cols.length;
             countBadge.textContent = previewState.mode === "dataset"
-                ? `Columns: ${cols.length}`
+                ? (exportOnlyCount > 0
+                    ? `Columns: ${cols.length} (${sigCount} signal, ${exportOnlyCount} export-only)`
+                    : (cols.length !== sigCount ? `Columns: ${cols.length} (${sigCount} signal)` : `Columns: ${cols.length}`))
                 : (exportOnlyCount > 0
                     ? `Visible: ${cols.length} cols (${previewState.excludedColumns.size} excluded from ML, ${exportOnlyCount} export-only)`
                     : `Active: ${cols.length} cols (${previewState.excludedColumns.size} excluded)`);
@@ -2338,8 +2514,8 @@
         displayCols.forEach(c => {
             const cStr = String(c);
             const role = roleByCol.get(cStr);
-            const isExportOnly = previewState.mode === "raw" && role === "export_only";
-            const isEx = previewState.mode === "raw" && previewState.excludedColumns.has(cStr) && !isExportOnly;
+            const isExportOnly = role === "export_only";
+            const isEx = (previewState.mode === "raw" ? previewState.excludedColumns.has(cStr) : role === "ignore") && !isExportOnly;
             html += `<th class="${isEx ? 'text-muted' : ''}">${SignalML.escapeHtml(cStr)}${isExportOnly ? ' <span class="badge badge-info">Export Only</span>' : ''}</th>`;
         });
         if (cols.length > 30) html += `<th>... +${cols.length - 30} more</th>`;
@@ -2357,8 +2533,8 @@
                 displayCols.forEach((c, cIdx) => {
                     const val = Array.isArray(row) ? row[cIdx] : undefined;
                     const role = roleByCol.get(String(c));
-                    const isExportOnly = previewState.mode === "raw" && role === "export_only";
-                    const isEx = previewState.mode === "raw" && previewState.excludedColumns.has(String(c)) && !isExportOnly;
+                    const isExportOnly = role === "export_only";
+                    const isEx = (previewState.mode === "raw" ? previewState.excludedColumns.has(String(c)) : role === "ignore") && !isExportOnly;
                     const formatted = typeof val === "number"
                         ? (Number.isFinite(val) ? val.toFixed(3) : "—")
                         : (val !== null && val !== undefined ? SignalML.escapeHtml(val) : "—");

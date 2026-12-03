@@ -874,8 +874,8 @@ def test_get_preview_column_alignment_matches_preview_rows_width(tmp_path):
 
     preview = DataManager.get_preview(res["id"], max_rows=3)
     assert preview["col_count"] == 3
-    assert len(preview["columns"]) == 3
-    assert preview["columns"] == ["s0", "s1", "s2"]
+    assert preview["signal_columns"] == ["s0", "s1", "s2"]
+    assert preview["columns"] == ["patient_id", "meta_note", "target", "s0", "s1", "s2"]
     for row in preview["preview_rows"]:
         assert len(row) == len(preview["columns"])
 
@@ -885,8 +885,10 @@ def test_get_preview_column_alignment_matches_preview_rows_width(tmp_path):
         metadata={"columns": ["raw_a", "raw_b", "raw_c", "raw_d", "raw_e"], "has_sequence": False, "pipeline_state": {}},
     )
     preview_fallback = DataManager.get_preview(res["id"], max_rows=3)
-    assert len(preview_fallback["columns"]) == len(preview_fallback["preview_rows"][0]) == 3
-    assert preview_fallback["columns"] == ["col_0", "col_1", "col_2"]
+    assert preview_fallback["col_count"] == 3
+    assert preview_fallback["signal_columns"] == ["col_0", "col_1", "col_2"]
+    assert len(preview_fallback["columns"]) == len(preview_fallback["preview_rows"][0])
+    assert preview_fallback["columns"][-3:] == ["col_0", "col_1", "col_2"]
 
 
 def test_resolve_sequence_columns_digits_in_prefix():
