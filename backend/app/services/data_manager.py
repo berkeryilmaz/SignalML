@@ -22,6 +22,10 @@ from app.core.database import get_db_connection
 from datetime import datetime, timezone
 
 
+class DatasetNotFoundError(ValueError):
+    """Raised when a requested dataset record does not exist in SQLite."""
+
+
 class DataManager:
     _COMMA_DECIMAL_RX = re.compile(r"^\s*[+-]?\d+,\d+(?:[eE][+-]?\d+)?\s*$")
 
@@ -1063,6 +1067,8 @@ class DataManager:
                 "has_header": has_header,
                 "sample_ids_count": len(sample_ids)
             }
+            if 'id_col_cand' in locals() and id_col_cand:
+                metadata["id_col"] = str(id_col_cand)
             if parsed_split_config:
                 metadata["split_config"] = parsed_split_config
 
@@ -1620,6 +1626,8 @@ class DataManager:
                 "has_tabular": X_tabular is not None,
             }
             metadata["missing_strategy"] = missing_strategy or "zero"
+            if 'id_col_name' in locals() and id_col_name:
+                metadata["id_col"] = str(id_col_name)
             if effective_label_col:
                 metadata["label_col"] = effective_label_col
             if parsed_split_config:
@@ -1876,9 +1884,13 @@ class DataManager:
                         if "extra_columns_json" in npz:
                             raw_json = str(npz["extra_columns_json"].item())
                             loaded = json.loads(raw_json)
-                            if isinstance(loaded, dict) and loaded:
-                                extra_dict = {str(k): [str(v) for v in vals] for k, vals in loaded.items()}
-                                break
+                            if isinstance(loaded, dict):
+                                if loaded:
+                                    extra_dict = {str(k): [str(v) for v in vals] for k, vals in loaded.items()}
+                                    break
+                                if ds_id == chain[-1]:
+                                    extra_dict = {}
+                                    break
                 except Exception:
                     pass
             # Fallback to source CSV if available
@@ -1904,6 +1916,19 @@ class DataManager:
             return aligned
 
         return extra_dict
+
+    @staticmethod
+    def get_extra_columns(
+        dataset_id: str,
+        selected_columns: Optional[List[str]] = None,
+        expected_count: Optional[int] = None
+    ) -> Dict[str, List[str]]:
+        """Alias for load_extra_columns for compatibility."""
+        return DataManager.load_extra_columns(
+            dataset_id,
+            selected_columns=selected_columns,
+            expected_count=expected_count
+        )
 
     @staticmethod
     def get_available_extra_columns(dataset_id: str) -> List[str]:
@@ -2218,29 +2243,363 @@ class DataManager:
         return [f"col_{i}" for i in range(total_cols)]
 
     @staticmethod
+    def _resolve_dataset_npz_path(
+        dataset_id: str,
+        record: Optional[Dict[str, Any]] = None
+    ) -> Tuple[Path, Dict[str, Any]]:
+        """Resolves a registered dataset's record and .npz path on disk."""
+        rec = record or DataManager.get_dataset(dataset_id)
+        if not rec:
+            raise DatasetNotFoundError(f"Dataset {dataset_id} not found")
+
+        file_path = resolve_storage_path(rec["file_path"])
+        if not file_path or not file_path.exists():
+            cand = DATASETS_DIR / rec.get("project_id", "") / f"{dataset_id}.npz"
+            if cand.exists():
+                file_path = cand
+            else:
+                raise FileNotFoundError(f"Dataset file missing on disk: {rec['file_path']}")
+        return file_path, rec
+
+    @staticmethod
+    def _save_npz_atomically(file_path: Path, arrays_dict: Dict[str, Any]) -> None:
+        """Atomically writes a compressed .npz archive in the target directory via os.replace."""
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = file_path.parent / f".{file_path.stem}.{uuid.uuid4().hex[:8]}.tmp.npz"
+        try:
+            np.savez_compressed(str(tmp_path), **arrays_dict)
+            os.replace(str(tmp_path), str(file_path))
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
+            raise
+
+    @staticmethod
+    def _parse_metadata_dict(record: Dict[str, Any]) -> Dict[str, Any]:
+        meta = record.get("metadata")
+        if meta is None:
+            meta = record.get("metadata_json")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except Exception:
+                meta = {}
+        return dict(meta) if isinstance(meta, dict) else {}
+
+    @staticmethod
+    def _persist_dataset_metadata(dataset_id: str, project_id: str, metadata: Dict[str, Any]) -> None:
+        """Updates datasets.metadata_json in SQLite without mutating row_count or col_count."""
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db_connection() as conn:
+            conn.execute(
+                "UPDATE datasets SET metadata_json = ? WHERE id = ?",
+                (json.dumps(metadata), dataset_id)
+            )
+            if project_id:
+                conn.execute(
+                    "UPDATE projects SET updated_at = ? WHERE id = ?",
+                    (now, project_id)
+                )
+            conn.commit()
+
+    @staticmethod
+    def _resolve_id_column_name(
+        metadata: Dict[str, Any],
+        signal_columns_set: set,
+        extra_dict: Dict[str, List[str]]
+    ) -> Optional[str]:
+        """Resolves the primary ID column name from metadata/schema_config if explicitly known."""
+        id_col = metadata.get("id_col")
+        if isinstance(id_col, str) and id_col.strip() and id_col.strip() not in signal_columns_set:
+            return id_col.strip()
+
+        sc_cols = (metadata.get("schema_config") or {}).get("columns")
+        if isinstance(sc_cols, dict):
+            for c_name, c_cfg in sc_cols.items():
+                if isinstance(c_cfg, dict) and c_cfg.get("role") == "id":
+                    c_str = str(c_name).strip()
+                    if c_str and c_str not in signal_columns_set:
+                        return c_str
+        elif isinstance(sc_cols, list):
+            for c_cfg in sc_cols:
+                if isinstance(c_cfg, dict) and c_cfg.get("role") == "id" and c_cfg.get("name"):
+                    c_str = str(c_cfg["name"]).strip()
+                    if c_str and c_str not in signal_columns_set:
+                        return c_str
+
+        id_candidates = {"id", "_id", "input_id", "input id", "uid", "sample_id", "sampleid", "patient_id", "record_id", "signal_id"}
+        meta_cols = metadata.get("columns")
+        if isinstance(meta_cols, list):
+            for c in meta_cols:
+                c_str = str(c).strip()
+                if c_str.lower() in id_candidates and c_str not in signal_columns_set and c_str not in extra_dict:
+                    return c_str
+        return None
+
+    @staticmethod
+    def _resolve_effective_label_col(record: Dict[str, Any], metadata: Dict[str, Any]) -> Optional[str]:
+        effective_label_col = record.get("label_col") or metadata.get("label_col")
+        if not effective_label_col:
+            sc_cols = (metadata.get("schema_config") or {}).get("columns") or {}
+            if isinstance(sc_cols, dict):
+                for c_name, c_cfg in sc_cols.items():
+                    if isinstance(c_cfg, dict) and c_cfg.get("role") == "output":
+                        effective_label_col = str(c_name)
+                        break
+        return str(effective_label_col) if effective_label_col else None
+
+    @staticmethod
+    def _get_tabular_input_columns(metadata: Dict[str, Any]) -> set:
+        pipeline_state = metadata.get("pipeline_state") or {}
+        if isinstance(pipeline_state, str):
+            try:
+                pipeline_state = json.loads(pipeline_state)
+            except Exception:
+                pipeline_state = {}
+        tabular_cols = set()
+        if isinstance(pipeline_state, dict):
+            num_stats = pipeline_state.get("numeric_stats")
+            if isinstance(num_stats, dict):
+                tabular_cols.update(str(k) for k in num_stats.keys())
+            cat_vocabs = pipeline_state.get("categorical_vocabs")
+            if isinstance(cat_vocabs, dict):
+                tabular_cols.update(str(k) for k in cat_vocabs.keys())
+        return tabular_cols
+
+    @staticmethod
+    def _get_locked_columns(
+        record: Dict[str, Any],
+        metadata: Dict[str, Any],
+        signal_columns: List[str],
+        extra_dict: Dict[str, List[str]],
+        has_labels: bool
+    ) -> set:
+        signal_set = set(signal_columns)
+        locked = set(signal_set)
+        locked.update(DataManager._get_tabular_input_columns(metadata))
+        locked.add("sample_id")
+        id_col = DataManager._resolve_id_column_name(metadata, signal_set, extra_dict)
+        if id_col:
+            locked.add(id_col)
+        lbl_col = DataManager._resolve_effective_label_col(record, metadata)
+        if lbl_col:
+            locked.add(lbl_col)
+        elif has_labels:
+            locked.add("label")
+        return locked
+
+    @staticmethod
+    def _format_scalar_for_json(val: Any) -> Any:
+        if val is None:
+            return None
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace")
+        if isinstance(val, (np.integer, int)) and not isinstance(val, bool):
+            return int(val)
+        if isinstance(val, (np.floating, float)):
+            return float(val) if np.isfinite(val) else None
+        if isinstance(val, (np.bool_, bool)):
+            return bool(val)
+        if isinstance(val, str):
+            return val
+        try:
+            if pd.isna(val):
+                return None
+        except Exception:
+            pass
+        return str(val)
+
+    @staticmethod
+    def _infer_values_schema_stats(values: List[Any], default_type: str = "categorical") -> Tuple[str, int, List[Any]]:
+        non_empty: List[Any] = []
+        unique_set = set()
+        sample_values: List[Any] = []
+        for v in values:
+            if v is None:
+                continue
+            if isinstance(v, (np.floating, float)) and not np.isfinite(v):
+                continue
+            if isinstance(v, str) and v.strip() == "":
+                continue
+            cleaned = DataManager._format_scalar_for_json(v)
+            if cleaned is None:
+                continue
+            non_empty.append(cleaned)
+            key = str(cleaned)
+            if key not in unique_set:
+                unique_set.add(key)
+                if len(sample_values) < 5:
+                    sample_values.append(cleaned)
+
+        if not non_empty:
+            return default_type, 0, []
+
+        probe = pd.Series(non_empty[:500])
+        num_probe = DataManager._to_numeric_with_comma_decimal(probe)
+        valid_num_ratio = float(num_probe.notna().mean()) if len(probe) > 0 else 0.0
+        inferred_type = "numeric" if valid_num_ratio >= 0.8 else "categorical"
+        return inferred_type, len(unique_set), sample_values
+
+    @staticmethod
+    def _load_extra_and_export_only_from_npz(
+        dataset_id: str,
+        npz_arrays: Dict[str, Any],
+        metadata: Dict[str, Any],
+        total_rows: int
+    ) -> Tuple[Dict[str, List[str]], List[str]]:
+        """Loads aligned extra_columns_dict and export_only_cols from loaded .npz arrays + metadata/legacy fallback."""
+        extra_dict: Dict[str, List[str]] = {}
+        has_extra_key = "extra_columns_json" in npz_arrays
+        if has_extra_key:
+            try:
+                raw_json = str(npz_arrays["extra_columns_json"].item())
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    extra_dict = {
+                        str(k): ["" if v is None else str(v) for v in (vals if isinstance(vals, list) else [])]
+                        for k, vals in parsed.items()
+                    }
+            except Exception:
+                extra_dict = {}
+        else:
+            extra_dict = DataManager.get_extra_columns(dataset_id, expected_count=total_rows)
+
+        # Align every extra column strictly to total_rows
+        aligned_extra: Dict[str, List[str]] = {}
+        for k, vals in extra_dict.items():
+            if len(vals) >= total_rows:
+                aligned_extra[k] = vals[:total_rows]
+            else:
+                aligned_extra[k] = list(vals) + [""] * (total_rows - len(vals))
+
+        export_only_cols: List[str] = []
+        if "export_only_columns" in metadata and isinstance(metadata["export_only_columns"], list):
+            export_only_cols = [str(c).strip() for c in metadata["export_only_columns"] if str(c).strip()]
+        elif "export_only_columns_json" in npz_arrays:
+            try:
+                parsed_eo = json.loads(str(npz_arrays["export_only_columns_json"].item()))
+                if isinstance(parsed_eo, list):
+                    export_only_cols = [str(c).strip() for c in parsed_eo if str(c).strip()]
+            except Exception:
+                export_only_cols = []
+        else:
+            export_only_cols = DataManager.get_export_only_columns(dataset_id)
+
+        export_only_cols = list(dict.fromkeys(export_only_cols))
+        return aligned_extra, export_only_cols
+
+    @staticmethod
     def get_preview(
         dataset_id: str,
         offset: int = 0,
         max_rows: int = 10,
         exclude_cols: Optional[List[str]] = None
     ) -> Dict[str, Any]:
-        """Returns preview rows and summary info with pagination, column exclusion, and sample waveforms."""
-        data, labels, record = DataManager.load_dataset_arrays(dataset_id)
+        """Returns preview rows (including ID/extra/export-only/label + signal columns), column_schema, waveforms, and summary stats."""
+        file_path, record = DataManager._resolve_dataset_npz_path(dataset_id)
+        metadata = DataManager._parse_metadata_dict(record)
+
+        npz_arrays: Dict[str, Any] = {}
+        with np.load(str(file_path), allow_pickle=False) as npz:
+            for key in ("data", "labels", "y", "sample_ids", "extra_columns_json", "export_only_columns_json"):
+                if key in npz:
+                    npz_arrays[key] = npz[key]
+
+        data = npz_arrays["data"] if "data" in npz_arrays else np.zeros((0, 0), dtype=np.float32)
         if data.ndim == 0:
             data = np.zeros((0, 0), dtype=np.float32)
         elif data.ndim == 1:
             data = data.reshape(1, -1)
+        if not np.all(np.isfinite(data)):
+            data = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
 
-        metadata = record.get("metadata", {})
-        if isinstance(metadata, str):
-            try:
-                metadata = json.loads(metadata)
-            except Exception:
-                metadata = {}
+        labels = npz_arrays.get("labels")
+        y_arr = npz_arrays.get("y")
 
         total_rows = int(data.shape[0])
         total_cols = int(data.shape[1]) if data.ndim > 1 else 0
-        cols = DataManager._resolve_preview_columns(metadata, total_cols)
+        signal_columns = DataManager._resolve_preview_columns(metadata, total_cols)
+        signal_columns_set = set(signal_columns)
+
+        extra_dict, export_only_cols = DataManager._load_extra_and_export_only_from_npz(
+            dataset_id, npz_arrays, metadata, total_rows
+        )
+        export_only_set = set(export_only_cols)
+
+        # Decode sample_ids safely
+        sample_ids_list: List[str] = []
+        if "sample_ids" in npz_arrays:
+            sample_ids_list = [
+                s.decode("utf-8", errors="replace") if isinstance(s, bytes) else str(s)
+                for s in npz_arrays["sample_ids"]
+            ]
+            if len(sample_ids_list) >= total_rows:
+                sample_ids_list = sample_ids_list[:total_rows]
+            else:
+                sample_ids_list = sample_ids_list + [str(i) for i in range(len(sample_ids_list), total_rows)]
+        elif total_rows > 0:
+            try:
+                sample_ids_list = DataManager.load_sample_ids(dataset_id, expected_count=total_rows)
+            except Exception:
+                sample_ids_list = [str(i) for i in range(total_rows)]
+
+        id_col_name = DataManager._resolve_id_column_name(metadata, signal_columns_set, extra_dict)
+        id_col_names_std = {"id", "_id", "input_id", "input id", "uid", "sample_id", "sampleid", "patient_id", "record_id", "signal_id"}
+        extra_has_id_col = any(k.lower().strip() in id_col_names_std for k in extra_dict.keys()) or (
+            id_col_name is not None and id_col_name in extra_dict
+        )
+
+        id_col_shown: Optional[str] = None
+        if total_rows > 0 and len(sample_ids_list) == total_rows and not extra_has_id_col:
+            if id_col_name and id_col_name not in signal_columns_set:
+                id_col_shown = id_col_name
+            elif not DataManager._is_default_zero_indexed(sample_ids_list):
+                if "sample_id" not in signal_columns_set:
+                    id_col_shown = "sample_id"
+
+        effective_label_col = DataManager._resolve_effective_label_col(record, metadata)
+        label_source_arr = None
+        if labels is not None and len(labels) == total_rows:
+            label_source_arr = labels
+        elif y_arr is not None and len(y_arr) == total_rows:
+            label_source_arr = y_arr
+
+        label_col_shown: Optional[str] = None
+        if effective_label_col and effective_label_col in extra_dict:
+            label_col_shown = effective_label_col
+        elif label_source_arr is not None and total_rows > 0:
+            cand_lbl = effective_label_col or "label"
+            if cand_lbl not in signal_columns_set and cand_lbl != id_col_shown and cand_lbl not in extra_dict:
+                label_col_shown = cand_lbl
+
+        # Build ordered combined preview columns: ID -> extra/split/export-only -> label -> signal columns
+        table_columns: List[str] = []
+        table_col_sources: List[Tuple[str, Any]] = []
+        added_cols = set()
+
+        if id_col_shown and id_col_shown not in added_cols and id_col_shown not in signal_columns_set:
+            table_columns.append(id_col_shown)
+            table_col_sources.append(("id", sample_ids_list))
+            added_cols.add(id_col_shown)
+
+        for col_name in extra_dict.keys():
+            if col_name not in added_cols and col_name not in signal_columns_set:
+                table_columns.append(col_name)
+                table_col_sources.append(("extra", col_name))
+                added_cols.add(col_name)
+
+        if label_col_shown and label_col_shown not in added_cols and label_col_shown not in signal_columns_set:
+            table_columns.append(label_col_shown)
+            table_col_sources.append(("label", label_source_arr))
+            added_cols.add(label_col_shown)
+
+        for sig_idx, col_name in enumerate(signal_columns):
+            table_columns.append(col_name)
+            table_col_sources.append(("signal", sig_idx))
+            added_cols.add(col_name)
 
         if total_rows > 0:
             offset = max(0, min(offset, total_rows - 1))
@@ -2249,14 +2608,29 @@ class DataManager:
             offset = 0
             raw_slice = data[0:0]
 
-        preview_data = []
-        for row in raw_slice:
-            clean_row = [float(v) if np.isfinite(v) else None for v in row]
-            preview_data.append(clean_row)
+        preview_data: List[List[Any]] = []
+        for i in range(len(raw_slice)):
+            abs_idx = offset + i
+            row_vals: List[Any] = []
+            for kind, ref in table_col_sources:
+                if kind == "id":
+                    row_vals.append(ref[abs_idx] if abs_idx < len(ref) else "")
+                elif kind == "extra":
+                    col_vals = extra_dict.get(ref, [])
+                    row_vals.append(col_vals[abs_idx] if abs_idx < len(col_vals) else "")
+                elif kind == "label":
+                    row_vals.append(DataManager._format_scalar_for_json(ref[abs_idx]) if abs_idx < len(ref) else None)
+                else:
+                    v = raw_slice[i, ref]
+                    row_vals.append(float(v) if np.isfinite(v) else None)
+            preview_data.append(row_vals)
 
-        preview_labels = labels[offset : offset + max_rows].tolist() if labels is not None and total_rows > 0 else ([] if labels is not None else None)
+        if labels is not None and total_rows > 0:
+            preview_labels = [DataManager._format_scalar_for_json(v) for v in labels[offset : offset + max_rows]]
+        else:
+            preview_labels = [] if labels is not None else None
 
-        # Build sample waveforms for fast inline visualization
+        # Build sample waveforms strictly from numeric signal matrix `data`
         waveforms = []
         for i, row in enumerate(raw_slice):
             row_idx = offset + i
@@ -2274,6 +2648,7 @@ class DataManager:
                 "std": float(np.std(finite_row)) if len(finite_row) > 0 and np.isfinite(np.std(finite_row)) else 0.0
             })
 
+        # Compute summary stats strictly from numeric signal matrix `data`
         finite_all = data[np.isfinite(data)] if data.size > 0 else np.array([], dtype=np.float32)
         stats = {
             "min": float(np.min(finite_all)) if len(finite_all) > 0 and np.isfinite(np.min(finite_all)) else 0.0,
@@ -2282,14 +2657,72 @@ class DataManager:
             "std": float(np.std(finite_all)) if len(finite_all) > 0 and np.isfinite(np.std(finite_all)) else 0.0,
         }
 
-        effective_label_col = record.get("label_col") or metadata.get("label_col")
-        if not effective_label_col:
-            sc_cols = (metadata.get("schema_config") or {}).get("columns") or {}
-            if isinstance(sc_cols, dict):
-                for c_name, c_cfg in sc_cols.items():
-                    if isinstance(c_cfg, dict) and c_cfg.get("role") == "output":
-                        effective_label_col = c_name
-                        break
+        # Build full column_schema matching renderSchemaInspector() & populateSplitSourceSelect()
+        pipeline_state = metadata.get("pipeline_state") or {}
+        if isinstance(pipeline_state, str):
+            try:
+                pipeline_state = json.loads(pipeline_state)
+            except Exception:
+                pipeline_state = {}
+        tabular_input_cols = DataManager._get_tabular_input_columns(metadata)
+        seq_cols_set = set(str(c) for c in (pipeline_state.get("sequence_columns") or []))
+        if not seq_cols_set:
+            if metadata.get("has_sequence"):
+                seq_cols_set = set(signal_columns)
+            else:
+                seq_cols_set = {c for g in DataManager.detect_sequence_groups(signal_columns) for c in g.get("columns", [])}
+
+        task_type = metadata.get("task_type")
+        sig_probe_rows = min(total_rows, 500)
+        column_schema: List[Dict[str, Any]] = []
+        for col_name, (kind, ref) in zip(table_columns, table_col_sources):
+            if kind == "id" or (id_col_name is not None and col_name == id_col_name):
+                role = "id"
+                locked = True
+                vals = sample_ids_list if kind == "id" else extra_dict.get(col_name, [])
+                inferred_type, unique_count, sample_values = DataManager._infer_values_schema_stats(vals, default_type="categorical")
+            elif kind == "label" or (effective_label_col is not None and col_name == effective_label_col):
+                role = "output"
+                locked = True
+                vals = list(ref) if kind == "label" else extra_dict.get(col_name, [])
+                inferred_type, unique_count, sample_values = DataManager._infer_values_schema_stats(vals, default_type="categorical")
+                if task_type == "classification":
+                    inferred_type = "categorical"
+                elif task_type == "regression":
+                    inferred_type = "numeric"
+            elif kind == "signal":
+                role = "input"
+                locked = True
+                inferred_type = "sequence" if col_name in seq_cols_set else "numeric"
+                if total_rows > 0:
+                    col_slice = data[:sig_probe_rows, ref]
+                    finite_col = col_slice[np.isfinite(col_slice)]
+                    unique_count = int(len(np.unique(finite_col))) if len(finite_col) > 0 else 0
+                    sample_values = [float(v) for v in finite_col[:5]]
+                else:
+                    unique_count = 0
+                    sample_values = []
+            else:
+                if col_name in tabular_input_cols:
+                    role = "input"
+                    locked = True
+                elif col_name in export_only_set:
+                    role = "export_only"
+                    locked = False
+                else:
+                    role = "ignore"
+                    locked = False
+                vals = extra_dict.get(col_name, [])
+                inferred_type, unique_count, sample_values = DataManager._infer_values_schema_stats(vals, default_type="categorical")
+
+            column_schema.append({
+                "name": col_name,
+                "inferred_role": role,
+                "inferred_type": inferred_type,
+                "unique_count": unique_count,
+                "sample_values": sample_values,
+                "locked": locked
+            })
 
         return {
             "dataset_id": dataset_id,
@@ -2302,10 +2735,14 @@ class DataManager:
             "total_cols": total_cols,
             "offset": offset,
             "max_rows": max_rows,
-            "columns": cols,
+            "columns": table_columns,
+            "all_columns": table_columns,
+            "signal_columns": signal_columns,
+            "extra_columns": list(extra_dict.keys()),
             "excluded_columns": metadata.get("excluded_columns", []),
-            "export_only_columns": metadata.get("export_only_columns", []),
+            "export_only_columns": export_only_cols,
             "column_splits": metadata.get("column_splits", []),
+            "column_schema": column_schema,
             "preview_rows": preview_data,
             "preview_labels": preview_labels,
             "summary_stats": stats,
@@ -2313,13 +2750,424 @@ class DataManager:
             "missing_strategy": metadata.get("missing_strategy", "zero"),
             "seq_shape": metadata.get("seq_shape"),
             "tabular_shape": metadata.get("tabular_shape"),
-            "task_type": metadata.get("task_type"),
+            "task_type": task_type,
             "has_labels": metadata.get("has_labels", labels is not None),
             "schema_config": metadata.get("schema_config"),
             "has_header": bool(record.get("has_header", 0)),
             "label_col": effective_label_col,
             "sample_waveforms": waveforms
         }
+
+    @staticmethod
+    def apply_split_to_registered_dataset(
+        dataset_id: str,
+        rule: Dict[str, Any],
+        offset: int = 0,
+        max_rows: int = 10
+    ) -> Dict[str, Any]:
+        """
+        Applies a column split rule to an already-registered dataset's metadata/extra columns
+        without ever mutating numeric ML matrices (data, X_seq, X_tabular), sample_ids, labels, or row order.
+        Persists updated .npz atomically and updates SQLite metadata_json.
+        """
+        if not isinstance(rule, dict):
+            raise ValueError("Split rule must be a JSON object")
+
+        source_col = str(rule.get("source_col") or "").strip()
+        if not source_col:
+            raise ValueError("source_col is required")
+
+        raw_targets = rule.get("targets")
+        targets_clean: List[Dict[str, Any]] = []
+        if isinstance(raw_targets, list) and raw_targets:
+            for t in raw_targets:
+                if isinstance(t, dict):
+                    targets_clean.append(dict(t))
+                elif t is not None:
+                    targets_clean.append({"name": str(t)})
+        elif isinstance(rule.get("new_columns"), list) and rule.get("new_columns"):
+            for nc in rule["new_columns"]:
+                if isinstance(nc, dict):
+                    targets_clean.append(dict(nc))
+                elif nc is not None:
+                    targets_clean.append({"name": str(nc)})
+
+        if not any(str(t.get("name") or "").strip() for t in targets_clean):
+            raise ValueError("At least one non-empty target column name is required")
+
+        raw_delim = rule.get("delimiter", "_")
+        delimiter = "_" if raw_delim is None else str(raw_delim)
+        use_regex = bool(rule.get("use_regex", False))
+        if use_regex and delimiter != "":
+            try:
+                re.compile(delimiter)
+            except re.error as exc:
+                raise ValueError(f"Invalid split regex '{delimiter}': {exc}") from exc
+
+        keep_source = bool(rule.get("keep_source", True))
+        export_only = bool(rule.get("export_only", True))
+
+        file_path, record = DataManager._resolve_dataset_npz_path(dataset_id)
+        metadata = DataManager._parse_metadata_dict(record)
+
+        # Load and copy EVERY existing key in .npz so nothing is ever lost or mutated
+        existing_arrays: Dict[str, Any] = {}
+        with np.load(str(file_path), allow_pickle=False) as npz:
+            for key in npz.files:
+                existing_arrays[key] = npz[key].copy()
+
+        data = existing_arrays.get("data")
+        if data is None:
+            raise ValueError("Dataset .npz is missing 'data' array")
+        if data.ndim == 0:
+            n_rows, n_cols = 0, 0
+        elif data.ndim == 1:
+            n_rows, n_cols = 1, int(data.shape[0])
+        else:
+            n_rows, n_cols = int(data.shape[0]), int(data.shape[1])
+
+        signal_columns = DataManager._resolve_preview_columns(metadata, n_cols)
+        signal_columns_set = set(signal_columns)
+        extra_dict, export_only_cols = DataManager._load_extra_and_export_only_from_npz(
+            dataset_id, existing_arrays, metadata, n_rows
+        )
+        has_labels = "labels" in existing_arrays or "y" in existing_arrays
+        protected_cols = DataManager._get_locked_columns(
+            record, metadata, signal_columns, extra_dict, has_labels
+        )
+        id_col_name = DataManager._resolve_id_column_name(metadata, signal_columns_set, extra_dict)
+        effective_label_col = DataManager._resolve_effective_label_col(record, metadata)
+
+        # Build aligned DataFrame of exact length n_rows
+        df_cols: Dict[str, List[Any]] = {}
+        for k, vals in extra_dict.items():
+            df_cols[k] = list(vals)
+
+        sample_ids_list: List[str] = []
+        if "sample_ids" in existing_arrays:
+            sample_ids_list = [
+                s.decode("utf-8", errors="replace") if isinstance(s, bytes) else str(s)
+                for s in existing_arrays["sample_ids"]
+            ]
+            if len(sample_ids_list) >= n_rows:
+                sample_ids_list = sample_ids_list[:n_rows]
+            else:
+                sample_ids_list = sample_ids_list + [str(i) for i in range(len(sample_ids_list), n_rows)]
+        else:
+            sample_ids_list = [str(i) for i in range(n_rows)]
+
+        if id_col_name and id_col_name not in df_cols:
+            df_cols[id_col_name] = sample_ids_list
+        if "sample_id" not in df_cols and (id_col_name is None or source_col == "sample_id"):
+            df_cols["sample_id"] = sample_ids_list
+
+        label_arr = existing_arrays.get("labels")
+        if label_arr is None:
+            label_arr = existing_arrays.get("y")
+        if label_arr is not None and len(label_arr) == n_rows:
+            lbl_name = effective_label_col or "label"
+            if lbl_name not in df_cols:
+                df_cols[lbl_name] = [
+                    "" if DataManager._format_scalar_for_json(v) is None else str(DataManager._format_scalar_for_json(v))
+                    for v in label_arr
+                ]
+
+        if source_col in signal_columns_set and source_col not in df_cols:
+            sig_idx = signal_columns.index(source_col)
+            data_2d = data.reshape(1, -1) if data.ndim == 1 else data
+            df_cols[source_col] = [
+                "" if not np.isfinite(data_2d[r, sig_idx]) else str(float(data_2d[r, sig_idx]))
+                for r in range(n_rows)
+            ]
+
+        if source_col not in df_cols:
+            raise ValueError(f"Source column '{source_col}' not found in dataset")
+
+        # Prevent new target names from colliding with protected signal/id/label columns
+        for t in targets_clean:
+            t_name = str(t.get("name") or "").strip()
+            if t_name and t_name in protected_cols and t_name not in df_cols:
+                df_cols[t_name] = [""] * n_rows
+
+        split_df = pd.DataFrame(df_cols)
+        if len(split_df) != n_rows:
+            split_df = pd.DataFrame(index=range(n_rows))
+            for k, vals in df_cols.items():
+                split_df[k] = vals
+
+        source_is_protected = source_col in protected_cols
+        effective_keep_source = True if source_is_protected else keep_source
+
+        normalized_rule: Dict[str, Any] = {
+            "source_col": source_col,
+            "delimiter": delimiter,
+            "use_regex": use_regex,
+            "targets": targets_clean,
+            "keep_source": effective_keep_source,
+            "export_only": export_only
+        }
+
+        updated_df, created_cols, _ = DataManager.apply_column_splits(split_df, [normalized_rule])
+        if not created_cols:
+            raise ValueError("Split rule produced no target columns")
+
+        # Build updated extra_columns_dict preserving column order
+        new_extra_dict: Dict[str, List[str]] = {}
+        inserted_created = False
+        created_set = set(created_cols)
+
+        def _col_as_str_list(col_name: str) -> List[str]:
+            vals = ["" if (v is None or pd.isna(v)) else str(v) for v in updated_df[col_name].tolist()]
+            if len(vals) != n_rows:
+                raise ValueError(f"Split column '{col_name}' length mismatch ({len(vals)} != {n_rows})")
+            return vals
+
+        for k, vals in extra_dict.items():
+            if k == source_col:
+                if effective_keep_source:
+                    new_extra_dict[k] = list(vals)
+                    for cc in created_cols:
+                        if cc != k:
+                            new_extra_dict[cc] = _col_as_str_list(cc)
+                    inserted_created = True
+                else:
+                    # Drop original source column (or replace in place if a target reused its name)
+                    for cc in created_cols:
+                        new_extra_dict[cc] = _col_as_str_list(cc)
+                    inserted_created = True
+            elif k in created_set:
+                continue
+            else:
+                new_extra_dict[k] = list(vals)
+
+        if not inserted_created:
+            for cc in created_cols:
+                new_extra_dict[cc] = _col_as_str_list(cc)
+
+        # Update export_only_cols
+        new_export_only = list(export_only_cols)
+        if not effective_keep_source and source_col not in created_set:
+            new_export_only = [c for c in new_export_only if c != source_col]
+        if export_only:
+            for cc in created_cols:
+                if cc not in new_export_only:
+                    new_export_only.append(cc)
+        elif not effective_keep_source and source_col in created_set:
+            new_export_only = [c for c in new_export_only if c != source_col]
+
+        saved_rule = dict(normalized_rule)
+        saved_rule["created_columns"] = list(created_cols)
+
+        column_splits = list(metadata.get("column_splits") or [])
+        column_splits.append(saved_rule)
+
+        # Persist ONLY extra_columns_json & export_only_columns_json into .npz atomically
+        existing_arrays["extra_columns_json"] = np.array(json.dumps(new_extra_dict))
+        existing_arrays["export_only_columns_json"] = np.array(json.dumps(new_export_only))
+        DataManager._save_npz_atomically(file_path, existing_arrays)
+
+        # Update SQLite metadata_json without touching row_count / col_count
+        metadata["extra_columns"] = list(new_extra_dict.keys())
+        metadata["export_only_columns"] = new_export_only
+        metadata["column_splits"] = column_splits
+        if isinstance(metadata.get("schema_config"), dict):
+            sc = dict(metadata["schema_config"])
+            sc["column_splits"] = column_splits
+            if isinstance(sc.get("columns"), dict):
+                sc_cols = dict(sc["columns"])
+                if not effective_keep_source and source_col not in created_set:
+                    sc_cols.pop(source_col, None)
+                for cc in created_cols:
+                    sc_cols[cc] = {
+                        "role": "export_only" if export_only else "ignore",
+                        "type": "categorical",
+                        "scaler": "none",
+                        "encoder": "none"
+                    }
+                sc["columns"] = sc_cols
+            metadata["schema_config"] = sc
+
+        DataManager._persist_dataset_metadata(dataset_id, record.get("project_id", ""), metadata)
+
+        preview = DataManager.get_preview(dataset_id, offset=offset, max_rows=max_rows)
+        preview["applied_rule"] = saved_rule
+        return preview
+
+    @staticmethod
+    def remove_split_from_registered_dataset(
+        dataset_id: str,
+        split_idx: int,
+        offset: int = 0,
+        max_rows: int = 10
+    ) -> Dict[str, Any]:
+        """
+        Removes a previously applied column split rule and its generated extra columns
+        (protecting columns still referenced by remaining rules or core signal/ID/label columns).
+        Never mutates numeric ML arrays, sample_ids, labels, or row order.
+        """
+        file_path, record = DataManager._resolve_dataset_npz_path(dataset_id)
+        metadata = DataManager._parse_metadata_dict(record)
+        column_splits = list(metadata.get("column_splits") or [])
+
+        if split_idx < 0 or split_idx >= len(column_splits):
+            raise ValueError(f"Split rule index {split_idx} out of range (total: {len(column_splits)})")
+
+        existing_arrays: Dict[str, Any] = {}
+        with np.load(str(file_path), allow_pickle=False) as npz:
+            for key in npz.files:
+                existing_arrays[key] = npz[key].copy()
+
+        data = existing_arrays.get("data")
+        if data is None:
+            raise ValueError("Dataset .npz is missing 'data' array")
+        n_rows = int(data.shape[0]) if data.ndim >= 2 else (1 if data.ndim == 1 else 0)
+        n_cols = int(data.shape[1]) if data.ndim >= 2 else (int(data.shape[0]) if data.ndim == 1 else 0)
+
+        signal_columns = DataManager._resolve_preview_columns(metadata, n_cols)
+        extra_dict, export_only_cols = DataManager._load_extra_and_export_only_from_npz(
+            dataset_id, existing_arrays, metadata, n_rows
+        )
+        has_labels = "labels" in existing_arrays or "y" in existing_arrays
+        protected_cols = DataManager._get_locked_columns(
+            record, metadata, signal_columns, extra_dict, has_labels
+        )
+
+        target_rule = column_splits[split_idx]
+        remaining_rules = [r for i, r in enumerate(column_splits) if i != split_idx]
+
+        # Protect any column still used as source_col or created by another remaining split rule
+        for rem in remaining_rules:
+            if isinstance(rem, dict):
+                rem_src = str(rem.get("source_col") or "").strip()
+                if rem_src:
+                    protected_cols.add(rem_src)
+                rem_created = rem.get("created_columns")
+                if isinstance(rem_created, list) and rem_created:
+                    for cc in rem_created:
+                        if str(cc).strip():
+                            protected_cols.add(str(cc).strip())
+                else:
+                    for t in (rem.get("targets") or rem.get("new_columns") or []):
+                        if isinstance(t, dict) and str(t.get("name") or "").strip():
+                            protected_cols.add(str(t["name"]).strip())
+                        elif isinstance(t, str) and t.strip():
+                            protected_cols.add(t.strip())
+
+        cols_to_remove: List[str] = []
+        if isinstance(target_rule, dict):
+            if isinstance(target_rule.get("created_columns"), list) and target_rule["created_columns"]:
+                cols_to_remove = [str(c).strip() for c in target_rule["created_columns"] if str(c).strip()]
+            else:
+                raw_targets = target_rule.get("targets") or target_rule.get("new_columns") or []
+                for t in raw_targets:
+                    if isinstance(t, dict) and str(t.get("name") or "").strip():
+                        cols_to_remove.append(str(t["name"]).strip())
+                    elif isinstance(t, str) and t.strip():
+                        cols_to_remove.append(t.strip())
+
+        removable_set = {c for c in cols_to_remove if c not in protected_cols}
+
+        new_extra_dict = {k: v for k, v in extra_dict.items() if k not in removable_set}
+        new_export_only = [c for c in export_only_cols if c not in removable_set]
+
+        existing_arrays["extra_columns_json"] = np.array(json.dumps(new_extra_dict))
+        existing_arrays["export_only_columns_json"] = np.array(json.dumps(new_export_only))
+        DataManager._save_npz_atomically(file_path, existing_arrays)
+
+        metadata["extra_columns"] = list(new_extra_dict.keys())
+        metadata["export_only_columns"] = new_export_only
+        metadata["column_splits"] = remaining_rules
+        if isinstance(metadata.get("schema_config"), dict):
+            sc = dict(metadata["schema_config"])
+            sc["column_splits"] = remaining_rules
+            if isinstance(sc.get("columns"), dict):
+                sc_cols = dict(sc["columns"])
+                for rc in removable_set:
+                    sc_cols.pop(rc, None)
+                sc["columns"] = sc_cols
+            metadata["schema_config"] = sc
+
+        DataManager._persist_dataset_metadata(dataset_id, record.get("project_id", ""), metadata)
+
+        return DataManager.get_preview(dataset_id, offset=offset, max_rows=max_rows)
+
+    @staticmethod
+    def update_registered_extra_column_role(
+        dataset_id: str,
+        column_name: str,
+        role: str,
+        offset: int = 0,
+        max_rows: int = 10
+    ) -> Dict[str, Any]:
+        """
+        Toggles a non-signal extra/metadata column between 'export_only' and 'ignore'
+        without touching numeric signal data, sample_ids, labels, or row order.
+        Rejects attempts to mutate locked signal/label/id columns.
+        """
+        col_clean = str(column_name or "").strip()
+        if not col_clean:
+            raise ValueError("column_name is required")
+
+        role_clean = str(role or "").strip().lower()
+        if role_clean not in ("export_only", "ignore"):
+            raise ValueError(f"Invalid role '{role}'. Registered extra columns can only be set to 'export_only' or 'ignore'.")
+
+        file_path, record = DataManager._resolve_dataset_npz_path(dataset_id)
+        metadata = DataManager._parse_metadata_dict(record)
+
+        existing_arrays: Dict[str, Any] = {}
+        with np.load(str(file_path), allow_pickle=False) as npz:
+            for key in npz.files:
+                existing_arrays[key] = npz[key].copy()
+
+        data = existing_arrays.get("data")
+        if data is None:
+            raise ValueError("Dataset .npz is missing 'data' array")
+        n_rows = int(data.shape[0]) if data.ndim >= 2 else (1 if data.ndim == 1 else 0)
+        n_cols = int(data.shape[1]) if data.ndim >= 2 else (int(data.shape[0]) if data.ndim == 1 else 0)
+
+        signal_columns = DataManager._resolve_preview_columns(metadata, n_cols)
+        extra_dict, export_only_cols = DataManager._load_extra_and_export_only_from_npz(
+            dataset_id, existing_arrays, metadata, n_rows
+        )
+        has_labels = "labels" in existing_arrays or "y" in existing_arrays
+        locked_cols = DataManager._get_locked_columns(
+            record, metadata, signal_columns, extra_dict, has_labels
+        )
+
+        if col_clean in locked_cols:
+            raise ValueError(f"Column '{col_clean}' is locked (signal/label/id) and cannot be modified after registration.")
+
+        if col_clean not in extra_dict:
+            raise ValueError(f"Extra column '{col_clean}' not found in dataset.")
+
+        new_export_only = list(export_only_cols)
+        if role_clean == "export_only":
+            if col_clean not in new_export_only:
+                new_export_only.append(col_clean)
+        else:
+            new_export_only = [c for c in new_export_only if c != col_clean]
+
+        existing_arrays["extra_columns_json"] = np.array(json.dumps(extra_dict))
+        existing_arrays["export_only_columns_json"] = np.array(json.dumps(new_export_only))
+        DataManager._save_npz_atomically(file_path, existing_arrays)
+
+        metadata["extra_columns"] = list(extra_dict.keys())
+        metadata["export_only_columns"] = new_export_only
+        if isinstance(metadata.get("schema_config"), dict):
+            sc = dict(metadata["schema_config"])
+            if isinstance(sc.get("columns"), dict):
+                sc_cols = dict(sc["columns"])
+                existing_cfg = dict(sc_cols.get(col_clean) or {}) if isinstance(sc_cols.get(col_clean), dict) else {}
+                existing_cfg["role"] = role_clean
+                existing_cfg.setdefault("type", "categorical")
+                sc_cols[col_clean] = existing_cfg
+                sc["columns"] = sc_cols
+            metadata["schema_config"] = sc
+
+        DataManager._persist_dataset_metadata(dataset_id, record.get("project_id", ""), metadata)
+
+        return DataManager.get_preview(dataset_id, offset=offset, max_rows=max_rows)
 
     @staticmethod
     def _build_column_schema(

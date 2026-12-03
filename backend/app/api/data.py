@@ -11,8 +11,16 @@ from fastapi.responses import StreamingResponse
 from app.core.config import DATA_DIR, STORAGE_DIR, MAX_UPLOAD_SIZE, ALLOWED_DATA_EXTENSIONS, resolve_storage_path
 from app.core.security import resolve_safe_path, SecurityError
 from app.core.database import get_db_connection
-from app.services.data_manager import DataManager
-from app.schemas.data import DatasetCreateConfig, DatasetPreview, DataFolderItem, RawPreviewRequest, DatasetUpdateConfig
+from app.services.data_manager import DataManager, DatasetNotFoundError
+from app.schemas.data import (
+    DatasetCreateConfig,
+    DatasetPreview,
+    DataFolderItem,
+    RawPreviewRequest,
+    DatasetUpdateConfig,
+    DatasetSplitColumnRequest,
+    ExtraColumnRoleUpdate,
+)
 
 router = APIRouter(prefix="/api/data", tags=["Data Manager"])
 
@@ -245,6 +253,84 @@ def get_dataset_extra_columns(dataset_id: str):
         return {"dataset_id": dataset_id, "extra_columns": cols}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{dataset_id}/split_columns", response_model=Dict[str, Any])
+def split_registered_dataset_columns(
+    dataset_id: str,
+    payload: DatasetSplitColumnRequest
+):
+    """Applies a column split rule to a registered dataset's metadata/extra columns without mutating ML signal data."""
+    if isinstance(payload.rule, dict):
+        rule = dict(payload.rule)
+    else:
+        rule = {
+            "source_col": payload.source_col,
+            "delimiter": payload.delimiter,
+            "use_regex": payload.use_regex,
+            "targets": payload.targets,
+            "new_columns": payload.new_columns,
+            "keep_source": payload.keep_source,
+            "export_only": payload.export_only,
+        }
+    try:
+        return DataManager.apply_split_to_registered_dataset(
+            dataset_id=dataset_id,
+            rule=rule,
+            offset=payload.offset,
+            max_rows=payload.max_rows,
+        )
+    except (DatasetNotFoundError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/{dataset_id}/split_columns/{split_idx}", response_model=Dict[str, Any])
+def delete_registered_dataset_split_column(
+    dataset_id: str,
+    split_idx: int,
+    offset: int = Query(default=0, ge=0),
+    max_rows: int = Query(default=10, ge=1, le=200)
+):
+    """Removes a previously applied column split rule and its generated extra columns from a registered dataset."""
+    try:
+        return DataManager.remove_split_from_registered_dataset(
+            dataset_id=dataset_id,
+            split_idx=split_idx,
+            offset=offset,
+            max_rows=max_rows,
+        )
+    except (DatasetNotFoundError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.patch("/{dataset_id}/extra_columns", response_model=Dict[str, Any])
+def update_registered_dataset_extra_column(
+    dataset_id: str,
+    payload: ExtraColumnRoleUpdate
+):
+    """Toggles a non-signal extra column between 'export_only' and 'ignore' on a registered dataset."""
+    try:
+        return DataManager.update_registered_extra_column_role(
+            dataset_id=dataset_id,
+            column_name=payload.column_name,
+            role=payload.role,
+            offset=payload.offset,
+            max_rows=payload.max_rows,
+        )
+    except (DatasetNotFoundError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

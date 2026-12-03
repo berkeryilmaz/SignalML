@@ -22,6 +22,27 @@ class ColumnSchemaItem(BaseModel):
     inferred_role: str = "input"    # id | input | output | ignore | export_only
     unique_count: int = 0
     sample_values: List[Any] = []
+    locked: bool = False
+
+
+class DatasetSplitColumnRequest(BaseModel):
+    source_col: Optional[str] = None
+    delimiter: Optional[str] = "_"
+    use_regex: bool = False
+    targets: Optional[List[Any]] = None
+    new_columns: Optional[List[Any]] = None
+    keep_source: bool = True
+    export_only: bool = True
+    rule: Optional[Dict[str, Any]] = None
+    offset: int = Field(default=0, ge=0)
+    max_rows: int = Field(default=10, ge=1, le=200)
+
+
+class ExtraColumnRoleUpdate(BaseModel):
+    column_name: str = Field(..., min_length=1)
+    role: str = Field(..., min_length=1)  # export_only | ignore
+    offset: int = Field(default=0, ge=0)
+    max_rows: int = Field(default=10, ge=1, le=200)
 
 
 class SequenceGroupSuggestion(BaseModel):
