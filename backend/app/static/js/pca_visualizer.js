@@ -290,10 +290,51 @@ class PCAVisualizer {
         });
     }
 
+    get3DExportSpec() {
+        const axisLabels = this.getAxisLabels();
+        const methodNames = { pca: "PCA", tsne: "t-SNE", umap: "UMAP" };
+        const methodTitle = methodNames[this.reductionMethod] || "PCA";
+        const clusterCounts = {};
+        const exportPoints = [];
+        for (const pt of (this.points || [])) {
+            const cid = Number(pt.cluster);
+            clusterCounts[cid] = (clusterCounts[cid] || 0) + 1;
+            const c = this.get3DPointCoords(pt);
+            exportPoints.push({ x: c.x, y: c.y, z: c.z, group: cid });
+        }
+        const groups = Object.keys(clusterCounts).sort((a, b) => Number(a) - Number(b)).map((cidKey) => {
+            const cid = Number(cidKey);
+            const name = cid === -1
+                ? `Noise (${clusterCounts[cidKey]})`
+                : `Cluster ${cid} (${clusterCounts[cidKey]})`;
+            return {
+                id: cid,
+                name: name,
+                color: this.getClusterColor(cid),
+                hidden: this.hiddenSeriesKeys.has(`cluster:${cid}`)
+            };
+        });
+        return {
+            filename: `${this.reductionMethod || "pca"}_3d_projection`,
+            title: `3D ${methodTitle} Projection`,
+            subtitle: exportPoints.length ? `${exportPoints.length} samples` : "",
+            axisLabels: axisLabels.labels3d,
+            rotX: this.rotX,
+            rotY: this.rotY,
+            zoom: this.zoom,
+            groups: groups,
+            points: exportPoints
+        };
+    }
+
     setup3DCanvas() {
         this.canvas3d = document.getElementById("pca-3d-canvas");
         if (!this.canvas3d) return;
         this.ctx3d = this.canvas3d.getContext("2d");
+
+        if (typeof SignalML !== "undefined" && SignalML.ChartExport && typeof SignalML.ChartExport.attachCanvas === "function") {
+            SignalML.ChartExport.attachCanvas(this.canvas3d, () => this.get3DExportSpec());
+        }
 
         if (typeof ResizeObserver !== "undefined" && this.container) {
             this._ro = new ResizeObserver(() => {
