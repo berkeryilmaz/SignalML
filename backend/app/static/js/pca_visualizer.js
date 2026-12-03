@@ -62,6 +62,11 @@ class PCAVisualizer {
             <div id="pca-2d-canvas" class="w-full h-full"></div>
             <canvas id="pca-3d-canvas" class="w-full h-full is-hidden" style="cursor: grab;"></canvas>
             <div id="pca-tooltip" class="tile is-hidden text-micro" style="position: absolute; pointer-events: none; z-index: 20; min-width: 140px;"></div>
+            <div id="pca-loading-overlay" class="is-hidden" style="position: absolute; inset: 0; z-index: 30; display: none; align-items: center; justify-content: center; background: rgba(15, 17, 21, 0.55); backdrop-filter: blur(2px);">
+                <div class="tile row gap-2 align-items-center" style="padding: 12px 18px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);">
+                    <span id="pca-loading-text" class="text-sm fw-600">Computing projection...</span>
+                </div>
+            </div>
         `;
 
         document.getElementById("pca-toggle-2d").addEventListener("click", () => this.setMode("2d"));
@@ -110,7 +115,23 @@ class PCAVisualizer {
         }
     }
 
-    loadData(data) {
+    setLoading(loading, message = "Computing projection...") {
+        const overlay = document.getElementById("pca-loading-overlay");
+        const textEl = document.getElementById("pca-loading-text");
+        if (textEl && message) {
+            textEl.textContent = message;
+        }
+        if (!overlay) return;
+        if (loading) {
+            overlay.classList.remove("is-hidden");
+            overlay.style.display = "flex";
+        } else {
+            overlay.classList.add("is-hidden");
+            overlay.style.display = "none";
+        }
+    }
+
+    loadData(data, options = {}) {
         this.points = data.points || [];
         this.variance2d = data.explained_variance_2d || [];
         this.variance3d = data.explained_variance_3d || [];
@@ -119,7 +140,9 @@ class PCAVisualizer {
             data.reduction_method || (data.params && data.params.reduction_method) || "pca"
         ).trim().toLowerCase();
         this.reductionInfo = data.reduction_info || {};
-        this.hiddenSeriesKeys.clear();
+        if (!options || !options.preserveVisibility) {
+            this.hiddenSeriesKeys.clear();
+        }
 
         if (this.mode === "2d") {
             this.render2D();
