@@ -211,6 +211,35 @@
             grid-template-columns: repeat(2, minmax(0, 1fr));
         }
     }
+    .ca-chart-labels-col {
+        grid-column: span 2;
+    }
+    @media (max-width: 680px) {
+        .ca-chart-labels-col {
+            grid-column: 1 / -1;
+        }
+    }
+    .ca-chart-group-control {
+        grid-column: 1 / -1;
+    }
+    .ca-chart-group-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+    }
+    .ca-chart-group-chips {
+        flex: 1 1 220px;
+    }
+    .ca-chart-group-actions {
+        display: flex;
+        align-items: center;
+        gap: var(--space-1);
+        flex: 0 1 auto;
+    }
+    .ca-chart-group-add {
+        min-width: 175px;
+    }
     .ca-chart-canvas {
         width: 100%;
         min-height: 330px;

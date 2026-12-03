@@ -9,6 +9,7 @@
     "use strict";
 
     const MISSING_LABEL = "(Missing)";
+    const GROUP_SEP = "\u001f";
     const NUMERIC_AGGS = new Set(["mean", "median", "std", "min", "max", "sum"]);
     const PCT_AGGS = new Set(["pct_total", "pct_row", "pct_col"]);
     const MISSING_STRINGS = new Set(["", "nan", "none", "null", "na", "n/a", "<na>"]);
@@ -112,6 +113,59 @@
         if (colName === "__pct__") return "Percentage (%)";
         const c = state.colMap[colName];
         return c ? c.label : colName;
+    }
+
+    function normalizeGroupCols(groupColsInput, legacyGroupCol) {
+        const raw = Array.isArray(groupColsInput)
+            ? groupColsInput
+            : (legacyGroupCol ? [legacyGroupCol] : []);
+        const seen = new Set();
+        const out = [];
+        for (let i = 0; i < raw.length; i++) {
+            const c = typeof raw[i] === "string" ? raw[i].trim() : "";
+            if (c && !seen.has(c)) {
+                seen.add(c);
+                out.push(c);
+            }
+        }
+        return out;
+    }
+
+    function getCompositeGroupKey(row, groupCols) {
+        if (!Array.isArray(groupCols) || groupCols.length === 0) return "__all__";
+        return groupCols.map((col) => formatGroupKey(row[col])).join(GROUP_SEP);
+    }
+
+    function displayCompositeGroupKey(groupCols, compositeKey) {
+        if (!Array.isArray(groupCols) || groupCols.length === 0 || compositeKey === "__all__") {
+            return "";
+        }
+        const parts = String(compositeKey).split(GROUP_SEP);
+        return groupCols
+            .map((col, idx) => displayCategoryValue(col, parts[idx] !== undefined ? parts[idx] : MISSING_LABEL))
+            .join(" · ");
+    }
+
+    function compareCompositeGroupKeys(a, b) {
+        if (a === b) return 0;
+        if (a === "__all__") return -1;
+        if (b === "__all__") return 1;
+        const partsA = String(a).split(GROUP_SEP);
+        const partsB = String(b).split(GROUP_SEP);
+        const len = Math.max(partsA.length, partsB.length);
+        for (let i = 0; i < len; i++) {
+            const cmp = naturalCompare(
+                partsA[i] !== undefined ? partsA[i] : MISSING_LABEL,
+                partsB[i] !== undefined ? partsB[i] : MISSING_LABEL
+            );
+            if (cmp !== 0) return cmp;
+        }
+        return 0;
+    }
+
+    function formatGroupColsLabel(groupCols) {
+        if (!Array.isArray(groupCols) || groupCols.length === 0) return "";
+        return groupCols.map(getColLabel).join(" · ");
     }
 
     function formatMetricValue(val, agg) {
@@ -1063,7 +1117,7 @@
             xCol: "cluster_label",
             yCol: "__count__",
             yAgg: "mean",
-            groupCol: secondCat,
+            groupCols: secondCat ? [secondCat] : [],
             xLabel: "",
             yLabel: ""
         }, false);
@@ -1075,7 +1129,7 @@
                 xCol: "proj_x",
                 yCol: "proj_y",
                 yAgg: "raw",
-                groupCol: "cluster_label",
+                groupCols: ["cluster_label"],
                 xLabel: "",
                 yLabel: ""
             }, false);
@@ -1086,7 +1140,7 @@
                 xCol: "cluster_label",
                 yCol: defaultNum,
                 yAgg: "mean",
-                groupCol: "",
+                groupCols: [],
                 xLabel: "",
                 yLabel: ""
             }, false);
@@ -1110,7 +1164,7 @@
             xCol: overrides.xCol || defaultX,
             yCol: defaultY === "__auto_num__" ? defaultNum : defaultY,
             yAgg: overrides.yAgg || "mean",
-            groupCol: overrides.groupCol !== undefined ? overrides.groupCol : "",
+            groupCols: normalizeGroupCols(overrides.groupCols, overrides.groupCol),
             xLabel: overrides.xLabel || "",
             yLabel: overrides.yLabel || "",
             wide: Boolean(overrides.wide)
@@ -1132,6 +1186,7 @@
         if (!orig) return;
         addCustomChart({
             ...orig,
+            groupCols: [...(orig.groupCols || [])],
             title: `${orig.title} (Copy)`
         }, true);
     }
@@ -1143,6 +1198,51 @@
         }
         state.customCharts = state.customCharts.filter((c) => c.id !== chartId);
         renderCustomChartsWorkspace();
+    }
+
+    function buildChartGroupControlInnerHtml(cfg, allGroupable) {
+        const isHeatmap = cfg.chartType === "heatmap";
+        const groupCols = normalizeGroupCols(cfg.groupCols, cfg.groupCol);
+        cfg.groupCols = groupCols;
+        const groupLabel = isHeatmap ? "Y-Axis Categories (Rows — Multi)" : "Group / Color By (Series — Multi)";
+        const selectedSet = new Set(groupCols);
+        const remainingCols = allGroupable.filter((c) => !selectedSet.has(c.name));
+
+        const chipsHtml = groupCols.length === 0
+            ? `<span class="text-xs text-muted px-1">${isHeatmap ? "Select Y-axis category column(s)..." : "None (Single series)"}</span>`
+            : groupCols.map((col, idx) => `
+                <span class="ca-chip" data-group-col="${SignalML.escapeHtml(col)}">
+                    <span>${SignalML.escapeHtml(getColLabel(col))}</span>
+                    ${idx > 0 ? `<button type="button" class="ca-chip-btn" data-group-action="move-left" data-group-idx="${idx}" title="Move left" aria-label="Move ${SignalML.escapeHtml(getColLabel(col))} left">&larr;</button>` : ""}
+                    ${idx < groupCols.length - 1 ? `<button type="button" class="ca-chip-btn" data-group-action="move-right" data-group-idx="${idx}" title="Move right" aria-label="Move ${SignalML.escapeHtml(getColLabel(col))} right">&rarr;</button>` : ""}
+                    <button type="button" class="ca-chip-btn" data-group-action="remove" data-group-idx="${idx}" title="Remove series grouping column" aria-label="Remove ${SignalML.escapeHtml(getColLabel(col))}">&times;</button>
+                </span>
+            `).join("");
+
+        const addPlaceholder = groupCols.length === 0
+            ? (isHeatmap ? "+ Add Y category..." : "+ Add series column...")
+            : "+ Add another column...";
+
+        return `
+            <label class="form-label">${SignalML.escapeHtml(groupLabel)}</label>
+            <div class="ca-chart-group-row">
+                <div class="ca-chip-list ca-chart-group-chips" role="list" aria-label="${SignalML.escapeHtml(groupLabel)}">
+                    ${chipsHtml}
+                </div>
+                <div class="ca-chart-group-actions">
+                    <select class="form-control form-control-sm ca-chart-group-add" data-action="add-group-col" aria-label="Add series grouping column">
+                        ${buildGroupedColumnOptions(remainingCols, addPlaceholder, "")}
+                    </select>
+                    ${groupCols.length > 0 ? `<button type="button" class="btn btn-ghost btn-xs" data-action="clear-group-cols" title="Clear series grouping">Clear</button>` : ""}
+                </div>
+            </div>
+        `;
+    }
+
+    function refreshCardGroupControl(cardEl, cfg) {
+        const groupBox = cardEl.querySelector(".ca-chart-group-control");
+        if (!groupBox) return;
+        groupBox.innerHTML = buildChartGroupControlInnerHtml(cfg, getGroupableColumns());
     }
 
     function renderCustomChartsWorkspace() {
@@ -1183,8 +1283,6 @@
                     </optgroup>
                     ${buildGroupedColumnOptions(numericCols, null, cfg.yCol)}
                 `;
-
-                const groupLabel = isHeatmap ? "Y-Axis Category (Rows)" : "Group / Color By (Series)";
 
                 return `
                     <div class="card ca-chart-card${cfg.wide ? " is-wide" : ""}" id="${SignalML.escapeHtml(cfg.id)}">
@@ -1246,19 +1344,16 @@
                                 </select>
                             </div>
 
-                            <div class="form-group mb-0">
-                                <label class="form-label">${SignalML.escapeHtml(groupLabel)}</label>
-                                <select class="form-control form-control-sm" data-field="groupCol">
-                                    ${buildGroupedColumnOptions(allGroupable, isHeatmap ? "(Select Y-Category...)" : "(None)", cfg.groupCol)}
-                                </select>
-                            </div>
-
-                            <div class="form-group mb-0">
+                            <div class="form-group mb-0 ca-chart-labels-col">
                                 <label class="form-label">Custom X / Y Labels</label>
                                 <div class="row gap-1">
                                     <input type="text" class="form-control form-control-sm" data-field="xLabel" placeholder="X label" value="${SignalML.escapeHtml(cfg.xLabel)}" />
                                     <input type="text" class="form-control form-control-sm" data-field="yLabel" placeholder="Y label" value="${SignalML.escapeHtml(cfg.yLabel)}" />
                                 </div>
+                            </div>
+
+                            <div class="form-group mb-0 ca-chart-group-control">
+                                ${buildChartGroupControlInnerHtml(cfg, allGroupable)}
                             </div>
                         </div>
 
@@ -1293,9 +1388,9 @@
                             }
                             cfg.yAgg = "mean";
                         } else if (cfg.chartType === "heatmap") {
-                            if (!cfg.groupCol) {
+                            if (!Array.isArray(cfg.groupCols) || cfg.groupCols.length === 0) {
                                 const other = getGroupableColumns().find((c) => c.name !== cfg.xCol);
-                                if (other) cfg.groupCol = other.name;
+                                if (other) cfg.groupCols = [other.name];
                             }
                         }
                         renderCustomChartsWorkspace();
@@ -1310,6 +1405,55 @@
                     renderSingleCustomChart(cfg);
                 });
             });
+
+            // Delegated multi-column Group / Color By (Series) events
+            const groupBox = cardEl.querySelector(".ca-chart-group-control");
+            if (groupBox) {
+                groupBox.addEventListener("change", (e) => {
+                    const addSel = e.target.closest('select[data-action="add-group-col"]');
+                    if (!addSel) return;
+                    const col = addSel.value;
+                    if (!col) return;
+                    if (!Array.isArray(cfg.groupCols)) cfg.groupCols = [];
+                    if (!cfg.groupCols.includes(col)) {
+                        cfg.groupCols.push(col);
+                        refreshCardGroupControl(cardEl, cfg);
+                        renderSingleCustomChart(cfg);
+                    }
+                });
+
+                groupBox.addEventListener("click", (e) => {
+                    const clearBtn = e.target.closest('button[data-action="clear-group-cols"]');
+                    if (clearBtn) {
+                        cfg.groupCols = [];
+                        refreshCardGroupControl(cardEl, cfg);
+                        renderSingleCustomChart(cfg);
+                        return;
+                    }
+                    const chipBtn = e.target.closest("button[data-group-action]");
+                    if (!chipBtn) return;
+                    const action = chipBtn.getAttribute("data-group-action");
+                    const idx = Number(chipBtn.getAttribute("data-group-idx"));
+                    if (!Array.isArray(cfg.groupCols) || !Number.isInteger(idx) || idx < 0 || idx >= cfg.groupCols.length) {
+                        return;
+                    }
+                    if (action === "remove") {
+                        cfg.groupCols.splice(idx, 1);
+                    } else if (action === "move-left" && idx > 0) {
+                        const tmp = cfg.groupCols[idx - 1];
+                        cfg.groupCols[idx - 1] = cfg.groupCols[idx];
+                        cfg.groupCols[idx] = tmp;
+                    } else if (action === "move-right" && idx < cfg.groupCols.length - 1) {
+                        const tmp = cfg.groupCols[idx + 1];
+                        cfg.groupCols[idx + 1] = cfg.groupCols[idx];
+                        cfg.groupCols[idx] = tmp;
+                    } else {
+                        return;
+                    }
+                    refreshCardGroupControl(cardEl, cfg);
+                    renderSingleCustomChart(cfg);
+                });
+            }
 
             const dupBtn = cardEl.querySelector('[data-action="duplicate"]');
             if (dupBtn) dupBtn.addEventListener("click", () => duplicateCustomChart(cfg.id));
@@ -1391,14 +1535,15 @@
 
     function renderCategorySeriesChart(canvasEl, cfg, rows, xTitle, yTitle) {
         const xCol = cfg.xCol;
-        const groupCol = cfg.groupCol || "";
+        const groupCols = normalizeGroupCols(cfg.groupCols, cfg.groupCol);
+        const hasGrouping = groupCols.length > 0;
         const xKeysSet = new Set();
         const gKeysSet = new Set();
         const buckets = new Map();
 
         rows.forEach((r) => {
             const xk = formatGroupKey(r[xCol]);
-            const gk = groupCol ? formatGroupKey(r[groupCol]) : "__all__";
+            const gk = hasGrouping ? getCompositeGroupKey(r, groupCols) : "__all__";
             xKeysSet.add(xk);
             gKeysSet.add(gk);
             const bKey = `${xk}\u0000${gk}`;
@@ -1407,16 +1552,16 @@
         });
 
         const xKeys = Array.from(xKeysSet).sort(naturalCompare);
-        const gKeys = Array.from(gKeysSet).sort(naturalCompare);
+        const gKeys = Array.from(gKeysSet).sort(compareCompositeGroupKeys);
         const categories = xKeys.map((xk) => displayCategoryValue(xCol, xk));
 
         const hcType = cfg.chartType === "stacked_column" ? "column" : cfg.chartType;
         const stacking = cfg.chartType === "stacked_column" ? "normal" : undefined;
 
         const series = gKeys.map((gk, gIdx) => {
-            const isSingle = !groupCol;
+            const isSingle = !hasGrouping;
             return {
-                name: isSingle ? yTitle : displayCategoryValue(groupCol, gk),
+                name: isSingle ? yTitle : displayCompositeGroupKey(groupCols, gk),
                 color: CHART_PALETTE[gIdx % CHART_PALETTE.length],
                 colorByPoint: isSingle && hcType !== "line" && xKeys.length <= 16,
                 data: xKeys.map((xk, xIdx) => {
@@ -1435,7 +1580,10 @@
         state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
             chart: { type: hcType, animation: false },
             title: { text: cfg.title || "Custom Chart", align: "left" },
-            subtitle: { text: `N = ${rows.length.toLocaleString("en-US")} samples`, align: "left" },
+            subtitle: {
+                text: `${hasGrouping ? `Series: ${formatGroupColsLabel(groupCols)} · ` : ""}N = ${rows.length.toLocaleString("en-US")} samples`,
+                align: "left"
+            },
             xAxis: {
                 categories: categories,
                 title: { text: xTitle }
@@ -1444,9 +1592,9 @@
                 title: { text: yTitle },
                 allowDecimals: cfg.yCol !== "__count__"
             },
-            legend: { enabled: Boolean(groupCol) },
+            legend: { enabled: hasGrouping },
             tooltip: {
-                shared: Boolean(groupCol) && hcType !== "line",
+                shared: hasGrouping && hcType !== "line",
                 pointFormatter: function () {
                     const nTxt = this.n !== undefined ? ` (n=${this.n})` : "";
                     return `<span style="color:${this.color}">\u25CF</span> ${SignalML.escapeHtml(this.series.name)}: <b>${formatMetricValue(this.y, fmtAgg)}</b>${nTxt}<br/>`;
@@ -1462,21 +1610,22 @@
     }
 
     function renderPieCustomChart(canvasEl, cfg, rows) {
-        const keyCol = cfg.xCol;
+        const groupCols = normalizeGroupCols(cfg.groupCols, cfg.groupCol);
+        const sliceCols = groupCols.length > 0 ? [cfg.xCol, ...groupCols.filter((c) => c !== cfg.xCol)] : [cfg.xCol];
         const buckets = new Map();
         rows.forEach((r) => {
-            const k = formatGroupKey(r[keyCol]);
+            const k = sliceCols.length === 1 ? formatGroupKey(r[sliceCols[0]]) : getCompositeGroupKey(r, sliceCols);
             if (!buckets.has(k)) buckets.set(k, []);
             buckets.get(k).push(r);
         });
-        const keys = Array.from(buckets.keys()).sort(naturalCompare);
+        const keys = Array.from(buckets.keys()).sort(sliceCols.length === 1 ? naturalCompare : compareCompositeGroupKeys);
         const fmtAgg = cfg.yCol === "__count__" ? "count" : (cfg.yCol === "__pct__" ? "pct_total" : cfg.yAgg);
 
         const data = keys.map((k, idx) => {
             const bucket = buckets.get(k);
             const val = computeBucketValue(bucket, cfg.yCol, cfg.yAgg, rows.length);
             return {
-                name: displayCategoryValue(keyCol, k),
+                name: sliceCols.length === 1 ? displayCategoryValue(sliceCols[0], k) : displayCompositeGroupKey(sliceCols, k),
                 y: val !== null && val >= 0 ? val : 0,
                 n: bucket.length,
                 color: CHART_PALETTE[idx % CHART_PALETTE.length]
@@ -1486,7 +1635,7 @@
         state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
             chart: { type: "pie", animation: false },
             title: { text: cfg.title || "Distribution", align: "left" },
-            subtitle: { text: `${getColLabel(keyCol)} · N = ${rows.length.toLocaleString("en-US")}`, align: "left" },
+            subtitle: { text: `${formatGroupColsLabel(sliceCols)} · N = ${rows.length.toLocaleString("en-US")}`, align: "left" },
             tooltip: {
                 pointFormatter: function () {
                     return `<b>${SignalML.escapeHtml(this.name)}</b>: ${formatMetricValue(this.y, fmtAgg)} (${Number(this.percentage || 0).toFixed(2)}%, n=${this.n})`;
@@ -1509,14 +1658,15 @@
                     }
                 }
             },
-            series: [{ name: getColLabel(keyCol), data: data }]
+            series: [{ name: formatGroupColsLabel(sliceCols), data: data }]
         });
     }
 
     function renderScatterCustomChart(canvasEl, cfg, rows, xTitle, yTitle) {
         const xInfo = state.colMap[cfg.xCol];
         const xIsNumeric = xInfo && xInfo.kind === "numeric";
-        const groupCol = cfg.groupCol || "";
+        const groupCols = normalizeGroupCols(cfg.groupCols, cfg.groupCol);
+        const hasGrouping = groupCols.length > 0;
 
         // If Y is raw numeric -> sample-level scatter; otherwise aggregated scatter per X/Group
         const useRaw = cfg.yAgg === "raw" && cfg.yCol !== "__count__" && cfg.yCol !== "__pct__";
@@ -1545,7 +1695,7 @@
                     const jitter = (((rowIdx * 2654435761) % 1000) / 1000 - 0.5) * 0.44;
                     xv = baseIdx + jitter;
                 }
-                const gk = groupCol ? formatGroupKey(r[groupCol]) : "__all__";
+                const gk = hasGrouping ? getCompositeGroupKey(r, groupCols) : "__all__";
                 if (!seriesMap.has(gk)) seriesMap.set(gk, []);
                 seriesMap.get(gk).push({
                     x: xv,
@@ -1559,7 +1709,7 @@
             const grouped = new Map();
             rows.forEach((r) => {
                 const xk = formatGroupKey(r[cfg.xCol]);
-                const gk = groupCol ? formatGroupKey(r[groupCol]) : "__all__";
+                const gk = hasGrouping ? getCompositeGroupKey(r, groupCols) : "__all__";
                 const bKey = `${xk}\u0000${gk}`;
                 if (!grouped.has(bKey)) grouped.set(bKey, { xk, gk, items: [] });
                 grouped.get(bKey).items.push(r);
@@ -1574,9 +1724,9 @@
             });
         }
 
-        const gKeys = Array.from(seriesMap.keys()).sort(naturalCompare);
+        const gKeys = Array.from(seriesMap.keys()).sort(compareCompositeGroupKeys);
         const series = gKeys.map((gk, idx) => ({
-            name: groupCol ? displayCategoryValue(groupCol, gk) : yTitle,
+            name: hasGrouping ? displayCompositeGroupKey(groupCols, gk) : yTitle,
             color: CHART_PALETTE[idx % CHART_PALETTE.length],
             data: seriesMap.get(gk),
             marker: { radius: useRaw ? 3.5 : 5, symbol: "circle" }
@@ -1585,18 +1735,22 @@
         state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
             chart: { type: "scatter", zoomType: "xy", animation: false },
             title: { text: cfg.title || "Scatter Plot", align: "left" },
-            subtitle: { text: `${useRaw ? "Sample-level" : `Aggregated (${cfg.yAgg})`} · N = ${rows.length.toLocaleString("en-US")}`, align: "left" },
+            subtitle: {
+                text: `${useRaw ? "Sample-level" : `Aggregated (${cfg.yAgg})`}${hasGrouping ? ` · Series: ${formatGroupColsLabel(groupCols)}` : ""} · N = ${rows.length.toLocaleString("en-US")}`,
+                align: "left"
+            },
             xAxis: xCategories
                 ? { categories: xCategories, title: { text: xTitle } }
                 : { title: { text: xTitle } },
             yAxis: { title: { text: yTitle } },
-            legend: { enabled: Boolean(groupCol) },
+            legend: { enabled: hasGrouping },
             tooltip: {
                 pointFormatter: function () {
                     const idPart = this.sampleId !== undefined ? `ID: <b>${SignalML.escapeHtml(this.sampleId)}</b> (${SignalML.escapeHtml(this.clusterDisplay)})<br/>` : "";
+                    const seriesPart = hasGrouping ? `Series: <b>${SignalML.escapeHtml(this.series.name)}</b><br/>` : "";
                     const nPart = this.n !== undefined ? `<br/>n = ${this.n}` : "";
                     const xDisp = xCategories ? xCategories[Math.round(this.x)] : formatMetricValue(this.x, "mean");
-                    return `${idPart}${SignalML.escapeHtml(xTitle)}: <b>${xDisp}</b><br/>${SignalML.escapeHtml(yTitle)}: <b>${formatMetricValue(this.y, "mean")}</b>${nPart}`;
+                    return `${idPart}${seriesPart}${SignalML.escapeHtml(xTitle)}: <b>${xDisp}</b><br/>${SignalML.escapeHtml(yTitle)}: <b>${formatMetricValue(this.y, "mean")}</b>${nPart}`;
                 }
             },
             plotOptions: {
@@ -1626,14 +1780,15 @@
         }
 
         const xCol = cfg.xCol;
-        const groupCol = cfg.groupCol || "";
+        const groupCols = normalizeGroupCols(cfg.groupCols, cfg.groupCol);
+        const hasGrouping = groupCols.length > 0;
         const xKeysSet = new Set();
         const gKeysSet = new Set();
         const buckets = new Map();
 
         rows.forEach((r) => {
             const xk = formatGroupKey(r[xCol]);
-            const gk = groupCol ? formatGroupKey(r[groupCol]) : "__all__";
+            const gk = hasGrouping ? getCompositeGroupKey(r, groupCols) : "__all__";
             xKeysSet.add(xk);
             gKeysSet.add(gk);
             const bKey = `${xk}\u0000${gk}`;
@@ -1643,7 +1798,7 @@
         });
 
         const xKeys = Array.from(xKeysSet).sort(naturalCompare);
-        const gKeys = Array.from(gKeysSet).sort(naturalCompare);
+        const gKeys = Array.from(gKeysSet).sort(compareCompositeGroupKeys);
         const categories = xKeys.map((xk) => displayCategoryValue(xCol, xk));
 
         const pal = SignalML.getThemePalette();
@@ -1657,7 +1812,7 @@
         const whiskerPoints = [];
 
         gKeys.forEach((gk, gIdx) => {
-            const isSingle = !groupCol;
+            const isSingle = !hasGrouping;
             const offset = numSeries === 1 ? 0 : -groupWidth / 2 + slotWidth * (gIdx + 0.5);
 
             const colData = xKeys.map((xk, xIdx) => {
@@ -1684,7 +1839,7 @@
 
             series.push({
                 type: "column",
-                name: isSingle ? `${getColLabel(yCol)} (Mean)` : displayCategoryValue(groupCol, gk),
+                name: isSingle ? `${getColLabel(yCol)} (Mean)` : displayCompositeGroupKey(groupCols, gk),
                 color: CHART_PALETTE[gIdx % CHART_PALETTE.length],
                 colorByPoint: isSingle && xKeys.length <= 16,
                 data: colData,
@@ -1746,14 +1901,17 @@
      */
     function renderHeatmapCustomChart(canvasEl, cfg, rows, xTitle, yTitle) {
         const xCol = cfg.xCol;
-        const yCatCol = cfg.groupCol || getGroupableColumns().find((c) => c.name !== xCol)?.name || xCol;
+        const groupCols = normalizeGroupCols(cfg.groupCols, cfg.groupCol);
+        const yCatCols = groupCols.length > 0
+            ? groupCols
+            : [getGroupableColumns().find((c) => c.name !== xCol)?.name || xCol];
         const xKeysSet = new Set();
         const yKeysSet = new Set();
         const cellBuckets = new Map();
 
         rows.forEach((r) => {
             const xk = formatGroupKey(r[xCol]);
-            const yk = formatGroupKey(r[yCatCol]);
+            const yk = getCompositeGroupKey(r, yCatCols);
             xKeysSet.add(xk);
             yKeysSet.add(yk);
             const key = `${xk}\u0000${yk}`;
@@ -1762,9 +1920,9 @@
         });
 
         const xKeys = Array.from(xKeysSet).sort(naturalCompare);
-        const yKeys = Array.from(yKeysSet).sort(naturalCompare);
+        const yKeys = Array.from(yKeysSet).sort(compareCompositeGroupKeys);
         const xCats = xKeys.map((k) => displayCategoryValue(xCol, k));
-        const yCats = yKeys.map((k) => displayCategoryValue(yCatCol, k));
+        const yCats = yKeys.map((k) => displayCompositeGroupKey(yCatCols, k));
 
         const fmtAgg = cfg.yCol === "__count__" ? "count" : (cfg.yCol === "__pct__" ? "pct_total" : cfg.yAgg);
         const cells = [];
@@ -1821,7 +1979,7 @@
             };
         });
 
-        const yAxisLabel = cfg.yLabel.trim() || getColLabel(yCatCol);
+        const yAxisLabel = cfg.yLabel.trim() || formatGroupColsLabel(yCatCols);
 
         state.customChartInstances[cfg.id] = Highcharts.chart(canvasEl, {
             chart: {
@@ -2090,7 +2248,7 @@
                 xCol: "cluster_label",
                 yCol: targetNum,
                 yAgg: "mean",
-                groupCol: ""
+                groupCols: []
             }, true);
         });
 
@@ -2104,7 +2262,7 @@
                 xCol: "cluster_label",
                 yCol: "__count__",
                 yAgg: "mean",
-                groupCol: yCat
+                groupCols: [yCat]
             }, true);
         });
 
