@@ -3,7 +3,7 @@ import json
 from fastapi import APIRouter, HTTPException, Query, Response
 from app.core.responses import SafeJSONResponse, sanitize_for_json
 from app.services.clustering_service import ClusteringService
-from app.schemas.clustering import ClusteringRequest
+from app.schemas.clustering import ClusteringRequest, ClusteringReprojectRequest
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
 
@@ -67,6 +67,35 @@ def run_clustering(payload: ClusteringRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Clustering execution failed: {str(e)}")
+
+
+@router.post("/{clustering_id}/reproject", response_class=SafeJSONResponse)
+def reproject_clustering(clustering_id: str, payload: ClusteringReprojectRequest):
+    """
+    Re-computes 2D/3D dimensionality reduction (PCA, t-SNE, UMAP) for an existing clustering run
+    without re-running clustering. Cluster labels, probabilities, confidence, uncertainty, and metrics
+    remain 100% identical.
+    """
+    try:
+        return ClusteringService.reproject_clustering(
+            clustering_id=clustering_id,
+            reduction_method=payload.reduction_method,
+            tsne_perplexity=payload.tsne_perplexity,
+            tsne_max_iter=payload.tsne_max_iter,
+            umap_n_neighbors=payload.umap_n_neighbors,
+            umap_min_dist=payload.umap_min_dist,
+            reduction_metric=payload.reduction_metric,
+            random_state=payload.random_state,
+        )
+    except HTTPException:
+        raise
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Re-projection failed: {str(e)}")
 
 
 @router.get("/detail/{clustering_id}", response_class=SafeJSONResponse)
