@@ -657,3 +657,100 @@ def test_edge_cases_noise_empty_filter_tabular_and_deleted_dataset(tmp_path):
     assert r_deleted_piv.status_code == 200
     assert r_deleted_piv.json()["grand_total"]["count"] == 4
 
+
+def test_custom_chart_multi_group_series_js_syntax_and_logic():
+    """Verifies multi-column Group / Color By (Series) JS syntax, UI controls, and composite key ordering."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_bin = shutil.which("node")
+    assert node_bin, "Node.js is required for JS syntax and behavior checks"
+
+    js_path = Path(__file__).resolve().parents[1] / "app" / "static" / "js" / "cluster_analysis.js"
+    html_path = Path(__file__).resolve().parents[1] / "app" / "templates" / "cluster_analysis.html"
+
+    syntax = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True)
+    assert syntax.returncode == 0, f"JS syntax error: {syntax.stderr}"
+
+    js_text = js_path.read_text(encoding="utf-8")
+    html_text = html_path.read_text(encoding="utf-8")
+
+    for marker in (
+        'data-action="add-group-col"',
+        'data-action="clear-group-cols"',
+        'data-group-action="move-left"',
+        'data-group-action="move-right"',
+        'data-group-action="remove"',
+        "normalizeGroupCols",
+        "getCompositeGroupKey",
+        "displayCompositeGroupKey",
+        "compareCompositeGroupKeys",
+        "formatGroupColsLabel",
+    ):
+        assert marker in js_text, f"Missing marker {marker} in cluster_analysis.js"
+
+    assert ".ca-chart-group-control" in html_text
+
+    # Execute actual composite-key & natural-ordering logic extracted from cluster_analysis.js in Node
+    node_script = f"""
+    const fs = require('fs');
+    const src = fs.readFileSync({json.dumps(str(js_path))}, 'utf8');
+    const extractFn = (name) => {{
+        const rx = new RegExp(`function ${{name}}\\\\([\\\\s\\\\S]*?\\\\n    \\\\}}`);
+        const m = src.match(rx);
+        if (!m) throw new Error('Missing function: ' + name);
+        return m[0];
+    }};
+    const MISSING_LABEL = "(Missing)";
+    const GROUP_SEP = "\\u001f";
+    const MISSING_STRINGS = new Set(["", "nan", "none", "null", "na", "n/a", "<na>"]);
+    const state = {{
+        colMap: {{
+            cluster_label: {{ label: "Cluster" }},
+            voltage: {{ label: "Voltage" }},
+            status: {{ label: "Status" }}
+        }}
+    }};
+    eval([
+        extractFn('isMissing'),
+        extractFn('toFiniteNumber'),
+        extractFn('formatGroupKey'),
+        extractFn('naturalCompare'),
+        extractFn('displayCategoryValue'),
+        extractFn('getColLabel'),
+        extractFn('normalizeGroupCols'),
+        extractFn('getCompositeGroupKey'),
+        extractFn('displayCompositeGroupKey'),
+        extractFn('compareCompositeGroupKeys'),
+        extractFn('formatGroupColsLabel')
+    ].join('\\n'));
+
+    const cols = normalizeGroupCols(['cluster_label', 'voltage', 'cluster_label', '  ']);
+    if (JSON.stringify(cols) !== JSON.stringify(['cluster_label', 'voltage'])) {{
+        throw new Error('normalizeGroupCols failed: ' + JSON.stringify(cols));
+    }}
+    const k1 = getCompositeGroupKey({{ cluster_label: 0, voltage: '10V' }}, cols);
+    const k2 = getCompositeGroupKey({{ cluster_label: 0, voltage: '2V' }}, cols);
+    const kMiss = getCompositeGroupKey({{ cluster_label: 1, voltage: null }}, cols);
+    const kLiteralDot = getCompositeGroupKey({{ cluster_label: -1, voltage: 'A · B' }}, cols);
+
+    if (displayCompositeGroupKey(cols, k1) !== 'Cluster 0 · 10V') throw new Error('display k1 failed');
+    if (displayCompositeGroupKey(cols, kMiss) !== 'Cluster 1 · (Missing)') throw new Error('display kMiss failed');
+    if (displayCompositeGroupKey(cols, kLiteralDot) !== 'Noise (-1) · A · B') throw new Error('display kLiteralDot failed');
+
+    const sorted = [kMiss, k1, k2, kLiteralDot].sort(compareCompositeGroupKeys);
+    // Natural compare: -1 < 0 < 1, and 2V vs 10V ('10V' vs '2V' string compare -> '10V' < '2V', numeric voltages 2 < 10)
+    if (sorted[0] !== kLiteralDot || sorted[3] !== kMiss) {{
+        throw new Error('Unexpected sort order: ' + JSON.stringify(sorted));
+    }}
+    if (formatGroupColsLabel(cols) !== 'Cluster · Voltage') {{
+        throw new Error('formatGroupColsLabel failed');
+    }}
+    console.log('MULTI_GROUP_OK');
+    """
+    res = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True)
+    assert res.returncode == 0, f"Node logic check failed: {res.stderr}"
+    assert "MULTI_GROUP_OK" in res.stdout
+
+
