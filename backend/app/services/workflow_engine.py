@@ -1,30 +1,14 @@
-import os
-import time
 import json
+import time
 import uuid
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
+from datetime import datetime, timezone
 import numpy as np
 
-from app.core.config import EXPORTS_DIR, DATASETS_DIR
+from app.core.config import EXPORTS_DIR
 from app.core.database import get_db_connection
-from app.services.node_engine import NodeEngine, NodeValidationError, NODE_CATALOG, PortType
-
-# Ensure clustering_idec node is registered in node catalog
-if "clustering_idec" not in NODE_CATALOG:
-    NODE_CATALOG["clustering_idec"] = {
-        "display_name": "IDEC Deep Clustering",
-        "category": "Clustering & Analysis",
-        "description": "Deep Embedded Clustering with Autoencoder neural network",
-        "inputs": [{"name": "features", "type": PortType.FEATURE_MATRIX}],
-        "outputs": [{"name": "cluster_results", "type": PortType.CLUSTER_RESULTS}],
-        "parameters": {
-            "model_id": {"type": "string", "default": ""},
-            "n_clusters": {"type": "int", "default": 5, "min": 2},
-            "epochs": {"type": "int", "default": 15, "min": 0},
-            "pretrain_epochs": {"type": "int", "default": 5, "min": 0},
-            "gamma": {"type": "float", "default": 0.1, "min": 0.01}
-        }
-    }
+from app.core.responses import sanitize_for_json
+from app.services.node_engine import NodeEngine, NodeValidationError
 from app.services.data_manager import DataManager
 from app.services.signal_processing import (
     to_fixed_length,
@@ -46,11 +30,31 @@ from app.services.signal_processing import (
     reverse_signals,
     scale_min,
     scale_max,
-    export_signals
+    export_signals,
 )
 from app.services.feature_extraction import FeatureExtractor
-from app.services.clustering_service import ClusteringService
-from datetime import datetime, timezone
+from app.services import workflow_model_ops as model_ops
+
+
+def _unwrap_signal_input(val: Any, meta: Dict[str, Any]) -> Tuple[np.ndarray, Dict[str, Any]]:
+    if isinstance(val, dict) and "data" in val:
+        merged = {
+            **meta,
+            "source_dataset_id": val.get("dataset_id") or meta.get("source_dataset_id"),
+            "dataset_id": val.get("dataset_id") or meta.get("dataset_id"),
+            "labels": val.get("labels") if val.get("labels") is not None else meta.get("labels"),
+        }
+        return model_ops.sanitize_matrix(val["data"]), merged
+    if isinstance(val, str) and val.strip():
+        feats, labs, rec = FeatureExtractor.load_feature_matrix(val.strip())
+        merged = {
+            **meta,
+            "feature_id": val.strip(),
+            "source_dataset_id": rec.get("dataset_id") or meta.get("source_dataset_id"),
+            "labels": labs if labs is not None else meta.get("labels"),
+        }
+        return feats, merged
+    return model_ops.sanitize_matrix(val), meta
 
 
 class WorkflowEngine:
@@ -70,14 +74,11 @@ class WorkflowEngine:
         # link_map: (target_node_id, target_slot) -> (origin_node_id, origin_slot)
         link_map: Dict[Tuple[str, int], Tuple[str, int]] = {}
         for link in links:
-            t_id = link["target_id"]
-            t_slot = link["target_slot"]
-            o_id = link["origin_id"]
-            o_slot = link["origin_slot"]
-            link_map[(t_id, t_slot)] = (o_id, o_slot)
+            link_map[(link["target_id"], link["target_slot"])] = (link["origin_id"], link["origin_slot"])
 
         # Runtime storage: node_id -> dict of slot_idx -> output_value
         runtime_outputs: Dict[str, Dict[int, Any]] = {}
+        runtime_meta: Dict[str, Dict[str, Any]] = {}
         node_status: Dict[str, Dict[str, Any]] = {}
 
         total_start = time.time()
@@ -85,20 +86,21 @@ class WorkflowEngine:
         for nid in exec_order:
             node = nodes_by_id[nid]
             ntype = node.get("type", "")
-            props = node.get("properties", {})
+            props = node.get("properties") or {}
             runtime_outputs[nid] = {}
+            runtime_meta[nid] = {}
 
             node_start = time.time()
-            status_entry = {
+            status_entry: Dict[str, Any] = {
                 "node_id": nid,
                 "node_type": ntype,
                 "status": "running",
                 "preview": None,
-                "error": None
+                "metrics": None,
+                "error": None,
             }
 
             try:
-                # Helper to fetch input for this node
                 def get_input(slot_idx: int) -> Any:
                     key = (nid, slot_idx)
                     if key not in link_map:
@@ -108,11 +110,24 @@ class WorkflowEngine:
                         return None
                     return runtime_outputs[src_id][src_slot]
 
+                def get_input_meta(slot_idx: int) -> Dict[str, Any]:
+                    key = (nid, slot_idx)
+                    if key not in link_map:
+                        return {}
+                    src_id, _ = link_map[key]
+                    return dict(runtime_meta.get(src_id) or {})
+
+                def propagate_signal_meta(src_meta: Dict[str, Any]) -> Dict[str, Any]:
+                    return {
+                        "source_dataset_id": src_meta.get("source_dataset_id"),
+                        "labels": src_meta.get("labels"),
+                        "sample_ids": src_meta.get("sample_ids"),
+                    }
+
                 # 1. Data Source Node
                 if ntype in ("data_source", "DataSource"):
                     ds_id = props.get("dataset_id")
                     if not ds_id:
-                        # Fallback to project's active dataset
                         with get_db_connection() as conn:
                             proj = conn.execute("SELECT active_dataset_id FROM projects WHERE id = ?", (project_id,)).fetchone()
                             if proj and proj["active_dataset_id"]:
@@ -121,74 +136,98 @@ class WorkflowEngine:
                         raise ValueError("Data Source node requires a dataset selection.")
 
                     data, labels, record = DataManager.load_dataset_arrays(ds_id)
+                    try:
+                        sample_ids = DataManager.load_sample_ids(ds_id, expected_count=len(data))
+                    except Exception:
+                        sample_ids = [str(i) for i in range(len(data))]
                     runtime_outputs[nid][0] = {"data": data, "labels": labels, "dataset_id": ds_id, "name": record["name"]}
-                    status_entry["preview"] = f"Loaded {len(data)} samples ({data.shape[1]} dims)"
+                    runtime_meta[nid] = {
+                        "source_dataset_id": ds_id,
+                        "dataset_id": ds_id,
+                        "labels": labels,
+                        "sample_ids": sample_ids,
+                    }
+                    dim_str = f"{data.shape[1]} dims" if data.ndim >= 2 else "1D"
+                    status_entry["preview"] = f"Loaded '{record['name']}': {len(data)} samples ({dim_str})"
+                    status_entry["metrics"] = {"dataset_id": ds_id, "samples": int(len(data)), "dims": int(data.shape[1]) if data.ndim >= 2 else 1}
 
                 # 2. CSV Parser Node
                 elif ntype in ("csv_parser", "CSVParser"):
                     inp = get_input(0)
                     if inp is None:
                         raise ValueError("CSV Parser requires a Data Source connection.")
+                    src_meta = get_input_meta(0)
                     data = inp["data"]
                     labels = inp.get("labels")
                     runtime_outputs[nid][0] = data
                     runtime_outputs[nid][1] = labels
-                    status_entry["preview"] = f"Signals: {data.shape}, Labels: {'Yes' if labels is not None else 'None'}"
+                    runtime_meta[nid] = {
+                        **src_meta,
+                        "source_dataset_id": inp.get("dataset_id") or src_meta.get("source_dataset_id"),
+                        "dataset_id": inp.get("dataset_id") or src_meta.get("dataset_id"),
+                        "labels": labels,
+                    }
+                    status_entry["preview"] = f"Signals: {tuple(data.shape)}, Labels: {'Yes' if labels is not None else 'None'}"
 
-                # 3. Fixed Length / Signal Pad / Truncate
+                # 3. Fixed Length / Signal Pad / Truncate / Preprocessing
                 elif ntype in ("fixed_length", "to_fixed_length"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Fixed Length node requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     target_len = int(props.get("target_length", 512))
                     pad_mode = props.get("pad_mode", "constant")
                     trunc_pos = props.get("truncate_pos", "end")
                     processed = to_fixed_length(signals, target_len, pad_mode=pad_mode, truncate_pos=trunc_pos)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Resized to {processed.shape}"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Resized to {tuple(processed.shape)}"
 
                 elif ntype == "signal_truncate":
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Signal Truncate requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     target_len = int(props.get("target_length", 512))
                     pos = props.get("position", "end")
                     processed = truncate_signals(signals, target_len, position=pos)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Truncated to {processed.shape}"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Truncated to {tuple(processed.shape)}"
 
                 elif ntype == "signal_pad":
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Signal Pad requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     target_len = int(props.get("target_length", 1024))
                     mode = props.get("mode", "constant")
                     cval = float(props.get("constant_value", 0.0))
                     processed = pad_signals(signals, target_len, mode=mode, constant_values=cval)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Padded to {processed.shape}"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Padded to {tuple(processed.shape)}"
 
                 elif ntype == "peak_window":
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Peak Window requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     left_m = int(props.get("left_m", 100))
                     right_k = int(props.get("right_k", 200))
                     mode = props.get("mode", "max_abs")
                     processed = peak_asymmetric_window(signals, left_m, right_k, mode=mode)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Window shape: {processed.shape}"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Window shape: {tuple(processed.shape)}"
 
                 elif ntype == "normalize":
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Normalize requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     method = str(props.get("method", "zscore")).lower()
-                    per_sig_raw = props.get("per_signal", True)
-                    if isinstance(per_sig_raw, str):
-                        per_sig = per_sig_raw.lower() in ("true", "1", "yes")
-                    else:
-                        per_sig = bool(per_sig_raw)
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
 
                     if method == "minmax":
                         processed = normalize_minmax(signals, per_signal=per_sig)
@@ -219,289 +258,416 @@ class WorkflowEngine:
                     else:
                         processed = normalize_zscore(signals, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Normalized {processed.shape} (method={method}, per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Normalized {tuple(processed.shape)} (method={method}, per_waveform={per_sig})"
 
                 elif ntype in ("reverse_signals", "reverse"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Reverse Filter requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     mode = str(props.get("mode", "polarity"))
                     processed = reverse_signals(signals, mode=mode)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Reversed {processed.shape} (mode={mode})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Reversed {tuple(processed.shape)} (mode={mode})"
 
                 elif ntype in ("scale_min", "min_scaler"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Min Scaler requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     mode = str(props.get("mode", "divide_abs_min"))
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = scale_min(signals, mode=mode, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Min scaled {processed.shape} (mode={mode}, per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Min scaled {tuple(processed.shape)} (mode={mode})"
 
                 elif ntype in ("scale_max", "max_scaler"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Max Scaler requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     mode = str(props.get("mode", "divide_max"))
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = scale_max(signals, mode=mode, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Max scaled {processed.shape} (mode={mode}, per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Max scaled {tuple(processed.shape)} (mode={mode})"
 
                 elif ntype in ("subtract_median", "baseline_median"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Median Baseline Subtraction requires input signals.")
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = subtract_median(signals, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Median baseline subtracted {processed.shape} (per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Median baseline subtracted {tuple(processed.shape)}"
 
                 elif ntype in ("subtract_mode", "baseline_mode"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Mode Baseline Subtraction requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     bins = int(props.get("bins", 100))
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = subtract_mode(signals, bins=bins, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Mode baseline subtracted {processed.shape} (bins={bins}, per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Mode baseline subtracted {tuple(processed.shape)} (bins={bins})"
 
                 elif ntype in ("subtract_gaussian_peak", "gaussian_baseline"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Gaussian Peak Baseline requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     bins = int(props.get("bins", 100))
                     fit_win = int(props.get("fit_window_bins", 5))
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = subtract_gaussian_peak(signals, bins=bins, fit_window_bins=fit_win, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Gaussian peak baseline subtracted {processed.shape} (bins={bins}, per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Gaussian peak baseline subtracted {tuple(processed.shape)}"
 
                 elif ntype in ("subtract_mean", "baseline_mean"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Mean Baseline Subtraction requires input signals.")
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = subtract_mean(signals, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Mean baseline subtracted {processed.shape} (per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Mean baseline subtracted {tuple(processed.shape)}"
 
                 elif ntype in ("subtract_first_n_median", "first_n_median", "baseline_first_n_median"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("First N Median Baseline requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     n_val = int(props.get("n", 50))
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = subtract_first_n_median(signals, n=n_val, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"First N median baseline subtracted {processed.shape} (n={n_val}, per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"First N median baseline subtracted {tuple(processed.shape)} (n={n_val})"
 
                 elif ntype in ("subtract_first_n_mean", "first_n_mean", "baseline_first_n_mean"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("First N Mean Baseline requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     n_val = int(props.get("n", 50))
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = subtract_first_n_mean(signals, n=n_val, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"First N mean baseline subtracted {processed.shape} (n={n_val}, per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"First N mean baseline subtracted {tuple(processed.shape)} (n={n_val})"
 
                 elif ntype in ("subtract_last_n_median", "last_n_median", "baseline_last_n_median"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Last N Tail Baseline requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     n_val = int(props.get("n", 50))
                     stat = str(props.get("stat", "median"))
-                    per_sig_raw = props.get("per_signal", True)
-                    per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
                     processed = subtract_last_n_median(signals, n=n_val, stat=stat, per_signal=per_sig)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Last N tail baseline subtracted {processed.shape} (n={n_val}, stat={stat}, per_waveform={per_sig})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Last N tail baseline subtracted {tuple(processed.shape)} (n={n_val})"
 
                 elif ntype in ("subtract_linear_baseline", "linear_baseline", "baseline_linear"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Linear Baseline Detrend requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     mode = str(props.get("mode", "edge"))
                     n_edge = int(props.get("n_edge", 50))
                     stat = str(props.get("stat", "median"))
                     processed = subtract_linear_baseline(signals, mode=mode, n_edge=n_edge, stat=stat)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Linear baseline detrended {processed.shape} (mode={mode}, n_edge={n_edge}, stat={stat})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Linear baseline detrended {tuple(processed.shape)}"
 
                 elif ntype in ("subtract_polynomial_baseline", "polynomial_baseline", "baseline_polynomial"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Polynomial Baseline Fit requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     degree = int(props.get("degree", 2))
                     exclude_peak_sigma = float(props.get("exclude_peak_sigma", 2.0))
                     processed = subtract_polynomial_baseline(signals, degree=degree, exclude_peak_sigma=exclude_peak_sigma)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Polynomial baseline subtracted {processed.shape} (degree={degree}, exclude_sigma={exclude_peak_sigma})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Polynomial baseline subtracted {tuple(processed.shape)} (deg={degree})"
 
                 elif ntype in ("subtract_rolling_baseline", "rolling_baseline", "baseline_rolling"):
-                    signals = get_input(0)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Rolling Baseline Removal requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     win_size = int(props.get("window_size", 101))
                     method = str(props.get("method", "median"))
                     processed = subtract_rolling_baseline(signals, window_size=win_size, method=method)
                     runtime_outputs[nid][0] = processed
-                    status_entry["preview"] = f"Rolling baseline subtracted {processed.shape} (window_size={win_size}, method={method})"
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Rolling baseline subtracted {tuple(processed.shape)} (win={win_size})"
 
-                # 4. Feature Extractor Node
-                elif ntype in ("feature_extractor", "FeatureExtractor"):
-                    signals = get_input(1)
-                    model_id = props.get("model_id")
-                    layer_name = props.get("layer_name")
-                    if not model_id or not layer_name:
-                        raise ValueError("Feature Extractor requires model_id and layer_name.")
-
-                    # Use temporary feature extraction
-                    # (Uses FeatureExtractor service)
-                    ds_input = get_input(0)
-                    ds_id = ds_input.get("dataset_id") if isinstance(ds_input, dict) else None
-                    if not ds_id:
-                        # Register temporary array or retrieve from dataset
-                        raise ValueError("Feature Extractor requires a dataset source.")
-
-                    res = FeatureExtractor.extract_features(
+                # 4. Save Processed Dataset Node
+                elif ntype in ("save_dataset", "SaveDataset"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Save Processed Dataset requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    labels = get_input(1)
+                    if labels is None:
+                        labels = src_meta.get("labels")
+                    ds_name = str(props.get("dataset_name") or "").strip() or f"Workflow Dataset {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+                    ds_info = model_ops.persist_signal_dataset(
                         project_id=project_id,
-                        model_id=model_id,
-                        dataset_id=ds_id,
-                        layer_name=layer_name
+                        data=signals,
+                        name=ds_name,
+                        labels=labels,
+                        sample_ids=src_meta.get("sample_ids"),
+                        parent_dataset_id=src_meta.get("source_dataset_id"),
+                        extra_metadata={"workflow_node": nid, "purpose": "save_dataset"},
                     )
-                    runtime_outputs[nid][0] = res["feature_id"]
-                    status_entry["preview"] = f"Features extracted: shape {res['shape']}"
+                    runtime_outputs[nid][0] = {
+                        "data": signals,
+                        "labels": model_ops.coerce_labels(labels, expected=len(signals)),
+                        "dataset_id": ds_info["dataset_id"],
+                        "name": ds_info["name"],
+                    }
+                    runtime_meta[nid] = {
+                        **src_meta,
+                        "source_dataset_id": ds_info["dataset_id"],
+                        "dataset_id": ds_info["dataset_id"],
+                    }
+                    status_entry["metrics"] = sanitize_for_json(ds_info)
+                    status_entry["preview"] = f"Saved dataset '{ds_info['name']}' ({ds_info['row_count']}x{ds_info['col_count']})"
 
-                # 5. Clustering Nodes
-                elif ntype in ("clustering_kmeans", "clustering_dbscan", "clustering_idec"):
+                # 5. Neural Network Load / Train / Predict / Evaluate / Feature Extractor
+                elif ntype in ("nn_model", "NNModel"):
+                    model_id = props.get("model_id")
+                    if not model_id:
+                        with get_db_connection() as conn:
+                            proj = conn.execute("SELECT active_model_id FROM projects WHERE id = ?", (project_id,)).fetchone()
+                            if proj and proj["active_model_id"]:
+                                model_id = proj["active_model_id"]
+                    if not model_id:
+                        raise ValueError("Load Saved Model requires a model selection.")
+                    model, record = model_ops.load_keras_model(str(model_id))
+                    ref = model_ops.model_ref_from_record(record, model)
+                    runtime_outputs[nid][0] = ref
+                    status_entry["metrics"] = sanitize_for_json(ref)
+                    status_entry["preview"] = f"Loaded '{ref['name']}' ({ref.get('task_type')}, {ref.get('num_layers')} layers)"
+
+                elif ntype in ("model_train", "ModelTrain"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Train Model requires input signals on slot 0.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    labels = get_input(1)
+                    model_in = get_input(2)
+                    ref, metrics = model_ops.train_model(
+                        project_id=project_id,
+                        signals=signals,
+                        props=props,
+                        labels=labels,
+                        model_input=model_in,
+                        source_dataset_id=src_meta.get("source_dataset_id"),
+                        sample_ids=src_meta.get("sample_ids"),
+                        node_id=nid,
+                    )
+                    runtime_outputs[nid][0] = ref
+                    runtime_outputs[nid][1] = metrics
+                    status_entry["metrics"] = metrics
+                    loss_val = metrics.get("final_loss")
+                    loss_str = f"{loss_val:.4f}" if isinstance(loss_val, (int, float)) else "n/a"
+                    ev = metrics.get("evaluation") or {}
+                    extra = ""
+                    if "accuracy" in ev:
+                        extra = f", acc={ev['accuracy'] * 100:.1f}%"
+                    elif "r2" in ev:
+                        extra = f", R²={ev['r2']:.4f}"
+                    status_entry["preview"] = (
+                        f"Trained {metrics['architecture']} ({metrics['epochs']} ep): loss={loss_str}{extra}"
+                    )
+
+                elif ntype in ("model_predict", "ModelPredict"):
+                    model_in = get_input(0)
+                    raw_sig = get_input(1)
+                    if raw_sig is None:
+                        raise ValueError("Model Predict requires input signals on slot 1.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
+                    preds, info = model_ops.predict(model_in, signals, props)
+                    runtime_outputs[nid][0] = preds
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["metrics"] = sanitize_for_json(info)
+                    status_entry["preview"] = f"Predicted {preds.shape[0]}x{preds.shape[1]} via '{info.get('model_name')}'"
+
+                elif ntype in ("model_evaluate", "ModelEvaluate"):
+                    model_in = get_input(0)
+                    raw_sig = get_input(1)
+                    if raw_sig is None:
+                        raise ValueError("Model Evaluate requires input signals on slot 1.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
+                    labels = get_input(2)
+                    metrics, preds = model_ops.evaluate(model_in, signals, labels, props)
+                    runtime_outputs[nid][0] = metrics
+                    runtime_outputs[nid][1] = preds
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["metrics"] = metrics
+                    if metrics.get("task") == "classification":
+                        status_entry["preview"] = (
+                            f"Acc={metrics['accuracy'] * 100:.2f}%, Macro-P={metrics['macro_precision']:.4f}, "
+                            f"R={metrics['macro_recall']:.4f}, F1={metrics['macro_f1']:.4f} (n={metrics['n_samples']})"
+                        )
+                    else:
+                        status_entry["preview"] = (
+                            f"MSE={metrics['mse']:.5f}, MAE={metrics['mae']:.5f}, "
+                            f"RMSE={metrics['rmse']:.5f}, R²={metrics['r2']:.4f} (n={metrics['n_samples']})"
+                        )
+
+                elif ntype in ("feature_extractor", "FeatureExtractor"):
+                    model_in = get_input(0)
+                    raw_sig = get_input(1)
+                    if raw_sig is None:
+                        raise ValueError("Feature Extractor requires input signals on slot 1.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
+                    feats, info = model_ops.extract_features(
+                        project_id=project_id,
+                        model_input=model_in,
+                        signals=signals,
+                        props=props,
+                        source_dataset_id=src_meta.get("source_dataset_id"),
+                        labels=src_meta.get("labels"),
+                        sample_ids=src_meta.get("sample_ids"),
+                        node_id=nid,
+                    )
+                    runtime_outputs[nid][0] = feats
+                    runtime_meta[nid] = {
+                        **propagate_signal_meta(src_meta),
+                        "feature_id": info.get("feature_id"),
+                    }
+                    status_entry["metrics"] = info
+                    auto_tag = " (auto)" if info.get("auto_layer") else ""
+                    status_entry["preview"] = f"Extracted {tuple(feats.shape)} from '{info['layer_name']}'{auto_tag}"
+
+                # 6. Clustering Nodes
+                elif ntype in model_ops.CLUSTER_NODE_ALGOS:
                     feat_input = get_input(0)
                     if feat_input is None:
-                        raise ValueError("Clustering requires input feature matrix or signals.")
+                        raise ValueError("Clustering requires an input feature matrix or signals.")
+                    feat_meta = get_input_meta(0)
+                    model_in = get_input(1) if ntype == "clustering_idec" else None
+                    res = model_ops.run_clustering(
+                        project_id=project_id,
+                        ntype=ntype,
+                        feat_input=feat_input,
+                        props=props,
+                        input_meta=feat_meta,
+                        model_input=model_in,
+                        node_id=nid,
+                    )
+                    runtime_outputs[nid][0] = res
+                    m = res.get("metrics") or {}
+                    sil = m.get("silhouette_score")
+                    sil_str = f", Sil={sil:.3f}" if isinstance(sil, (int, float)) else ""
+                    status_entry["metrics"] = sanitize_for_json({
+                        "clustering_id": res.get("clustering_id"),
+                        "num_clusters": res.get("num_clusters"),
+                        "cluster_distribution": res.get("cluster_distribution"),
+                        **m,
+                    })
+                    status_entry["preview"] = f"{res['algorithm'].upper()}: {res['num_clusters']} clusters{sil_str}"
 
-                    # If input is a raw numpy array, save temporary or wrap it
-                    source_type = "features" if isinstance(feat_input, str) else "dataset"
-                    # For direct arrays:
-                    if isinstance(feat_input, np.ndarray):
-                        if ntype == "clustering_idec":
-                            dataset_id = str(uuid.uuid4())
-                            dest_dir = DATASETS_DIR / project_id
-                            dest_dir.mkdir(parents=True, exist_ok=True)
-                            dest_path = dest_dir / f"{dataset_id}.npz"
-                            now = datetime.now(timezone.utc).isoformat()
-                            data_arr = feat_input.reshape(feat_input.shape[0], -1) if feat_input.ndim > 2 else feat_input
-                            sample_ids = np.array([str(i) for i in range(len(data_arr))], dtype=str)
-                            np.savez_compressed(str(dest_path), data=data_arr, sample_ids=sample_ids)
-                            with get_db_connection() as conn:
-                                conn.execute(
-                                    """
-                                    INSERT INTO datasets (
-                                        id, project_id, name, file_path, file_format,
-                                        row_count, col_count, created_at, metadata_json
-                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """,
-                                    (
-                                        dataset_id, project_id, f"wf_temp_{nid}", str(dest_path), "npz",
-                                        int(data_arr.shape[0]), int(data_arr.shape[1]), now, "{}"
-                                    )
-                                )
-                                conn.commit()
-
-                            res = ClusteringService.run_clustering(
-                                project_id=project_id,
-                                source_type="dataset",
-                                source_id=dataset_id,
-                                algorithm="idec",
-                                params=props
-                            )
-                            runtime_outputs[nid][0] = res
-                            status_entry["preview"] = f"IDEC Clusters: {res['cluster_distribution']}"
-                        else:
-                            # Run directly on array with NaN / Inf sanitization
-                            X = np.nan_to_num(feat_input.reshape(feat_input.shape[0], -1), nan=0.0, posinf=0.0, neginf=0.0)
-                            if ntype == "clustering_kmeans":
-                                from sklearn.cluster import KMeans
-                                n_c = max(1, int(props.get("n_clusters", 3)))
-                                actual_k = min(n_c, len(X)) if len(X) > 0 else 1
-                                labels = KMeans(n_clusters=actual_k, random_state=42).fit_predict(X)
-                            else:
-                                from sklearn.cluster import DBSCAN
-                                eps = float(props.get("eps", 0.5))
-                                min_s = max(1, int(props.get("min_samples", 5)))
-                                labels = DBSCAN(eps=eps, min_samples=min_s).fit_predict(X)
-
-                            runtime_outputs[nid][0] = {"labels": labels, "num_clusters": len(np.unique(labels))}
-                            status_entry["preview"] = f"Clustered into {len(np.unique(labels))} groups"
-                    else:
-                        if ntype == "clustering_kmeans":
-                            algo = "kmeans"
-                        elif ntype == "clustering_dbscan":
-                            algo = "dbscan"
-                        else:
-                            algo = "idec"
-
-                        res = ClusteringService.run_clustering(
-                            project_id=project_id,
-                            source_type=source_type,
-                            source_id=feat_input,
-                            algorithm=algo,
-                            params=props
-                        )
-                        runtime_outputs[nid][0] = res
-                        status_entry["preview"] = f"Clusters: {res['cluster_distribution']}"
-
-                # 6. PCA Analysis Node
+                # 7. PCA Analysis Node
                 elif ntype == "pca_analysis":
                     feat_input = get_input(0)
-                    if isinstance(feat_input, np.ndarray):
-                        from sklearn.decomposition import PCA
-                        n_comp = int(props.get("n_components", 3))
-                        X = np.nan_to_num(feat_input.reshape(feat_input.shape[0], -1), nan=0.0, posinf=0.0, neginf=0.0)
-                        n_c = max(1, min(n_comp, X.shape[1], X.shape[0])) if (X.shape[0] > 0 and X.shape[1] > 0) else 0
-                        if n_c >= 1:
-                            pca = PCA(n_components=n_c)
-                            coords = np.nan_to_num(pca.fit_transform(X), nan=0.0, posinf=0.0, neginf=0.0)
-                            runtime_outputs[nid][0] = coords
-                            status_entry["preview"] = f"PCA shape: {coords.shape}, exp var: {[round(float(v), 3) if np.isfinite(v) else 0.0 for v in pca.explained_variance_ratio_]}"
-                        else:
-                            runtime_outputs[nid][0] = np.zeros((X.shape[0], 1), dtype=np.float32)
-                            status_entry["preview"] = "PCA completed (empty/zero components)"
+                    if feat_input is None:
+                        raise ValueError("PCA Analysis requires input features or signals.")
+                    X_raw, _ = _unwrap_signal_input(feat_input, get_input_meta(0))
+                    X = model_ops.as_2d(X_raw)
+                    if model_ops.to_bool(props.get("standardize", True), True) and X.shape[0] > 1:
+                        from sklearn.preprocessing import StandardScaler
+                        X = np.nan_to_num(StandardScaler().fit_transform(X), nan=0.0, posinf=0.0, neginf=0.0)
+                    from sklearn.decomposition import PCA
+                    n_comp = int(props.get("n_components", 3))
+                    n_c = max(1, min(n_comp, X.shape[1], X.shape[0])) if (X.shape[0] > 0 and X.shape[1] > 0) else 0
+                    if n_c >= 1:
+                        pca = PCA(n_components=n_c)
+                        coords = np.nan_to_num(pca.fit_transform(X), nan=0.0, posinf=0.0, neginf=0.0)
+                        exp_var = [round(float(v), 4) if np.isfinite(v) else 0.0 for v in pca.explained_variance_ratio_]
+                        runtime_outputs[nid][0] = coords
+                        status_entry["metrics"] = {"shape": list(coords.shape), "explained_variance_ratio": exp_var}
+                        status_entry["preview"] = f"PCA {tuple(coords.shape)}, exp var: {exp_var}"
                     else:
-                        status_entry["preview"] = "PCA completed"
+                        runtime_outputs[nid][0] = np.zeros((X.shape[0], 1), dtype=np.float32)
+                        status_entry["preview"] = "PCA completed (empty/zero components)"
 
-                # 7. Signal Export Node
+                # 8. Signal Export Node
                 elif ntype in ("signal_export", "SignalExport"):
-                    signals = get_input(0)
-                    labels = get_input(1)
-                    if signals is None:
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
                         raise ValueError("Signal Export node requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    if signals.ndim == 1:
+                        signals = signals.reshape(-1, 1)
+                    elif signals.ndim > 2:
+                        signals = signals.reshape(signals.shape[0], -1)
+                    raw_labels = get_input(1)
+                    labels = model_ops.coerce_labels(raw_labels, expected=len(signals))
 
                     target_len = int(props.get("target_length", signals.shape[1]))
-                    fmt = props.get("output_format", "csv")
-                    filename = props.get("filename", "exported_signals")
+                    fmt = str(props.get("output_format", "csv")).lower()
+                    filename = model_ops.safe_filename(props.get("filename", "exported_signals"), "exported_signals")
 
                     content_bytes, mime, verif = export_signals(
                         signals, labels=labels, output_format=fmt, target_length=target_len
                     )
 
                     export_id = str(uuid.uuid4())
+                    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
                     dest_file = EXPORTS_DIR / f"{filename}_{export_id}.{fmt}"
                     with open(dest_file, "wb") as f:
                         f.write(content_bytes)
 
+                    now = datetime.now(timezone.utc).isoformat()
+                    try:
+                        with get_db_connection() as conn:
+                            conn.execute(
+                                """
+                                INSERT INTO exports (
+                                    id, project_id, export_type, name, file_path,
+                                    size_bytes, metadata_json, created_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    export_id, project_id, fmt, dest_file.name, str(dest_file),
+                                    len(content_bytes), json.dumps(sanitize_for_json(verif)), now,
+                                ),
+                            )
+                            conn.commit()
+                    except Exception:
+                        pass
+
+                    status_entry["metrics"] = {
+                        "export_id": export_id,
+                        "filename": dest_file.name,
+                        "download_url": f"/api/exports/download/{dest_file.name}",
+                        "num_rows": verif["num_rows"],
+                        "num_cols": verif["num_cols"],
+                        "format": fmt,
+                    }
                     status_entry["preview"] = f"Exported {verif['num_rows']} rows x {verif['num_cols']} cols ({fmt})"
+
+                else:
+                    raise ValueError(f"Unsupported workflow node type '{ntype}'.")
 
                 status_entry["status"] = "success"
                 status_entry["duration_ms"] = int((time.time() - node_start) * 1000)
@@ -516,11 +682,11 @@ class WorkflowEngine:
             node_status[nid] = status_entry
 
         total_duration = time.time() - total_start
-        overall_success = all(s["status"] == "success" for s in node_status.values())
+        overall_success = bool(node_status) and all(s["status"] == "success" for s in node_status.values())
 
-        return {
+        return sanitize_for_json({
             "success": overall_success,
             "total_duration_seconds": round(total_duration, 3),
             "execution_order": exec_order,
-            "node_results": node_status
-        }
+            "node_results": node_status,
+        })
