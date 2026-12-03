@@ -43,7 +43,7 @@
     {% set ws_active = active_page in ['dashboard', 'projects', 'exports'] %}
     {% set data_active = active_page in ['data_manager', 'signal_tagger', 'signal_processing', 'preprocessing', 'feature_extraction', 'features'] %}
     {% set model_active = active_page in ['workflow_builder', 'workflow', 'nn_builder', 'training'] %}
-    {% set analysis_active = active_page in ['clustering', 'model_evaluation', 'evaluation'] %}
+    {% set analysis_active = active_page in ['clustering', 'cluster_analysis', 'model_evaluation', 'evaluation'] %}
 
     <header class="app-header">
         <a href="/dashboard" class="brand brand-section" aria-label="SignalML Dashboard">
@@ -136,6 +136,10 @@
                     <a href="/clustering" role="menuitem" class="nav-item {% if active_page == 'clustering' %}active{% endif %}">
                         {{ icon('orbit') }}
                         <span>Clustering &amp; Projection</span>
+                    </a>
+                    <a href="/cluster-analysis" role="menuitem" class="nav-item {% if active_page == 'cluster_analysis' %}active{% endif %}">
+                        {{ icon('table-2') }}
+                        <span>Pivot &amp; Charts</span>
                     </a>
                     <a href="/model-evaluation" role="menuitem" class="nav-item {% if active_page in ['model_evaluation', 'evaluation'] %}active{% endif %}">
                         {{ icon('gauge') }}

@@ -1,0 +1,435 @@
+{% extends "base.html" %}
+{% from "_macros.html" import icon %}
+
+{% block title %}Pivot &amp; Charts — SignalML{% endblock %}
+
+{% block head %}
+<style>
+    .ca-toolbar {
+        display: flex;
+        align-items: center;
+        gap: var(--space-2);
+        flex-wrap: wrap;
+    }
+    .ca-run-select {
+        min-width: 320px;
+        max-width: 480px;
+    }
+    .ca-meta-strip {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+        margin-bottom: var(--space-4);
+    }
+    .ca-chip-list {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        min-height: 32px;
+        padding: 4px 6px;
+        background: var(--surface-1);
+        border: 1px solid var(--border-default);
+        border-radius: var(--radius-md);
+    }
+    .ca-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 6px 2px 8px;
+        border-radius: var(--radius-sm);
+        background: var(--accent-subtle);
+        border: 1px solid var(--info-border);
+        color: var(--accent-text);
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 18px;
+    }
+    .ca-chip.ca-chip-filter {
+        background: var(--surface-3);
+        border-color: var(--border-strong);
+        color: var(--text-primary);
+    }
+    .ca-chip-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 18px;
+        height: 18px;
+        border-radius: var(--radius-sm);
+        color: inherit;
+        opacity: 0.8;
+        transition: background var(--dur) var(--ease), opacity var(--dur) var(--ease);
+    }
+    .ca-chip-btn:hover {
+        background: var(--surface-4);
+        opacity: 1;
+    }
+    .ca-pivot-controls {
+        display: grid;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: var(--space-3);
+        align-items: end;
+    }
+    .ca-col-span-4 { grid-column: span 4; }
+    .ca-col-span-3 { grid-column: span 3; }
+    .ca-col-span-2 { grid-column: span 2; }
+    .ca-col-span-5 { grid-column: span 5; }
+    .ca-col-span-6 { grid-column: span 6; }
+    .ca-col-span-12 { grid-column: span 12; }
+    @media (max-width: 1080px) {
+        .ca-col-span-4, .ca-col-span-3, .ca-col-span-2, .ca-col-span-5 {
+            grid-column: span 6;
+        }
+    }
+    @media (max-width: 720px) {
+        .ca-col-span-4, .ca-col-span-3, .ca-col-span-2, .ca-col-span-5, .ca-col-span-6 {
+            grid-column: span 12;
+        }
+        .ca-run-select {
+            min-width: 220px;
+            width: 100%;
+        }
+    }
+    .ca-filter-panel {
+        margin-top: var(--space-3);
+        padding: var(--space-3);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+        background: var(--surface-1);
+    }
+    .ca-filter-values {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        max-height: 140px;
+        overflow-y: auto;
+        padding: 4px 0;
+    }
+    .ca-val-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: var(--radius-sm);
+        border: 1px solid var(--border-default);
+        background: var(--surface-2);
+        color: var(--text-secondary);
+        font-size: 12px;
+        cursor: pointer;
+        user-select: none;
+    }
+    .ca-val-toggle.selected {
+        background: var(--accent-subtle);
+        border-color: var(--accent);
+        color: var(--accent-text);
+        font-weight: 500;
+    }
+    .ca-pivot-table th.ca-sortable {
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+    }
+    .ca-pivot-table th.ca-sortable:hover {
+        color: var(--text-primary);
+        background: var(--surface-3);
+    }
+    .ca-sort-ind {
+        display: inline-block;
+        margin-left: 4px;
+        font-size: 10px;
+        opacity: 0.7;
+    }
+    .ca-pivot-table tfoot td {
+        font-weight: 600;
+        background: var(--surface-3);
+        border-top: 2px solid var(--border-strong);
+        color: var(--text-primary);
+    }
+    .ca-pivot-table td.ca-row-total-col,
+    .ca-pivot-table th.ca-row-total-col {
+        background: var(--surface-3);
+        border-left: 1px solid var(--border-default);
+        font-weight: 600;
+    }
+    .ca-pivot-table td.ca-missing-cell {
+        color: var(--text-muted);
+        font-style: italic;
+    }
+    .ca-chart-workspace {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: var(--space-4);
+    }
+    @media (max-width: 1120px) {
+        .ca-chart-workspace {
+            grid-template-columns: minmax(0, 1fr);
+        }
+    }
+    .ca-chart-card {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-3);
+    }
+    .ca-chart-card.is-wide {
+        grid-column: 1 / -1;
+    }
+    .ca-chart-card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        flex-wrap: wrap;
+        padding-bottom: var(--space-2);
+        border-bottom: 1px solid var(--border-subtle);
+    }
+    .ca-chart-title-input {
+        flex: 1 1 200px;
+        min-width: 160px;
+        font-weight: 600;
+        font-size: 13px;
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+        padding: 4px 8px;
+        color: var(--text-primary);
+    }
+    .ca-chart-title-input:hover,
+    .ca-chart-title-input:focus {
+        background: var(--surface-1);
+        border-color: var(--border-default);
+        outline: none;
+    }
+    .ca-chart-config-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: var(--space-2);
+    }
+    @media (max-width: 680px) {
+        .ca-chart-config-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+    }
+    .ca-chart-canvas {
+        width: 100%;
+        min-height: 330px;
+    }
+    .ca-pivot-chart-canvas {
+        width: 100%;
+        min-height: 340px;
+    }
+    .ca-section-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-3);
+        flex-wrap: wrap;
+        margin-bottom: var(--space-3);
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">Pivot Table &amp; Dynamic Custom Chart Studio</h1>
+        <p class="page-desc">Sample-ID-aligned cross-tabulations, descriptive statistics (sample SD, ddof=1), and unlimited publication-ready custom charts</p>
+    </div>
+    <div class="page-actions ca-toolbar">
+        <select id="ca-run-select" class="form-control ca-run-select" aria-label="Select clustering run">
+            <option value="">Loading clustering runs...</option>
+        </select>
+        <button type="button" id="ca-refresh-btn" class="btn btn-secondary btn-sm" title="Reload runs and data">
+            {{ icon('refresh-cw', 'icon-sm') }}
+            <span>Refresh</span>
+        </button>
+    </div>
+</div>
+
+<!-- Empty State -->
+<div id="ca-empty-state" class="card" style="display: none;">
+    <div class="empty-state">
+        {{ icon('table-2', 'icon-xl') }}
+        <div class="empty-state-title">No saved clustering runs in this project</div>
+        <div class="empty-state-hint">
+            Run a clustering experiment in <a href="/clustering" class="text-accent">Clustering &amp; Projection</a> first, then return here to build pivot tables and custom charts.
+        </div>
+    </div>
+</div>
+
+<!-- Main Workspace -->
+<div id="ca-workspace" style="display: none;">
+    <!-- Metadata Summary Strip -->
+    <div class="ca-meta-strip" id="ca-meta-strip"></div>
+
+    <!-- SECTION 1: PIVOT TABLE BUILDER -->
+    <div class="card mb-6">
+        <div class="ca-section-bar">
+            <div class="card-title mb-0">
+                {{ icon('table-2') }}
+                <span>Pivot Table Builder</span>
+            </div>
+            <div class="row gap-2 flex-wrap">
+                <button type="button" id="ca-toggle-filter-btn" class="btn btn-secondary btn-sm">
+                    {{ icon('list-filter', 'icon-sm') }}
+                    <span>Filters</span>
+                    <span id="ca-filter-count-badge" class="badge" style="display: none;">0</span>
+                </button>
+                <button type="button" id="ca-reset-pivot-btn" class="btn btn-ghost btn-sm" title="Reset pivot to default cluster summary">
+                    Reset Default
+                </button>
+                <button type="button" id="ca-export-csv-btn" class="btn btn-secondary btn-sm">
+                    {{ icon('download', 'icon-sm') }}
+                    <span>Export CSV</span>
+                </button>
+                <button type="button" id="ca-copy-latex-btn" class="btn btn-primary btn-sm">
+                    {{ icon('copy', 'icon-sm') }}
+                    <span>Copy LaTeX Table</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- Pivot Controls -->
+        <div class="ca-pivot-controls">
+            <!-- Multi-Column Row Grouping -->
+            <div class="form-group mb-0 ca-col-span-5">
+                <label class="form-label">Row Grouping (Multi-Column, Ordered)</label>
+                <div class="row gap-2" style="align-items: stretch;">
+                    <div id="ca-row-cols-chips" class="ca-chip-list flex-1"></div>
+                    <select id="ca-add-row-col-select" class="form-control form-control-sm" style="width: 170px;" aria-label="Add row grouping column">
+                        <option value="">+ Add Row Group...</option>
+                    </select>
+                </div>
+            </div>
+
+            <!-- Optional Cross-Tab Pivot Column -->
+            <div class="form-group mb-0 ca-col-span-2">
+                <label class="form-label" for="ca-col-col-select">Pivot Column (Cross-Tab)</label>
+                <select id="ca-col-col-select" class="form-control form-control-sm">
+                    <option value="">(None — Summary)</option>
+                </select>
+            </div>
+
+            <!-- Aggregation Metric -->
+            <div class="form-group mb-0 ca-col-span-2">
+                <label class="form-label" for="ca-agg-select">Value Metric</label>
+                <select id="ca-agg-select" class="form-control form-control-sm">
+                    <option value="count">Count (n)</option>
+                    <option value="pct_total">% of Total</option>
+                    <option value="pct_row">% of Row</option>
+                    <option value="pct_col">% of Column</option>
+                    <option value="mean">Mean</option>
+                    <option value="median">Median</option>
+                    <option value="std">Std Dev (ddof=1)</option>
+                    <option value="min">Min</option>
+                    <option value="max">Max</option>
+                    <option value="sum">Sum</option>
+                </select>
+            </div>
+
+            <!-- Numeric Value Column -->
+            <div class="form-group mb-0 ca-col-span-3" id="ca-value-col-group">
+                <label class="form-label" for="ca-value-col-select">Value Column (Numeric)</label>
+                <select id="ca-value-col-select" class="form-control form-control-sm" disabled>
+                    <option value="">(Not needed for counts)</option>
+                </select>
+            </div>
+        </div>
+
+        <!-- Active Filter Chips Strip -->
+        <div id="ca-active-filters-bar" class="row gap-2 flex-wrap mt-3" style="display: none;">
+            <span class="text-xs text-muted fw-500">Active Filters:</span>
+            <div id="ca-active-filters-chips" class="row gap-2 flex-wrap"></div>
+            <button type="button" id="ca-clear-all-filters-btn" class="btn btn-ghost btn-xs text-danger">Clear All</button>
+        </div>
+
+        <!-- Collapsible Column Filter Builder -->
+        <div id="ca-filter-panel" class="ca-filter-panel" style="display: none;">
+            <div class="row gap-3 flex-wrap items-end mb-2">
+                <div class="form-group mb-0" style="min-width: 220px;">
+                    <label class="form-label" for="ca-filter-col-select">Filter Column</label>
+                    <select id="ca-filter-col-select" class="form-control form-control-sm"></select>
+                </div>
+                <div class="row gap-2">
+                    <button type="button" id="ca-filter-select-all-btn" class="btn btn-ghost btn-xs">Select All</button>
+                    <button type="button" id="ca-filter-clear-col-btn" class="btn btn-ghost btn-xs">Uncheck All</button>
+                    <button type="button" id="ca-filter-apply-btn" class="btn btn-primary btn-sm">Apply Filter</button>
+                    <button type="button" id="ca-filter-remove-col-btn" class="btn btn-secondary btn-sm">Remove Column Filter</button>
+                </div>
+            </div>
+            <div id="ca-filter-values-list" class="ca-filter-values"></div>
+        </div>
+
+        <!-- Pivot Table Result -->
+        <div class="mt-4">
+            <div class="row-between mb-2 flex-wrap gap-2">
+                <div id="ca-pivot-status" class="text-xs text-secondary"></div>
+                <div class="text-xs text-muted">Click any column header to sort · Missing values grouped explicitly as <code>(Missing)</code></div>
+            </div>
+            <div class="table-wrap" style="max-height: 460px; overflow: auto;">
+                <table class="data-table ca-pivot-table" id="ca-pivot-table">
+                    <thead id="ca-pivot-thead"></thead>
+                    <tbody id="ca-pivot-tbody"></tbody>
+                    <tfoot id="ca-pivot-tfoot"></tfoot>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- Live Pivot Summary Chart -->
+    <div class="card mb-6">
+        <div class="ca-section-bar">
+            <div class="card-title mb-0">
+                {{ icon('chart-column') }}
+                <span>Pivot Summary Chart</span>
+            </div>
+            <div class="row gap-2 flex-wrap">
+                <label class="text-xs text-secondary" for="ca-pivot-chart-mode">Display Mode</label>
+                <select id="ca-pivot-chart-mode" class="form-control form-control-sm" style="width: 180px;">
+                    <option value="grouped">Grouped Column</option>
+                    <option value="stacked">Stacked Column</option>
+                    <option value="percent">100% Stacked Column</option>
+                    <option value="bar">Horizontal Bar</option>
+                </select>
+            </div>
+        </div>
+        <div id="ca-pivot-chart-container" class="ca-pivot-chart-canvas"></div>
+    </div>
+
+    <!-- SECTION 2: DYNAMIC CUSTOM CHART WORKSPACE -->
+    <div class="card">
+        <div class="ca-section-bar">
+            <div>
+                <div class="card-title mb-1">
+                    {{ icon('sparkles') }}
+                    <span>Dynamic Custom Chart Workspace</span>
+                </div>
+                <p class="text-xs text-secondary mb-0">
+                    Add unlimited independent charts comparing clusters, dataset metadata, signal statistics, and projection coordinates.
+                </p>
+            </div>
+            <div class="row gap-2 flex-wrap">
+                <button type="button" id="ca-preset-errorbar-btn" class="btn btn-secondary btn-sm" title="Add a Mean ± Std Error Bar chart">
+                    {{ icon('chart-bar', 'icon-sm') }}
+                    <span>+ Mean±SD Chart</span>
+                </button>
+                <button type="button" id="ca-preset-heatmap-btn" class="btn btn-secondary btn-sm" title="Add a 2D Cross-Tab Heatmap chart">
+                    {{ icon('grid-3x3', 'icon-sm') }}
+                    <span>+ 2D Heatmap</span>
+                </button>
+                <button type="button" id="ca-add-chart-btn" class="btn btn-primary btn-sm">
+                    {{ icon('plus', 'icon-sm') }}
+                    <span>+ Add Chart</span>
+                </button>
+            </div>
+        </div>
+
+        <div id="ca-custom-charts-grid" class="ca-chart-workspace"></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/cluster_analysis.js"></script>
+{% endblock %}
