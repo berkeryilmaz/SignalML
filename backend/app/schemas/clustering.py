@@ -61,3 +61,13 @@ class ClusteringRequest(BaseModel):
 
     # Metrics Control
     exclude_noise_silhouette: bool = Field(default=True)
+
+
+class ClusteringReprojectRequest(BaseModel):
+    reduction_method: str = Field(default="pca")  # "pca", "tsne", "umap"
+    tsne_perplexity: float = Field(default=30.0, ge=2.0, le=100.0)
+    tsne_max_iter: int = Field(default=500, ge=250, le=2000)
+    umap_n_neighbors: int = Field(default=15, ge=2, le=200)
+    umap_min_dist: float = Field(default=0.1, ge=0.0, le=0.99)
+    reduction_metric: str = Field(default="euclidean")
+    random_state: Optional[int] = Field(default=None)

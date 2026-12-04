@@ -1,13 +1,154 @@
 from typing import Dict, Any, List, Optional
 import json
+import numpy as np
 from fastapi import APIRouter, HTTPException, Query, Response
+from app.core.config import CLUSTERS_DIR, resolve_storage_path
 from app.core.responses import SafeJSONResponse, sanitize_for_json
 from app.services.clustering_service import ClusteringService
-from app.schemas.clustering import ClusteringRequest
+from app.schemas.clustering import ClusteringRequest, ClusteringReprojectRequest
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
 
 router = APIRouter(prefix="/api/clustering", tags=["Clustering & PCA"], default_response_class=SafeJSONResponse)
+
+
+DELETED_DATASET_LABEL = "(Deleted Dataset)"
+
+
+def _extract_num_samples_from_npz(
+    result_path: Optional[str],
+    project_id: Optional[str] = None,
+    clustering_id: Optional[str] = None,
+) -> Optional[int]:
+    """Reads the actual clustered sample count from a saved clustering .npz archive."""
+    candidates = []
+    if result_path:
+        resolved = resolve_storage_path(result_path)
+        if resolved is not None:
+            candidates.append(resolved)
+    if project_id and clustering_id:
+        fallback = CLUSTERS_DIR / str(project_id) / f"{clustering_id}.npz"
+        if fallback not in candidates:
+            candidates.append(fallback)
+
+    for path in candidates:
+        if path and path.exists():
+            try:
+                with np.load(str(path), allow_pickle=False) as npz:
+                    if "cluster_labels" in npz:
+                        return int(len(npz["cluster_labels"]))
+                    if "sample_ids" in npz:
+                        return int(len(npz["sample_ids"]))
+            except Exception:
+                continue
+    return None
+
+
+def _coerce_non_negative_int(value: Any) -> Optional[int]:
+    """Converts a value to a non-negative integer if possible, rejecting booleans and NaNs."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = int(value)
+        return num if num >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_clustering_source_metadata(
+    conn,
+    source_type: Optional[str],
+    source_id: Optional[str],
+    result_path: Optional[str] = None,
+    metrics: Optional[Dict[str, Any]] = None,
+    project_id: Optional[str] = None,
+    clustering_id: Optional[str] = None,
+    existing_num_samples: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Resolves dataset_id, dataset_name, source_name, and actual num_samples for a saved clustering run.
+    Handles missing/deleted datasets or feature records gracefully.
+    """
+    st = (source_type or "").strip().lower()
+    sid = str(source_id) if source_id else ""
+
+    dataset_id = ClusteringService._resolve_dataset_id(st, sid)
+
+    feat_row = None
+    if st in ("features", "feature") and sid:
+        try:
+            feat_row = conn.execute(
+                """
+                SELECT f.layer_id, f.model_id, f.dataset_id, f.sample_count, f.feature_dim, m.name AS model_name
+                FROM features f
+                LEFT JOIN models m ON m.id = f.model_id
+                WHERE f.id = ?
+                """,
+                (sid,),
+            ).fetchone()
+        except Exception:
+            feat_row = None
+        if not dataset_id and feat_row and feat_row["dataset_id"]:
+            dataset_id = str(feat_row["dataset_id"])
+
+    ds_row = None
+    if dataset_id:
+        try:
+            ds_row = conn.execute(
+                "SELECT name, row_count FROM datasets WHERE id = ?",
+                (str(dataset_id),),
+            ).fetchone()
+        except Exception:
+            ds_row = None
+
+    if ds_row and ds_row["name"] and str(ds_row["name"]).strip():
+        dataset_name = str(ds_row["name"]).strip()
+    else:
+        dataset_name = DELETED_DATASET_LABEL
+
+    if st in ("features", "feature"):
+        if feat_row:
+            layer_id = str(feat_row["layer_id"]).strip() if feat_row["layer_id"] else ""
+            model_name = str(feat_row["model_name"]).strip() if feat_row["model_name"] else ""
+            if model_name and layer_id:
+                feat_detail = f"{model_name} / {layer_id}"
+            elif layer_id:
+                feat_detail = f"Layer: {layer_id}"
+            elif model_name:
+                feat_detail = model_name
+            else:
+                feat_detail = sid[:8] if sid else "Unknown"
+        else:
+            feat_detail = "(Deleted Features)"
+        source_name = f"{dataset_name} · Features: {feat_detail}"
+    else:
+        source_name = dataset_name
+
+    # Resolve num_samples preferring actual clustered sample count from .npz or metrics
+    num_samples = _coerce_non_negative_int(existing_num_samples)
+    if num_samples is None:
+        num_samples = _extract_num_samples_from_npz(
+            result_path=result_path,
+            project_id=project_id,
+            clustering_id=clustering_id,
+        )
+    if num_samples is None and isinstance(metrics, dict):
+        num_samples = _coerce_non_negative_int(
+            metrics.get("num_samples") if metrics.get("num_samples") is not None else metrics.get("sample_count")
+        )
+    if num_samples is None and feat_row is not None:
+        feat_count = _coerce_non_negative_int(feat_row["sample_count"])
+        if feat_count is not None and feat_count > 0:
+            num_samples = feat_count
+    if num_samples is None and ds_row is not None:
+        num_samples = _coerce_non_negative_int(ds_row["row_count"])
+
+    return {
+        "dataset_id": dataset_id,
+        "dataset_name": dataset_name,
+        "source_name": source_name,
+        "num_samples": num_samples,
+    }
 
 
 @router.post("/run", response_class=SafeJSONResponse)
@@ -69,11 +210,55 @@ def run_clustering(payload: ClusteringRequest):
         raise HTTPException(status_code=400, detail=f"Clustering execution failed: {str(e)}")
 
 
+@router.post("/{clustering_id}/reproject", response_class=SafeJSONResponse)
+def reproject_clustering(clustering_id: str, payload: ClusteringReprojectRequest):
+    """
+    Re-computes 2D/3D dimensionality reduction (PCA, t-SNE, UMAP) for an existing clustering run
+    without re-running clustering. Cluster labels, probabilities, confidence, uncertainty, and metrics
+    remain 100% identical.
+    """
+    try:
+        return ClusteringService.reproject_clustering(
+            clustering_id=clustering_id,
+            reduction_method=payload.reduction_method,
+            tsne_perplexity=payload.tsne_perplexity,
+            tsne_max_iter=payload.tsne_max_iter,
+            umap_n_neighbors=payload.umap_n_neighbors,
+            umap_min_dist=payload.umap_min_dist,
+            reduction_metric=payload.reduction_metric,
+            random_state=payload.random_state,
+        )
+    except HTTPException:
+        raise
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Re-projection failed: {str(e)}")
+
+
 @router.get("/detail/{clustering_id}", response_class=SafeJSONResponse)
 def get_clustering_detail(clustering_id: str):
     """Reloads a saved clustering run from DB and .npz."""
     try:
-        return ClusteringService.get_clustering_detail(clustering_id)
+        detail = ClusteringService.get_clustering_detail(clustering_id)
+        with get_db_connection() as conn:
+            meta = _resolve_clustering_source_metadata(
+                conn=conn,
+                source_type=detail.get("source_type"),
+                source_id=detail.get("source_id"),
+                metrics=detail.get("metrics"),
+                project_id=detail.get("project_id"),
+                clustering_id=clustering_id,
+                existing_num_samples=detail.get("num_samples"),
+            )
+        detail["dataset_id"] = meta["dataset_id"]
+        detail["dataset_name"] = meta["dataset_name"]
+        detail["source_name"] = meta["source_name"]
+        detail["num_samples"] = meta["num_samples"]
+        return detail
     except HTTPException:
         raise
     except (ValueError, FileNotFoundError) as e:
@@ -150,7 +335,20 @@ def list_clusterings(project_id: str):
                 d["metrics"] = sanitize_for_json(json.loads(d.get("metrics_json", "{}")))
             except Exception:
                 d["metrics"] = {}
-            ds_id = ClusteringService._resolve_dataset_id(d.get("source_type"), d.get("source_id"))
+            meta = _resolve_clustering_source_metadata(
+                conn=conn,
+                source_type=d.get("source_type"),
+                source_id=d.get("source_id"),
+                result_path=d.get("result_path"),
+                metrics=d.get("metrics"),
+                project_id=d.get("project_id"),
+                clustering_id=d.get("id"),
+            )
+            ds_id = meta["dataset_id"]
+            d["dataset_id"] = ds_id
+            d["dataset_name"] = meta["dataset_name"]
+            d["source_name"] = meta["source_name"]
+            d["num_samples"] = meta["num_samples"]
             d["available_extra_columns"] = DataManager.get_available_extra_columns(ds_id) if ds_id else []
             out.append(d)
         return out

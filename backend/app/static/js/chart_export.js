@@ -1,0 +1,1216 @@
+/*
+ * SignalML chart export: 100% offline "Save" + "Academic Save" for every chart.
+ *
+ * - Highcharts (core only, no exporting module / no export server): a global
+ *   hook adds a compact toolbar to every chart, including dynamically created ones.
+ * - Canvas charts (e.g. #pca-3d-canvas): SignalML.ChartExport.attachCanvas().
+ *
+ * Everything (SVG extraction, PNG rasterisation, PDF print flow) is pure
+ * client-side. No network requests are ever made from this file.
+ */
+(function () {
+    "use strict";
+
+    var SVG_NS = "http://www.w3.org/2000/svg";
+    var XLINK_NS = "http://www.w3.org/1999/xlink";
+    var CSS_DPI = 96;
+
+    var FONT_STACKS = {
+        serif: '"Times New Roman", Times, Georgia, serif',
+        sans: "Arial, Helvetica, sans-serif"
+    };
+
+    var PRESETS = {
+        ieee1: { label: "IEEE Single Column (3.5 \u00d7 2.6 in)", w: 3.5, h: 2.6 },
+        ieee2: { label: "IEEE Double Column (7.16 \u00d7 3.8 in)", w: 7.16, h: 3.8 },
+        nature: { label: "Nature Full Width (7.2 \u00d7 4.2 in)", w: 7.2, h: 4.2 },
+        els1: { label: "Elsevier Single (3.54 \u00d7 2.6 in)", w: 3.54, h: 2.6 },
+        els2: { label: "Elsevier Double (7.48 \u00d7 4.0 in)", w: 7.48, h: 4.0 },
+        custom: { label: "Custom size", w: 5, h: 3.5 }
+    };
+
+    var PALETTES = {
+        okabe: {
+            label: "Okabe-Ito Colorblind-Safe",
+            colors: ["#0072B2", "#D55E00", "#009E73", "#E69F00", "#56B4E9", "#CC79A7", "#F0E442", "#000000"]
+        },
+        contrast: {
+            label: "High-Contrast Print",
+            colors: ["#000000", "#D00000", "#0000CC", "#007A00", "#8000A0", "#E67300", "#006E7F", "#7A4B00"]
+        },
+        gray: {
+            label: "Grayscale + Dash Styles/Markers (B&W print)",
+            colors: ["#000000", "#6e6e6e", "#b0b0b0", "#303030", "#8c8c8c", "#cfcfcf", "#505050", "#a0a0a0"]
+        },
+        original: { label: "Keep Original", colors: null }
+    };
+    var GRAY_DASHES = ["Solid", "Dash", "ShortDot", "LongDash", "DashDot", "ShortDash", "Dot", "LongDashDot"];
+    var GRAY_MARKERS = ["circle", "square", "diamond", "triangle", "triangle-down", "circle", "square", "diamond"];
+    var LINE_TYPES = { line: 1, spline: 1, area: 1, areaspline: 1, arearange: 1, areasplinerange: 1, stepline: 1 };
+
+    function S() {
+        return (typeof SignalML !== "undefined") ? SignalML : (window.SignalML = window.SignalML || {});
+    }
+
+    /* ------------------------------------------------------------------ utils */
+
+    function escXml(s) {
+        return String(s == null ? "" : s)
+            .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+    }
+
+    function num(n) {
+        return String(Math.round(n * 100) / 100);
+    }
+
+    function plainText(html) {
+        if (html == null) return "";
+        var d = document.createElement("div");
+        d.innerHTML = String(html).replace(/<br\s*\/?>/gi, " ");
+        return (d.textContent || "").trim();
+    }
+
+    function slug(s) {
+        var out = String(s || "chart").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+        return out.slice(0, 60) || "chart";
+    }
+
+    function themeBg() {
+        try {
+            var p = S().getThemePalette ? S().getThemePalette() : null;
+            if (p && p.surface1) return p.surface1;
+        } catch (e) { /* ignore */ }
+        return "#111113";
+    }
+
+    function isOpaque(c) {
+        if (!c || c === "transparent") return false;
+        var m = /^rgba?\(([^)]+)\)$/.exec(c);
+        if (m) {
+            var parts = m[1].split(",");
+            if (parts.length === 4 && parseFloat(parts[3]) < 0.99) return false;
+        }
+        return true;
+    }
+
+    /** Opaque background that the chart currently sits on (walks up the DOM), else the theme palette. */
+    function resolveBackground(el) {
+        var node = el;
+        while (node && node.nodeType === 1) {
+            var bg = window.getComputedStyle(node).backgroundColor;
+            if (isOpaque(bg)) return bg;
+            node = node.parentElement;
+        }
+        return themeBg();
+    }
+
+    function downloadBlob(blob, filename) {
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () {
+            if (a.parentNode) a.parentNode.removeChild(a);
+            URL.revokeObjectURL(url);
+        }, 1500);
+    }
+
+    var toastTimer = null;
+    function toast(msg, isError) {
+        var el = document.getElementById("cex-toast");
+        if (!el) {
+            el = document.createElement("div");
+            el.id = "cex-toast";
+            el.className = "cex-toast";
+            el.setAttribute("role", "status");
+            document.body.appendChild(el);
+        }
+        el.textContent = msg;
+        el.classList.toggle("is-error", !!isError);
+        el.classList.add("is-visible");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { el.classList.remove("is-visible"); }, isError ? 5000 : 2200);
+    }
+
+    /* ----------------------------------------------------- PNG (+ pHYs / DPI) */
+
+    var crcTable = null;
+    function crc32(bytes) {
+        if (!crcTable) {
+            crcTable = new Uint32Array(256);
+            for (var n = 0; n < 256; n++) {
+                var c = n;
+                for (var k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+                crcTable[n] = c >>> 0;
+            }
+        }
+        var crc = 0xffffffff;
+        for (var i = 0; i < bytes.length; i++) crc = crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+        return (crc ^ 0xffffffff) >>> 0;
+    }
+
+    /** Embed a pHYs chunk so image editors / LaTeX see the true DPI. */
+    function pngWithDpi(blob, dpi) {
+        return blob.arrayBuffer().then(function (buf) {
+            var src = new Uint8Array(buf);
+            if (src.length < 33 || src[1] !== 0x50) return blob;
+            var ppm = Math.round(dpi / 0.0254);
+            var chunk = new Uint8Array(21);
+            var dv = new DataView(chunk.buffer);
+            dv.setUint32(0, 9);
+            chunk.set([0x70, 0x48, 0x59, 0x73], 4); // "pHYs"
+            dv.setUint32(8, ppm);
+            dv.setUint32(12, ppm);
+            chunk[16] = 1; // metres
+            dv.setUint32(17, crc32(chunk.subarray(4, 17)));
+            var out = new Uint8Array(src.length + chunk.length);
+            out.set(src.subarray(0, 33), 0);
+            out.set(chunk, 33);
+            out.set(src.subarray(33), 33 + chunk.length);
+            return new Blob([out], { type: "image/png" });
+        }).catch(function () { return blob; });
+    }
+
+    function svgToPngBlob(svgString, widthPx, heightPx, scale, bg) {
+        return new Promise(function (resolve, reject) {
+            var img = new Image();
+            img.onload = function () {
+                try {
+                    var cw = Math.max(1, Math.round(widthPx * scale));
+                    var ch = Math.max(1, Math.round(heightPx * scale));
+                    var cv = document.createElement("canvas");
+                    cv.width = cw;
+                    cv.height = ch;
+                    var ctx = cv.getContext("2d");
+                    ctx.fillStyle = bg || "#FFFFFF";
+                    ctx.fillRect(0, 0, cw, ch);
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = "high";
+                    ctx.drawImage(img, 0, 0, cw, ch);
+                    cv.toBlob(function (b) {
+                        if (b) resolve(b); else reject(new Error("PNG encoding failed"));
+                    }, "image/png");
+                } catch (e) { reject(e); }
+            };
+            img.onerror = function () { reject(new Error("Could not rasterise SVG")); };
+            img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgString);
+        });
+    }
+
+    /* ----------------------------------------------- SVG extraction (offline) */
+
+    /**
+     * Serialise a Highcharts-rendered <svg> into a clean standalone SVG string.
+     * opts: {widthPx, heightPx, background, widthAttr, heightAttr}
+     */
+    function serializeSvg(svgEl, opts) {
+        var clone = svgEl.cloneNode(true);
+        var junk = clone.querySelectorAll(
+            ".highcharts-tooltip, .highcharts-button, .highcharts-credits, .highcharts-crosshair, .highcharts-label-box.highcharts-tooltip-box"
+        );
+        for (var i = 0; i < junk.length; i++) {
+            if (junk[i].parentNode) junk[i].parentNode.removeChild(junk[i]);
+        }
+        var w = opts.widthPx, h = opts.heightPx;
+        clone.setAttribute("xmlns", SVG_NS);
+        clone.setAttribute("xmlns:xlink", XLINK_NS);
+        clone.setAttribute("version", "1.1");
+        clone.setAttribute("viewBox", "0 0 " + num(w) + " " + num(h));
+        clone.setAttribute("width", opts.widthAttr || num(w));
+        clone.setAttribute("height", opts.heightAttr || num(h));
+        clone.removeAttribute("aria-hidden");
+        var st = clone.getAttribute("style") || "";
+        st = st.replace(/(^|;)\s*(cursor|user-select|-webkit-[a-z-]+|-moz-[a-z-]+|touch-action)\s*:[^;]*/gi, "$1")
+            .replace(/;;+/g, ";").replace(/^;/, "");
+        if (st) clone.setAttribute("style", st); else clone.removeAttribute("style");
+
+        var bgRect = document.createElementNS(SVG_NS, "rect");
+        bgRect.setAttribute("x", "0");
+        bgRect.setAttribute("y", "0");
+        bgRect.setAttribute("width", num(w));
+        bgRect.setAttribute("height", num(h));
+        bgRect.setAttribute("fill", opts.background || "#FFFFFF");
+        var ref = null;
+        for (var c = clone.firstChild; c; c = c.nextSibling) {
+            var n = c.nodeName.toLowerCase();
+            if (n !== "desc" && n !== "defs" && n !== "title") { ref = c; break; }
+        }
+        clone.insertBefore(bgRect, ref);
+        return '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n' + new XMLSerializer().serializeToString(clone);
+    }
+
+    function chartSvgElement(chart) {
+        return chart && chart.container ? chart.container.querySelector("svg") : null;
+    }
+
+    /* ----------------------------------------------------- 1-click Save (2x) */
+
+    function quickSaveChart(chart) {
+        try {
+            var svgEl = chartSvgElement(chart);
+            if (!svgEl) throw new Error("Chart has no rendered SVG");
+            var w = chart.chartWidth || svgEl.clientWidth || 600;
+            var h = chart.chartHeight || svgEl.clientHeight || 400;
+            var bg = resolveBackground(chart.renderTo || chart.container);
+            var svg = serializeSvg(svgEl, { widthPx: w, heightPx: h, background: bg });
+            svgToPngBlob(svg, w, h, 2, bg).then(function (blob) {
+                return pngWithDpi(blob, 192);
+            }).then(function (blob) {
+                downloadBlob(blob, chartBaseName(chart) + ".png");
+                toast("Saved " + chartBaseName(chart) + ".png");
+            }).catch(function (e) { toast("Save failed: " + (e && e.message || e), true); });
+        } catch (e) {
+            toast("Save failed: " + (e && e.message || e), true);
+        }
+    }
+
+    function chartBaseName(chart) {
+        var t = chart.title && chart.title.textStr ? plainText(chart.title.textStr) : "";
+        var id = chart.renderTo && chart.renderTo.id ? chart.renderTo.id : "";
+        return slug(t || id || "chart");
+    }
+
+    function quickSaveCanvas(canvas, spec) {
+        try {
+            var cssW = canvas.clientWidth || Math.round(canvas.width / (window.devicePixelRatio || 1));
+            var cssH = canvas.clientHeight || Math.round(canvas.height / (window.devicePixelRatio || 1));
+            var cw = Math.max(canvas.width, cssW * 2);
+            var ch = Math.max(canvas.height, cssH * 2);
+            var cv = document.createElement("canvas");
+            cv.width = cw;
+            cv.height = ch;
+            var ctx = cv.getContext("2d");
+            ctx.fillStyle = resolveBackground(canvas);
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.imageSmoothingQuality = "high";
+            ctx.drawImage(canvas, 0, 0, cw, ch);
+            cv.toBlob(function (b) {
+                if (!b) { toast("Save failed", true); return; }
+                pngWithDpi(b, 192).then(function (blob) {
+                    var name = slug((spec && spec.filename) || canvas.id || "canvas");
+                    downloadBlob(blob, name + ".png");
+                    toast("Saved " + name + ".png");
+                });
+            }, "image/png");
+        } catch (e) {
+            toast("Save failed: " + (e && e.message || e), true);
+        }
+    }
+
+    /* ---------------------------- Publication render: Highcharts (hidden clone) */
+
+    function toArray(v) {
+        if (v == null) return [{}];
+        return Array.isArray(v) ? v : [v];
+    }
+
+    function zipSeriesData(s) {
+        var xs = s.xData || [], ys = s.yData || [], out = [];
+        for (var i = 0; i < ys.length; i++) out.push([xs[i], ys[i]]);
+        return out;
+    }
+
+    function stripPointColors(data) {
+        return data.map(function (p) {
+            if (p && typeof p === "object" && !Array.isArray(p)) {
+                var q = Object.assign({}, p);
+                delete q.color;
+                delete q.events;
+                return q;
+            }
+            return p;
+        });
+    }
+
+    function buildCloneOptions(chart, o, widthPx, heightPx) {
+        var H = Highcharts;
+        var u = chart.userOptions || {};
+        var fpx = o.fontPt * CSS_DPI / 72;
+        var ff = FONT_STACKS[o.font] || FONT_STACKS.serif;
+        var pal = PALETTES[o.palette] && PALETTES[o.palette].colors;
+        var gray = o.palette === "gray";
+
+        var base = H.merge({}, u);
+        delete base.responsive;
+        delete base.navigation;
+        delete base.annotations;
+        base.chart = base.chart || {};
+        ["margin", "marginTop", "marginBottom", "marginLeft", "marginRight", "events", "renderTo",
+            "scrollablePlotArea", "zooming", "zoomType", "panning", "panKey", "animation", "plotBackgroundImage"
+        ].forEach(function (k) { delete base.chart[k]; });
+
+        var textStyle = { color: "#000000", fontFamily: ff, fontSize: fpx + "px", fontWeight: "normal", textOutline: "none" };
+
+        base.chart = H.merge(base.chart, {
+            width: Math.round(widthPx),
+            height: Math.round(heightPx),
+            backgroundColor: "#FFFFFF",
+            plotBackgroundColor: "#FFFFFF",
+            borderWidth: 0,
+            borderRadius: 0,
+            plotShadow: false,
+            shadow: false,
+            animation: false,
+            spacingTop: 8,
+            spacingRight: 10,
+            spacingBottom: 6,
+            spacingLeft: 6,
+            plotBorderWidth: o.frame ? 1 : 0,
+            plotBorderColor: "#000000",
+            style: { fontFamily: ff, fontSize: fpx + "px", color: "#000000" }
+        });
+
+        base.title = H.merge(base.title || {}, {
+            text: o.title || "",
+            style: H.merge(textStyle, { fontSize: (fpx * 1.15) + "px", fontWeight: "bold" })
+        });
+        base.subtitle = H.merge(base.subtitle || {}, {
+            text: o.subtitle || "",
+            style: H.merge(textStyle, { fontSize: fpx + "px" })
+        });
+        if (!o.title) base.title.text = "";
+        if (!o.subtitle) base.subtitle.text = "";
+
+        var axisOverride = function (a, labelText, hasLabel) {
+            var ax = H.merge({}, a || {}, {
+                lineColor: "#000000", lineWidth: 1,
+                tickColor: "#000000", tickWidth: 1, tickLength: 4,
+                minorTickColor: "#000000",
+                gridLineWidth: o.grid ? 0.5 : 0,
+                gridLineColor: "#cccccc",
+                gridLineDashStyle: "Dash",
+                minorGridLineWidth: 0,
+                labels: { style: H.merge(textStyle, { fontSize: (fpx * 0.92) + "px" }) },
+                title: { style: textStyle }
+            });
+            if (hasLabel) {
+                ax.title.text = labelText || "";
+                ax.title.enabled = !!labelText;
+            }
+            return ax;
+        };
+        var liveX = (chart.xAxis && chart.xAxis.length)
+            ? chart.xAxis.map(function (ax) { return ax.userOptions || {}; })
+            : toArray(u.xAxis);
+        var liveY = (chart.yAxis && chart.yAxis.length)
+            ? chart.yAxis.map(function (ax) { return ax.userOptions || {}; })
+            : toArray(u.yAxis);
+        base.xAxis = liveX.map(function (a, i) { return axisOverride(a, o.xLabel, i === 0); });
+        base.yAxis = liveY.map(function (a, i) { return axisOverride(a, o.yLabel, i === 0); });
+
+        var legendOpt = { itemStyle: textStyle, itemHoverStyle: textStyle, itemHiddenStyle: { color: "#999999" },
+            backgroundColor: "#FFFFFF", borderWidth: 0, floating: false, x: 0, y: 0, shadow: false };
+        if (o.legend === "hidden") {
+            legendOpt.enabled = false;
+        } else {
+            legendOpt.enabled = true;
+            if (o.legend === "top") { legendOpt.align = "center"; legendOpt.verticalAlign = "top"; legendOpt.layout = "horizontal"; }
+            else if (o.legend === "right") { legendOpt.align = "right"; legendOpt.verticalAlign = "middle"; legendOpt.layout = "vertical"; }
+            else { legendOpt.align = "center"; legendOpt.verticalAlign = "bottom"; legendOpt.layout = "horizontal"; }
+        }
+        base.legend = H.merge(base.legend || {}, legendOpt);
+
+        base.plotOptions = H.merge(base.plotOptions || {}, {
+            series: {
+                turboThreshold: 0,
+                animation: false,
+                enableMouseTracking: false,
+                shadow: false,
+                states: { hover: { enabled: false }, inactive: { enabled: false } },
+                dataLabels: { style: textStyle }
+            }
+        });
+        base.tooltip = { enabled: false };
+        base.credits = { enabled: false };
+        base.exporting = { enabled: false };
+        base.accessibility = { enabled: false };
+        if (pal) base.colors = pal.slice();
+
+        var liveSeries = (chart.series || []).filter(function (s) {
+            return s && s.visible !== false && !(s.options && s.options.isInternal) &&
+                !(s.options && /navigator/i.test(String(s.options.id || "")));
+        });
+        base.series = liveSeries.map(function (s, i) {
+            var so = H.merge({}, s.userOptions || {});
+            delete so.events;
+            delete so.index;
+            if (so.point) delete so.point.events;
+            so.type = s.type;
+            so.visible = true;
+            so.animation = false;
+            var data = (s.options.data && s.options.data.length)
+                ? Array.prototype.slice.call(s.options.data) : zipSeriesData(s);
+            if (pal) {
+                data = stripPointColors(data);
+                so.color = pal[i % pal.length];
+                ["negativeColor", "fillColor", "lineColor", "borderColor"].forEach(function (k) { delete so[k]; });
+                delete so.zones;
+                if (so.marker) { delete so.marker.fillColor; delete so.marker.lineColor; }
+                if (/area/.test(s.type)) so.fillOpacity = 0.25;
+            }
+            so.data = data;
+            if (LINE_TYPES[s.type]) {
+                if (so.lineWidth == null) so.lineWidth = 1.5;
+                if (gray) so.dashStyle = GRAY_DASHES[i % GRAY_DASHES.length];
+            }
+            if (gray && (so.type === "scatter" || so.type === "line" || so.type === "spline")) {
+                so.marker = H.merge(so.marker || {}, { symbol: GRAY_MARKERS[i % GRAY_MARKERS.length] });
+            }
+            if (s.type === "scatter") {
+                so.marker = H.merge(so.marker || {}, { radius: Math.min((so.marker && so.marker.radius) || 4, 3) });
+            }
+            return so;
+        });
+        return base;
+    }
+
+    function highchartsSource(chart) {
+        function titleOf(x) { return x && x.textStr ? plainText(x.textStr) : ""; }
+        function legendDefault() {
+            var lg = chart.legend && chart.legend.options;
+            if (!lg || lg.enabled === false) return "hidden";
+            if (lg.align === "right" && lg.layout === "vertical") return "right";
+            if (lg.verticalAlign === "top") return "top";
+            return "bottom";
+        }
+        return {
+            kind: "highcharts",
+            name: chartBaseName(chart),
+            is3d: false,
+            defaults: function () {
+                return {
+                    title: titleOf(chart.title),
+                    subtitle: titleOf(chart.subtitle),
+                    xLabel: titleOf(chart.xAxis && chart.xAxis[0] && chart.xAxis[0].axisTitle),
+                    yLabel: titleOf(chart.yAxis && chart.yAxis[0] && chart.yAxis[0].axisTitle),
+                    legend: legendDefault()
+                };
+            },
+            render: function (o, dim) {
+                var holder = document.createElement("div");
+                holder.setAttribute("data-chart-export-clone", "1");
+                holder.setAttribute("aria-hidden", "true");
+                holder.style.cssText = "position:fixed;left:-30000px;top:0;pointer-events:none;width:" +
+                    Math.round(dim.widthPx) + "px;height:" + Math.round(dim.heightPx) + "px;";
+                document.body.appendChild(holder);
+                var clone = null;
+                try {
+                    clone = Highcharts.chart(holder, buildCloneOptions(chart, o, dim.widthPx, dim.heightPx));
+                    var svgEl = chartSvgElement(clone);
+                    if (!svgEl) throw new Error("Offscreen render failed");
+                    return serializeSvg(svgEl, {
+                        widthPx: dim.widthPx, heightPx: dim.heightPx, background: "#FFFFFF",
+                        widthAttr: dim.widthAttr, heightAttr: dim.heightAttr
+                    });
+                } finally {
+                    try { if (clone) clone.destroy(); } catch (e) { /* ignore */ }
+                    if (holder.parentNode) holder.parentNode.removeChild(holder);
+                }
+            }
+        };
+    }
+
+    /* ----------------------------- Publication render: 3D scatter (canvas) -> SVG */
+
+    function markerPath(kind, x, y, r) {
+        switch (kind) {
+            case "square":
+                return '<rect x="' + num(x - r) + '" y="' + num(y - r) + '" width="' + num(2 * r) + '" height="' + num(2 * r) + '"';
+            case "diamond":
+                return '<path d="M' + num(x) + " " + num(y - r * 1.25) + "L" + num(x + r * 1.25) + " " + num(y) +
+                    "L" + num(x) + " " + num(y + r * 1.25) + "L" + num(x - r * 1.25) + " " + num(y) + 'Z"';
+            case "triangle":
+                return '<path d="M' + num(x) + " " + num(y - r * 1.2) + "L" + num(x + r * 1.1) + " " + num(y + r * 0.9) +
+                    "L" + num(x - r * 1.1) + " " + num(y + r * 0.9) + 'Z"';
+            default:
+                return '<circle cx="' + num(x) + '" cy="' + num(y) + '" r="' + num(r) + '"';
+        }
+    }
+
+    function fmtTick(v) {
+        if (!isFinite(v)) return "";
+        var a = Math.abs(v);
+        if (a !== 0 && (a >= 1000 || a < 0.01)) return v.toExponential(1);
+        return String(parseFloat(v.toPrecision(2)));
+    }
+
+    function render3DSvg(spec, o, dim) {
+        var W = dim.widthPx, Hh = dim.heightPx;
+        var fpx = o.fontPt * CSS_DPI / 72;
+        var ff = FONT_STACKS[o.font] || FONT_STACKS.serif;
+        var gray = o.palette === "gray";
+        var palCfg = PALETTES[o.palette] && PALETTES[o.palette].colors;
+        var groups = (spec.groups || []).filter(function (g) { return !g.hidden; });
+        var gIndex = {};
+        groups.forEach(function (g, i) { gIndex[g.id] = i; });
+
+        function groupColor(i) {
+            if (palCfg) return palCfg[i % palCfg.length];
+            return groups[i].color || "#0072B2";
+        }
+
+        var m = { top: 6, bottom: 6, left: 6, right: 6 };
+        var out = [];
+        if (o.title) {
+            m.top += fpx * 1.15 * 1.35;
+        }
+        if (o.subtitle) {
+            m.top += fpx * 1.35;
+        }
+        var legendSvg = [];
+        var legendItems = o.legend === "hidden" ? [] : groups;
+        if (legendItems.length) {
+            var itemW = function (g) { return 16 + String(g.name).length * fpx * 0.62 + 12; };
+            if (o.legend === "right") {
+                var maxW = 0;
+                legendItems.forEach(function (g) { maxW = Math.max(maxW, itemW(g)); });
+                m.right += maxW + 4;
+            } else {
+                var rows = [[]], cur = 0, avail = W - 16;
+                legendItems.forEach(function (g) {
+                    var w = itemW(g);
+                    if (cur + w > avail && rows[rows.length - 1].length) { rows.push([]); cur = 0; }
+                    rows[rows.length - 1].push(g);
+                    cur += w;
+                });
+                var rowH = fpx * 1.5;
+                var legendH = rows.length * rowH + 4;
+                var y0 = o.legend === "top" ? m.top : Hh - m.bottom - legendH;
+                if (o.legend === "top") m.top += legendH; else m.bottom += legendH;
+                rows.forEach(function (row, ri) {
+                    var tw = 0;
+                    row.forEach(function (g) { tw += itemW(g); });
+                    var x = (W - tw) / 2;
+                    row.forEach(function (g) {
+                        legendSvg.push({ g: g, x: x, y: y0 + ri * rowH + rowH * 0.6 });
+                        x += itemW(g);
+                    });
+                });
+            }
+            if (o.legend === "right") {
+                var rowH2 = fpx * 1.5;
+                var totalH = legendItems.length * rowH2;
+                var startY = (Hh - totalH) / 2 + rowH2 * 0.6;
+                var lx = W - m.right + 4;
+                legendItems.forEach(function (g, i) {
+                    legendSvg.push({ g: g, x: lx, y: startY + i * rowH2 });
+                });
+            }
+        }
+
+        var px = m.left, py = m.top, pw = Math.max(40, W - m.left - m.right), ph = Math.max(40, Hh - m.top - m.bottom);
+        var cx = px + pw / 2, cy = py + ph / 2;
+        var zoom = Math.max(0.6, Math.min(1.35, Number(spec.zoom) || 1));
+        var scale = Math.min(pw, ph) * 0.28 * zoom;
+        var rotX = Number(spec.rotX) || 0, rotY = Number(spec.rotY) || 0;
+        var cosX = Math.cos(rotX), sinX = Math.sin(rotX), cosY = Math.cos(rotY), sinY = Math.sin(rotY);
+        function project(x, y, z) {
+            var x1 = x * cosY + z * sinY;
+            var z1 = -x * sinY + z * cosY;
+            var y2 = y * cosX - z1 * sinX;
+            var z2 = y * sinX + z1 * cosX;
+            var persp = 1.0 / (1.0 - Math.max(-0.6, Math.min(0.6, z2 * 0.18)));
+            return { sx: cx + x1 * scale * persp, sy: cy - y2 * scale * persp, depth: z2 };
+        }
+        function line(a, b, stroke, sw, dash) {
+            return '<line x1="' + num(a.sx) + '" y1="' + num(a.sy) + '" x2="' + num(b.sx) + '" y2="' + num(b.sy) +
+                '" stroke="' + stroke + '" stroke-width="' + sw + '"' + (dash ? ' stroke-dasharray="' + dash + '"' : "") +
+                ' stroke-linecap="round"/>';
+        }
+
+        out.push('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n');
+        out.push('<svg xmlns="' + SVG_NS + '" xmlns:xlink="' + XLINK_NS + '" version="1.1" width="' + dim.widthAttr +
+            '" height="' + dim.heightAttr + '" viewBox="0 0 ' + num(W) + " " + num(Hh) + '" font-family="' +
+            escXml(ff) + '" font-size="' + num(fpx) + '">');
+        out.push('<rect x="0" y="0" width="' + num(W) + '" height="' + num(Hh) + '" fill="#FFFFFF"/>');
+
+        var ty = 6;
+        if (o.title) {
+            ty += fpx * 1.15;
+            out.push('<text x="' + num(W / 2) + '" y="' + num(ty) + '" text-anchor="middle" font-size="' + num(fpx * 1.15) +
+                '" font-weight="bold" fill="#000000">' + escXml(o.title) + "</text>");
+            ty += fpx * 0.2;
+        }
+        if (o.subtitle) {
+            ty += fpx * 1.15;
+            out.push('<text x="' + num(W / 2) + '" y="' + num(ty) + '" text-anchor="middle" fill="#000000">' +
+                escXml(o.subtitle) + "</text>");
+        }
+
+        // Normalise point cloud like the live view: centre on mean, scale by max span.
+        var pts = spec.points || [];
+        var n = pts.length, mx = 0, my = 0, mz = 0, span = 1e-6;
+        pts.forEach(function (p) { mx += p.x; my += p.y; mz += p.z; });
+        if (n) { mx /= n; my /= n; mz /= n; }
+        pts.forEach(function (p) {
+            span = Math.max(span, Math.abs(p.x - mx), Math.abs(p.y - my), Math.abs(p.z - mz));
+        });
+
+        if (o.frame) {
+            var cs = [-1, 1], corners = [];
+            cs.forEach(function (x) { cs.forEach(function (y) { cs.forEach(function (z) { corners.push([x, y, z]); }); }); });
+            corners.forEach(function (a, i) {
+                corners.forEach(function (b, j) {
+                    if (j <= i) return;
+                    var diff = (a[0] !== b[0]) + (a[1] !== b[1]) + (a[2] !== b[2]);
+                    if (diff === 1) out.push(line(project(a[0], a[1], a[2]), project(b[0], b[1], b[2]), "#000000", 0.6));
+                });
+            });
+        }
+        if (o.grid) {
+            [-1, -0.5, 0, 0.5, 1].forEach(function (g) {
+                out.push(line(project(g, -1, -1), project(g, -1, 1), "#cccccc", 0.5, "3 2"));
+                out.push(line(project(-1, -1, g), project(1, -1, g), "#cccccc", 0.5, "3 2"));
+            });
+        }
+
+        // Axes through the origin with ticks (black).
+        var labels = [
+            o.xLabel !== undefined ? o.xLabel : "X",
+            o.yLabel !== undefined ? o.yLabel : "Y",
+            o.zLabel !== undefined ? o.zLabel : "Z"
+        ];
+        var centers = [mx, my, mz];
+        var axisLen = 1.18, tickFs = fpx * 0.8;
+        var axesDefs = [
+            { d: [1, 0, 0], off: [0, -0.04, 0] },
+            { d: [0, 1, 0], off: [-0.04, 0, 0] },
+            { d: [0, 0, 1], off: [-0.04, 0, 0] }
+        ];
+        axesDefs.forEach(function (a, ai) {
+            var s0 = project(-a.d[0], -a.d[1], -a.d[2]);
+            var s1 = project(a.d[0] * axisLen, a.d[1] * axisLen, a.d[2] * axisLen);
+            out.push(line(s0, s1, "#000000", 1));
+            [-1, -0.5, 0, 0.5, 1].forEach(function (t) {
+                var p0 = project(a.d[0] * t, a.d[1] * t, a.d[2] * t);
+                var p1 = project(a.d[0] * t + a.off[0], a.d[1] * t + a.off[1], a.d[2] * t + a.off[2]);
+                out.push(line(p0, p1, "#000000", 0.8));
+                if (t === -1 || t === 0 || t === 1) {
+                    var val = centers[ai] + t * span;
+                    var anchor = ai === 0 ? "middle" : "end";
+                    var dx = ai === 0 ? 0 : -3;
+                    var dy = ai === 0 ? tickFs + 1 : tickFs * 0.35;
+                    out.push('<text x="' + num(p1.sx + dx) + '" y="' + num(p1.sy + dy) + '" text-anchor="' + anchor +
+                        '" font-size="' + num(tickFs) + '" fill="#000000">' + escXml(fmtTick(val)) + "</text>");
+                }
+            });
+            out.push('<text x="' + num(s1.sx + 5) + '" y="' + num(s1.sy + fpx * 0.35) + '" fill="#000000">' +
+                escXml(labels[ai]) + "</text>");
+        });
+
+        // Points, back-to-front.
+        var proj = [];
+        pts.forEach(function (p) {
+            var gi = gIndex[p.group];
+            if (gi === undefined) return;
+            var q = project((p.x - mx) / span, (p.y - my) / span, (p.z - mz) / span);
+            q.gi = gi;
+            proj.push(q);
+        });
+        proj.sort(function (a, b) { return a.depth - b.depth; });
+        proj.forEach(function (q) {
+            var r = Math.max(1.8, Math.min(3.6, fpx * 0.26 + q.depth * 0.6));
+            var kind = gray ? GRAY_MARKERS[q.gi % GRAY_MARKERS.length] : "circle";
+            out.push(markerPath(kind, q.sx, q.sy, r) + ' fill="' + groupColor(q.gi) +
+                '" stroke="' + (gray ? "#000000" : "#FFFFFF") + '" stroke-width="0.4"/>');
+        });
+
+        legendSvg.forEach(function (it) {
+            var gi = gIndex[it.g.id];
+            var kind = gray ? GRAY_MARKERS[gi % GRAY_MARKERS.length] : "circle";
+            out.push(markerPath(kind, it.x + 6, it.y - fpx * 0.3, fpx * 0.3) + ' fill="' + groupColor(gi) +
+                '" stroke="' + (gray ? "#000000" : "none") + '" stroke-width="0.4"/>');
+            out.push('<text x="' + num(it.x + 16) + '" y="' + num(it.y) + '" fill="#000000">' + escXml(it.g.name) + "</text>");
+        });
+
+        out.push("</svg>");
+        return out.join("");
+    }
+
+    function canvasSource(canvas, getSpec) {
+        function spec() {
+            var s = (typeof getSpec === "function" ? getSpec() : getSpec) || {};
+            return s;
+        }
+        return {
+            kind: "canvas",
+            name: slug(spec().filename || canvas.id || "canvas"),
+            is3d: true,
+            defaults: function () {
+                var s = spec(), al = s.axisLabels || [];
+                return {
+                    title: s.title || "",
+                    subtitle: s.subtitle || "",
+                    xLabel: al[0] || "X",
+                    yLabel: al[1] || "Y",
+                    zLabel: al[2] || "Z",
+                    legend: "right"
+                };
+            },
+            render: function (o, dim) {
+                return render3DSvg(spec(), o, dim);
+            }
+        };
+    }
+
+    /* ------------------------------------------------ PDF (isolated print flow) */
+
+    function printPdf(svgString, dim, name) {
+        var wIn = dim.widthIn, hIn = dim.heightIn;
+        var iframe = document.createElement("iframe");
+        iframe.setAttribute("aria-hidden", "true");
+        iframe.style.cssText = "position:fixed;right:0;bottom:0;width:" + Math.ceil(wIn * CSS_DPI) +
+            "px;height:" + Math.ceil(hIn * CSS_DPI) + "px;border:0;opacity:0;pointer-events:none;";
+        var svgBody = svgString.replace(/^<\?xml[^>]*\?>\s*/, "");
+        var html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + escXml(name) + "</title><style>" +
+            "@page{size:" + wIn + "in " + hIn + "in;margin:0}" +
+            "html,body{margin:0;padding:0;background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}" +
+            "svg{display:block;width:" + wIn + "in;height:" + hIn + "in;page-break-inside:avoid}" +
+            "</style></head><body>" + svgBody + "</body></html>";
+        var cleaned = false;
+        function cleanup() {
+            if (cleaned) return;
+            cleaned = true;
+            if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+        }
+        iframe.onload = function () {
+            var w = iframe.contentWindow;
+            if (!w) { cleanup(); return; }
+            try { w.addEventListener("afterprint", function () { setTimeout(cleanup, 500); }); } catch (e) { /* ignore */ }
+            setTimeout(function () {
+                try { w.focus(); w.print(); } catch (e) { toast("Print failed: " + e.message, true); cleanup(); }
+            }, 150);
+        };
+        iframe.srcdoc = html;
+        document.body.appendChild(iframe);
+        setTimeout(cleanup, 5 * 60 * 1000);
+    }
+
+    /* ------------------------------------------------------- Academic modal */
+
+    var modal = null;
+    var state = null;
+
+    var MODAL_HTML =
+        '<div class="cex-dialog" role="dialog" aria-modal="true" aria-labelledby="cex-title">' +
+        '<div class="cex-head"><h2 id="cex-title">Academic Figure Export</h2>' +
+        '<button type="button" class="cex-close" data-cex="close" aria-label="Close">\u00d7</button></div>' +
+        '<div class="cex-body">' +
+        '<div class="cex-preview-col"><div class="cex-preview" id="cex-preview"></div>' +
+        '<div class="cex-info" id="cex-info"></div></div>' +
+        '<div class="cex-controls">' +
+        '<fieldset class="cex-fs"><legend>Output</legend>' +
+        '<label>Format<select id="cex-format"><option value="png">High-Res PNG</option>' +
+        '<option value="svg">Vector SVG</option><option value="pdf">PDF (print-ready vector)</option></select></label>' +
+        '<label id="cex-dpi-row">Resolution<select id="cex-dpi"><option value="300">300 DPI</option><option value="600">600 DPI</option></select></label>' +
+        '<label>Journal size<select id="cex-preset"></select></label>' +
+        '<div class="cex-size-row"><label>Width<input type="number" id="cex-w" step="0.01" min="0.5"></label>' +
+        '<label>Height<input type="number" id="cex-h" step="0.01" min="0.5"></label>' +
+        '<label>Unit<select id="cex-unit"><option value="in">in</option><option value="mm">mm</option></select></label></div>' +
+        '<div class="cex-hint" id="cex-hint"></div></fieldset>' +
+        '<fieldset class="cex-fs"><legend>Publication styling</legend>' +
+        '<div class="cex-row2"><label>Font<select id="cex-font"><option value="serif">Serif (Times)</option><option value="sans">Sans-Serif (Arial)</option></select></label>' +
+        '<label>Base size<select id="cex-fsize"></select></label></div>' +
+        '<label>Color palette<select id="cex-palette"></select></label>' +
+        '<div class="cex-row2"><label class="cex-check"><input type="checkbox" id="cex-frame" checked> Plot box frame</label>' +
+        '<label class="cex-check"><input type="checkbox" id="cex-grid"> Light dashed gridlines</label></div>' +
+        '<label>Legend<select id="cex-legend"><option value="top">Top</option><option value="bottom">Bottom</option>' +
+        '<option value="right">Right</option><option value="hidden">Hidden</option></select></label></fieldset>' +
+        '<fieldset class="cex-fs"><legend>Labels</legend>' +
+        '<label>Title<input type="text" id="cex-ftitle"></label>' +
+        '<label>Subtitle<input type="text" id="cex-fsub"></label>' +
+        '<label>X-axis label<input type="text" id="cex-fx"></label>' +
+        '<label>Y-axis label<input type="text" id="cex-fy"></label>' +
+        '<label id="cex-fz-row">Z-axis label<input type="text" id="cex-fz"></label></fieldset>' +
+        '</div></div>' +
+        '<div class="cex-foot"><span class="cex-status" id="cex-status"></span>' +
+        '<button type="button" class="btn btn-secondary btn-sm" data-cex="close">Cancel</button>' +
+        '<button type="button" class="btn btn-primary btn-sm" id="cex-go" data-cex="export">Export</button></div></div>';
+
+    function $(id) { return document.getElementById(id); }
+
+    function ensureModal() {
+        if (modal) return modal;
+        modal = document.createElement("div");
+        modal.className = "cex-overlay";
+        modal.id = "chart-export-modal";
+        modal.hidden = true;
+        modal.innerHTML = MODAL_HTML;
+        document.body.appendChild(modal);
+
+        var preset = $("cex-preset");
+        Object.keys(PRESETS).forEach(function (k) {
+            var op = document.createElement("option");
+            op.value = k; op.textContent = PRESETS[k].label;
+            preset.appendChild(op);
+        });
+        var palSel = $("cex-palette");
+        Object.keys(PALETTES).forEach(function (k) {
+            var op = document.createElement("option");
+            op.value = k; op.textContent = PALETTES[k].label;
+            palSel.appendChild(op);
+        });
+        var fs = $("cex-fsize");
+        [8, 9, 10, 11, 12, 13, 14].forEach(function (v) {
+            var op = document.createElement("option");
+            op.value = String(v); op.textContent = v + " pt";
+            fs.appendChild(op);
+        });
+
+        modal.addEventListener("mousedown", function (e) { if (e.target === modal) closeModal(); });
+        modal.addEventListener("click", function (e) {
+            var t = e.target.closest ? e.target.closest("[data-cex]") : null;
+            if (!t) return;
+            if (t.getAttribute("data-cex") === "close") closeModal();
+            else if (t.getAttribute("data-cex") === "export") doExport();
+        });
+        document.addEventListener("keydown", function (e) {
+            if (modal && !modal.hidden && e.key === "Escape") closeModal();
+        });
+
+        $("cex-preset").addEventListener("change", function () {
+            if (this.value !== "custom") {
+                state.presetKey = this.value;
+                state.wIn = PRESETS[this.value].w;
+                state.hIn = PRESETS[this.value].h;
+            } else {
+                state.presetKey = "custom";
+            }
+            syncSizeInputs();
+            schedulePreview();
+        });
+        ["cex-w", "cex-h"].forEach(function (id) {
+            $(id).addEventListener("input", function () {
+                var mult = state.unit === "mm" ? 1 / 25.4 : 1;
+                var wv = parseFloat($("cex-w").value), hv = parseFloat($("cex-h").value);
+                if (wv > 0) state.wIn = wv * mult;
+                if (hv > 0) state.hIn = hv * mult;
+                state.presetKey = "custom";
+                $("cex-preset").value = "custom";
+                schedulePreview();
+            });
+        });
+        $("cex-unit").addEventListener("change", function () {
+            state.unit = this.value;
+            syncSizeInputs();
+        });
+        $("cex-format").addEventListener("change", function () { state.format = this.value; syncFormatUi(); schedulePreview(); });
+        $("cex-dpi").addEventListener("change", function () { state.dpi = parseInt(this.value, 10); updateInfo(); });
+        $("cex-font").addEventListener("change", function () { state.font = this.value; schedulePreview(); });
+        $("cex-fsize").addEventListener("change", function () { state.fontPt = parseInt(this.value, 10); schedulePreview(); });
+        $("cex-palette").addEventListener("change", function () { state.palette = this.value; schedulePreview(); });
+        $("cex-frame").addEventListener("change", function () { state.frame = this.checked; schedulePreview(); });
+        $("cex-grid").addEventListener("change", function () { state.grid = this.checked; schedulePreview(); });
+        $("cex-legend").addEventListener("change", function () { state.legend = this.value; schedulePreview(); });
+        [["cex-ftitle", "title"], ["cex-fsub", "subtitle"], ["cex-fx", "xLabel"], ["cex-fy", "yLabel"], ["cex-fz", "zLabel"]].forEach(function (p) {
+            $(p[0]).addEventListener("input", function () { state[p[1]] = this.value; schedulePreview(); });
+        });
+        return modal;
+    }
+
+    function dimensions() {
+        var wIn = Math.max(0.5, Math.min(20, state.wIn)), hIn = Math.max(0.5, Math.min(20, state.hIn));
+        return {
+            widthIn: wIn, heightIn: hIn,
+            widthPx: wIn * CSS_DPI, heightPx: hIn * CSS_DPI,
+            widthAttr: num(wIn) + "in", heightAttr: num(hIn) + "in"
+        };
+    }
+
+    function syncSizeInputs() {
+        var mult = state.unit === "mm" ? 25.4 : 1;
+        var dec = state.unit === "mm" ? 1 : 2;
+        $("cex-w").value = (state.wIn * mult).toFixed(dec);
+        $("cex-h").value = (state.hIn * mult).toFixed(dec);
+        $("cex-w").step = state.unit === "mm" ? "0.1" : "0.01";
+        $("cex-h").step = state.unit === "mm" ? "0.1" : "0.01";
+        $("cex-unit").value = state.unit;
+        $("cex-preset").value = state.presetKey;
+        updateInfo();
+    }
+
+    function syncFormatUi() {
+        $("cex-format").value = state.format;
+        $("cex-dpi-row").style.display = state.format === "png" ? "" : "none";
+        var hint = $("cex-hint");
+        if (state.format === "pdf") {
+            hint.textContent = "Opens the print dialog with an exact @page size. Choose \u201cSave as PDF\u201d as the destination (margins: none).";
+        } else if (state.format === "svg") {
+            hint.textContent = "Clean standalone SVG (xmlns, viewBox, physical size) for LaTeX, Illustrator or Inkscape.";
+        } else {
+            hint.textContent = "PNG is rendered at the chosen DPI with the DPI embedded in the file metadata.";
+        }
+        $("cex-go").textContent = state.format === "pdf" ? "Print / Save PDF" : "Download " + state.format.toUpperCase();
+        updateInfo();
+    }
+
+    function updateInfo() {
+        if (!state) return;
+        var d = dimensions();
+        var txt = d.widthIn.toFixed(2) + " \u00d7 " + d.heightIn.toFixed(2) + " in (" +
+            (d.widthIn * 25.4).toFixed(1) + " \u00d7 " + (d.heightIn * 25.4).toFixed(1) + " mm)";
+        if (state.format === "png") {
+            txt += " \u00b7 " + Math.round(d.widthIn * state.dpi) + " \u00d7 " + Math.round(d.heightIn * state.dpi) + " px @ " + state.dpi + " DPI";
+        }
+        $("cex-info").textContent = txt;
+    }
+
+    var previewTimer = null;
+    function schedulePreview() {
+        updateInfo();
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(renderPreview, 120);
+    }
+
+    function currentOptions() {
+        return {
+            title: state.title, subtitle: state.subtitle,
+            xLabel: state.xLabel, yLabel: state.yLabel, zLabel: state.zLabel,
+            legend: state.legend, font: state.font, fontPt: state.fontPt,
+            palette: state.palette, frame: state.frame, grid: state.grid
+        };
+    }
+
+    function renderPreview() {
+        if (!modal || modal.hidden || !state) return;
+        var host = $("cex-preview");
+        try {
+            var svg = state.source.render(currentOptions(), dimensions());
+            state.lastSvg = svg;
+            var img = document.createElement("img");
+            img.alt = "Publication figure preview";
+            img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+            host.innerHTML = "";
+            host.appendChild(img);
+            $("cex-status").textContent = "";
+        } catch (e) {
+            host.textContent = "Preview failed: " + (e && e.message || e);
+            $("cex-status").textContent = "";
+        }
+    }
+
+    function openAcademic(source) {
+        ensureModal();
+        var d = source.defaults();
+        state = {
+            source: source,
+            format: "png", dpi: 300,
+            presetKey: "ieee1", wIn: PRESETS.ieee1.w, hIn: PRESETS.ieee1.h, unit: "in",
+            font: "serif", fontPt: 9, palette: "okabe", frame: true, grid: false,
+            legend: d.legend || "bottom",
+            title: d.title || "", subtitle: d.subtitle || "",
+            xLabel: d.xLabel || "", yLabel: d.yLabel || "", zLabel: d.zLabel || "",
+            lastSvg: null, opener: document.activeElement
+        };
+        $("cex-format").value = "png";
+        $("cex-dpi").value = "300";
+        $("cex-font").value = "serif";
+        $("cex-fsize").value = "9";
+        $("cex-palette").value = "okabe";
+        $("cex-frame").checked = true;
+        $("cex-grid").checked = false;
+        $("cex-legend").value = state.legend;
+        $("cex-ftitle").value = state.title;
+        $("cex-fsub").value = state.subtitle;
+        $("cex-fx").value = state.xLabel;
+        $("cex-fy").value = state.yLabel;
+        $("cex-fz").value = state.zLabel;
+        $("cex-fz-row").style.display = source.is3d ? "" : "none";
+        $("cex-title").textContent = "Academic Figure Export";
+        syncSizeInputs();
+        syncFormatUi();
+        modal.hidden = false;
+        document.documentElement.classList.add("cex-open");
+        renderPreview();
+        var go = $("cex-go");
+        if (go && go.focus) go.focus();
+    }
+
+    function closeModal() {
+        if (!modal || modal.hidden) return;
+        modal.hidden = true;
+        clearTimeout(previewTimer);
+        document.documentElement.classList.remove("cex-open");
+        $("cex-preview").innerHTML = "";
+        var opener = state && state.opener;
+        state = null;
+        if (opener && opener.focus) { try { opener.focus(); } catch (e) { /* ignore */ } }
+    }
+
+    function doExport() {
+        if (!state) return;
+        var btn = $("cex-go");
+        var st = $("cex-status");
+        var d = dimensions();
+        var o = currentOptions();
+        var fmt = state.format, dpi = state.dpi;
+        var name = state.source.name || "figure";
+        var svg;
+        try {
+            svg = state.source.render(o, d);
+        } catch (e) {
+            st.textContent = "Export failed: " + (e && e.message || e);
+            return;
+        }
+        if (fmt === "svg") {
+            downloadBlob(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }), name + "_academic.svg");
+            st.textContent = "SVG saved.";
+            toast("Saved " + name + "_academic.svg");
+        } else if (fmt === "pdf") {
+            printPdf(svg, d, name + "_academic");
+            st.textContent = "Print dialog opened \u2013 choose Save as PDF.";
+        } else {
+            btn.disabled = true;
+            st.textContent = "Rendering " + dpi + " DPI PNG\u2026";
+            svgToPngBlob(svg, d.widthPx, d.heightPx, dpi / CSS_DPI, "#FFFFFF").then(function (b) {
+                return pngWithDpi(b, dpi);
+            }).then(function (b) {
+                var fname = name + "_academic_" + dpi + "dpi.png";
+                downloadBlob(b, fname);
+                st.textContent = "PNG saved.";
+                toast("Saved " + fname);
+            }).catch(function (e) {
+                st.textContent = "Export failed: " + (e && e.message || e);
+            }).then(function () { btn.disabled = false; });
+        }
+    }
+
+    /* ------------------------------------------------------------- Toolbars */
+
+    var ICON_SAVE = '<svg class="cex-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>';
+    var ICON_ACAD = '<svg class="cex-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 10 12 5 2 10l10 5 10-5zM6 12v5c3 2.2 9 2.2 12 0v-5"/></svg>';
+
+    function buildToolbar(onSave, onAcademic, extraClass) {
+        var tb = document.createElement("div");
+        tb.className = "chart-export-toolbar" + (extraClass ? " " + extraClass : "");
+        tb.setAttribute("role", "toolbar");
+        tb.setAttribute("aria-label", "Chart export");
+        tb.setAttribute("data-chart-export-toolbar", "1");
+        tb.innerHTML =
+            '<button type="button" class="cex-btn" data-act="save" title="Save as PNG (2x, current theme)" aria-label="Save chart as PNG">' +
+            ICON_SAVE + '<span class="cex-label">Save</span></button>' +
+            '<button type="button" class="cex-btn" data-act="academic" title="Academic Save: publication-ready PNG / SVG / PDF" aria-label="Academic Save">' +
+            ICON_ACAD + '<span class="cex-label">Academic Save</span></button>';
+        ["mousedown", "mouseup", "click", "dblclick", "touchstart", "pointerdown"].forEach(function (ev) {
+            tb.addEventListener(ev, function (e) { e.stopPropagation(); });
+        });
+        tb.addEventListener("click", function (e) {
+            var b = e.target.closest ? e.target.closest("button[data-act]") : null;
+            if (!b) return;
+            e.preventDefault();
+            if (b.getAttribute("data-act") === "save") onSave(); else onAcademic();
+        });
+        return tb;
+    }
+
+    function ensureChartToolbar(chart) {
+        if (!chart || !chart.container || !chart.renderTo) return null;
+        var rt = chart.renderTo;
+        if (rt.hasAttribute && (rt.hasAttribute("data-chart-export-clone") || rt.hasAttribute("data-no-chart-export"))) return null;
+        var host = chart.container;
+        var tb = null;
+        for (var i = 0; i < host.children.length; i++) {
+            if (host.children[i].getAttribute && host.children[i].getAttribute("data-chart-export-toolbar")) { tb = host.children[i]; break; }
+        }
+        if (!tb) {
+            tb = buildToolbar(
+                function () { quickSaveChart(chart); },
+                function () { openAcademic(highchartsSource(chart)); }
+            );
+            host.appendChild(tb);
+        }
+        tb.classList.toggle("is-compact", (chart.chartWidth || host.clientWidth || 0) < 420);
+        return tb;
+    }
+
+    var canvasHandles = new WeakMap();
+
+    function attachCanvas(canvasEl, getExportSpec) {
+        if (!canvasEl || !canvasEl.parentElement) return null;
+        var existing = canvasHandles.get(canvasEl);
+        if (existing) { existing.getSpec = getExportSpec || existing.getSpec; return existing; }
+        var parent = canvasEl.parentElement;
+        if (window.getComputedStyle(parent).position === "static") parent.style.position = "relative";
+        var handle = { getSpec: getExportSpec };
+        var tb = buildToolbar(
+            function () { quickSaveCanvas(canvasEl, safeSpec(handle)); },
+            function () { openAcademic(canvasSource(canvasEl, function () { return safeSpec(handle); })); },
+            "is-canvas-toolbar"
+        );
+        tb.setAttribute("data-canvas-id", canvasEl.id || "");
+        parent.appendChild(tb);
+        function syncVisibility() {
+            var cs = window.getComputedStyle(canvasEl);
+            var hidden = cs.display === "none" || canvasEl.classList.contains("is-hidden");
+            tb.style.display = hidden ? "none" : "";
+        }
+        syncVisibility();
+        if (typeof MutationObserver !== "undefined") {
+            handle.observer = new MutationObserver(syncVisibility);
+            handle.observer.observe(canvasEl, { attributes: true, attributeFilter: ["class", "style"] });
+        }
+        handle.toolbar = tb;
+        handle.destroy = function () {
+            if (handle.observer) handle.observer.disconnect();
+            if (tb.parentNode) tb.parentNode.removeChild(tb);
+            canvasHandles.delete(canvasEl);
+        };
+        canvasHandles.set(canvasEl, handle);
+        return handle;
+    }
+
+    function safeSpec(handle) {
+        try { return (typeof handle.getSpec === "function" ? handle.getSpec() : handle.getSpec) || {}; }
+        catch (e) { return {}; }
+    }
+
+    /* ------------------------------------------------------------- Bootstrap */
+
+    function installHighchartsHook() {
+        if (typeof Highcharts === "undefined" || typeof Highcharts.addEvent !== "function" || !Highcharts.Chart) return;
+        if (Highcharts.__signalmlExportHooked) return;
+        Highcharts.__signalmlExportHooked = true;
+        try {
+            // Never reach for a remote export server; the exporting module is not used at all.
+            Highcharts.setOptions({ exporting: { enabled: false } });
+        } catch (e) { /* ignore */ }
+        Highcharts.addEvent(Highcharts.Chart, "load", function () { ensureChartToolbar(this); });
+        // Re-ensure after redraws (container re-creation, chart.update) without duplicating.
+        Highcharts.addEvent(Highcharts.Chart, "redraw", function () { ensureChartToolbar(this); });
+        sweep();
+    }
+
+    function sweep() {
+        if (typeof Highcharts === "undefined" || !Array.isArray(Highcharts.charts)) return;
+        Highcharts.charts.forEach(function (c) { if (c) ensureChartToolbar(c); });
+    }
+
+    var api = {
+        attachCanvas: attachCanvas,
+        attachChart: ensureChartToolbar,
+        sweep: sweep,
+        openAcademic: function (chartOrSource) {
+            if (chartOrSource && chartOrSource.render && chartOrSource.defaults) openAcademic(chartOrSource);
+            else openAcademic(highchartsSource(chartOrSource));
+        },
+        quickSave: quickSaveChart,
+        // exposed for tests / advanced use
+        serializeSvg: serializeSvg,
+        svgToPngBlob: svgToPngBlob,
+        render3DSvg: render3DSvg,
+        PRESETS: PRESETS,
+        PALETTES: PALETTES,
+        FONT_STACKS: FONT_STACKS
+    };
+    S().ChartExport = api;
+    window.ChartExport = api;
+
+    installHighchartsHook();
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", sweep);
+    }
+})();

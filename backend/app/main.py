@@ -21,6 +21,7 @@ from app.api import (
     training,
     feature_extraction,
     clustering,
+    analysis,
     workflow,
     exports
 )
@@ -85,6 +86,7 @@ api_routers = [
     training.router,
     feature_extraction.router,
     clustering.router,
+    analysis.router,
     workflow.router,
     exports.router,
 ]
@@ -170,6 +172,11 @@ def page_feature_extraction(request: Request):
 @app.get("/clustering", response_class=HTMLResponse)
 def page_clustering(request: Request):
     return templates.TemplateResponse(request=request, name="clustering.html", context={"active_page": "clustering"})
+
+
+@app.get("/cluster-analysis", response_class=HTMLResponse)
+def page_cluster_analysis(request: Request):
+    return templates.TemplateResponse(request=request, name="cluster_analysis.html", context={"active_page": "cluster_analysis"})
 
 
 @app.get("/model-evaluation", response_class=HTMLResponse)

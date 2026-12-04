@@ -62,6 +62,11 @@ class PCAVisualizer {
             <div id="pca-2d-canvas" class="w-full h-full"></div>
             <canvas id="pca-3d-canvas" class="w-full h-full is-hidden" style="cursor: grab;"></canvas>
             <div id="pca-tooltip" class="tile is-hidden text-micro" style="position: absolute; pointer-events: none; z-index: 20; min-width: 140px;"></div>
+            <div id="pca-loading-overlay" class="is-hidden" style="position: absolute; inset: 0; z-index: 30; display: none; align-items: center; justify-content: center; background: rgba(15, 17, 21, 0.55); backdrop-filter: blur(2px);">
+                <div class="tile row gap-2 align-items-center" style="padding: 12px 18px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);">
+                    <span id="pca-loading-text" class="text-sm fw-600">Computing projection...</span>
+                </div>
+            </div>
         `;
 
         document.getElementById("pca-toggle-2d").addEventListener("click", () => this.setMode("2d"));
@@ -110,7 +115,23 @@ class PCAVisualizer {
         }
     }
 
-    loadData(data) {
+    setLoading(loading, message = "Computing projection...") {
+        const overlay = document.getElementById("pca-loading-overlay");
+        const textEl = document.getElementById("pca-loading-text");
+        if (textEl && message) {
+            textEl.textContent = message;
+        }
+        if (!overlay) return;
+        if (loading) {
+            overlay.classList.remove("is-hidden");
+            overlay.style.display = "flex";
+        } else {
+            overlay.classList.add("is-hidden");
+            overlay.style.display = "none";
+        }
+    }
+
+    loadData(data, options = {}) {
         this.points = data.points || [];
         this.variance2d = data.explained_variance_2d || [];
         this.variance3d = data.explained_variance_3d || [];
@@ -119,7 +140,9 @@ class PCAVisualizer {
             data.reduction_method || (data.params && data.params.reduction_method) || "pca"
         ).trim().toLowerCase();
         this.reductionInfo = data.reduction_info || {};
-        this.hiddenSeriesKeys.clear();
+        if (!options || !options.preserveVisibility) {
+            this.hiddenSeriesKeys.clear();
+        }
 
         if (this.mode === "2d") {
             this.render2D();
@@ -290,10 +313,51 @@ class PCAVisualizer {
         });
     }
 
+    get3DExportSpec() {
+        const axisLabels = this.getAxisLabels();
+        const methodNames = { pca: "PCA", tsne: "t-SNE", umap: "UMAP" };
+        const methodTitle = methodNames[this.reductionMethod] || "PCA";
+        const clusterCounts = {};
+        const exportPoints = [];
+        for (const pt of (this.points || [])) {
+            const cid = Number(pt.cluster);
+            clusterCounts[cid] = (clusterCounts[cid] || 0) + 1;
+            const c = this.get3DPointCoords(pt);
+            exportPoints.push({ x: c.x, y: c.y, z: c.z, group: cid });
+        }
+        const groups = Object.keys(clusterCounts).sort((a, b) => Number(a) - Number(b)).map((cidKey) => {
+            const cid = Number(cidKey);
+            const name = cid === -1
+                ? `Noise (${clusterCounts[cidKey]})`
+                : `Cluster ${cid} (${clusterCounts[cidKey]})`;
+            return {
+                id: cid,
+                name: name,
+                color: this.getClusterColor(cid),
+                hidden: this.hiddenSeriesKeys.has(`cluster:${cid}`)
+            };
+        });
+        return {
+            filename: `${this.reductionMethod || "pca"}_3d_projection`,
+            title: `3D ${methodTitle} Projection`,
+            subtitle: exportPoints.length ? `${exportPoints.length} samples` : "",
+            axisLabels: axisLabels.labels3d,
+            rotX: this.rotX,
+            rotY: this.rotY,
+            zoom: this.zoom,
+            groups: groups,
+            points: exportPoints
+        };
+    }
+
     setup3DCanvas() {
         this.canvas3d = document.getElementById("pca-3d-canvas");
         if (!this.canvas3d) return;
         this.ctx3d = this.canvas3d.getContext("2d");
+
+        if (typeof SignalML !== "undefined" && SignalML.ChartExport && typeof SignalML.ChartExport.attachCanvas === "function") {
+            SignalML.ChartExport.attachCanvas(this.canvas3d, () => this.get3DExportSpec());
+        }
 
         if (typeof ResizeObserver !== "undefined" && this.container) {
             this._ro = new ResizeObserver(() => {

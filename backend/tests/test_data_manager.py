@@ -874,8 +874,8 @@ def test_get_preview_column_alignment_matches_preview_rows_width(tmp_path):
 
     preview = DataManager.get_preview(res["id"], max_rows=3)
     assert preview["col_count"] == 3
-    assert len(preview["columns"]) == 3
-    assert preview["columns"] == ["s0", "s1", "s2"]
+    assert preview["signal_columns"] == ["s0", "s1", "s2"]
+    assert preview["columns"] == ["patient_id", "meta_note", "target", "s0", "s1", "s2"]
     for row in preview["preview_rows"]:
         assert len(row) == len(preview["columns"])
 
@@ -885,8 +885,10 @@ def test_get_preview_column_alignment_matches_preview_rows_width(tmp_path):
         metadata={"columns": ["raw_a", "raw_b", "raw_c", "raw_d", "raw_e"], "has_sequence": False, "pipeline_state": {}},
     )
     preview_fallback = DataManager.get_preview(res["id"], max_rows=3)
-    assert len(preview_fallback["columns"]) == len(preview_fallback["preview_rows"][0]) == 3
-    assert preview_fallback["columns"] == ["col_0", "col_1", "col_2"]
+    assert preview_fallback["col_count"] == 3
+    assert preview_fallback["signal_columns"] == ["col_0", "col_1", "col_2"]
+    assert len(preview_fallback["columns"]) == len(preview_fallback["preview_rows"][0])
+    assert preview_fallback["columns"][-3:] == ["col_0", "col_1", "col_2"]
 
 
 def test_resolve_sequence_columns_digits_in_prefix():
@@ -970,6 +972,8 @@ def test_data_manager_template_cleanup_and_controls():
     assert "SignalML Workflow Guide" not in html
     assert "reg-auto-cnn-btn" not in html
     assert "Preview &amp; Filter Columns" not in html
+    assert "column-mgmt-panel" not in html
+    assert "btn-toggle-columns-pane" not in html
     assert "reg-split" not in html
     assert "useSequenceSuggestion" not in html
     for bad_cls in ("bg-subtle", "btn-accent", "align-items-center", "py-0", "opacity-75"):
@@ -984,7 +988,8 @@ def test_data_manager_template_cleanup_and_controls():
     assert 'value="&#9;"' in html
     assert '<option value="categorical"' in html
     assert 'id="schema-inspector-panel" class="tile mb-4 is-hidden"' in html
-    assert 'id="column-mgmt-panel" class="tile mb-4 is-hidden"' in html
+    assert 'id="btn-auto-exclude-ids"' in html
+    assert 'id="btn-enable-all-cols"' in html
     assert 'value="export_only"' in html
     assert 'id="btn-toggle-split-builder"' in html
     assert 'id="split-builder-panel"' in html

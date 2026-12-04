@@ -7,14 +7,16 @@
 <div class="page-header">
     <div>
         <h1 class="page-title">Visual Workflow Builder</h1>
-        <p class="page-desc">General-purpose DAG workflow canvas (Data {{ icon('arrow-right', 'icon-xs') }} Signal Ops {{ icon('arrow-right', 'icon-xs') }} ML Features {{ icon('arrow-right', 'icon-xs') }} Clustering {{ icon('arrow-right', 'icon-xs') }} Export)</p>
+        <p class="page-desc">End-to-end DAG pipelines (Data {{ icon('arrow-right', 'icon-xs') }} Signal Ops {{ icon('arrow-right', 'icon-xs') }} Train / Load Model {{ icon('arrow-right', 'icon-xs') }} Features / Evaluate {{ icon('arrow-right', 'icon-xs') }} Clustering {{ icon('arrow-right', 'icon-xs') }} Export)</p>
     </div>
     <div class="page-actions">
-        <a href="/nn-builder" class="btn btn-secondary">
+        <a href="/nn-builder" class="btn btn-secondary btn-sm">
             {{ icon('wand-sparkles') }} <span>NN Builder</span>
         </a>
-        <button class="btn btn-secondary" onclick="wfEditor.validateWorkflow()">Validate DAG</button>
-        <button class="btn btn-primary" onclick="wfEditor.executeWorkflow()">{{ icon('play') }} <span>Execute workflow</span></button>
+        <input type="text" id="wf-name-input" class="form-control" style="width: 190px; height: var(--control-h-sm);" placeholder="Workflow name..." value="End-to-End Signal Pipeline">
+        <button class="btn btn-secondary btn-sm" onclick="wfEditor.saveWorkflow()">{{ icon('save') }} <span>Save Workflow</span></button>
+        <button class="btn btn-secondary btn-sm" onclick="wfEditor.validateWorkflow()">Validate DAG</button>
+        <button class="btn btn-primary btn-sm" id="wf-execute-btn" onclick="wfEditor.executeWorkflow()">{{ icon('play') }} <span>Execute workflow</span></button>
     </div>
 </div>
 
@@ -23,7 +25,7 @@
     <div class="palette-pane">
         <div class="pane-header">Workflow Nodes</div>
         <div class="palette-search">
-            <input type="text" id="wf-palette-search" class="form-control" placeholder="Search nodes...">
+            <input type="text" id="wf-palette-search" class="form-control" placeholder="Search nodes..." oninput="filterWfPalette(this.value)">
         </div>
         <div class="palette-list" id="wf-palette-list">
             <div class="node-category-group">
@@ -53,18 +55,25 @@
                 <div class="node-item" onclick="addWfNode('normalize')">Normalize <span>+</span></div>
             </div>
             <div class="node-category-group">
-                <div class="category-title">Features &amp; Models</div>
+                <div class="category-title">Model &amp; Inference</div>
+                <div class="node-item" onclick="addWfNode('nn_model')">Load Saved Model <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('model_train')">Train Model <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('model_predict')">Model Predict / Encode <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('model_evaluate')">Model Evaluate <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('feature_extractor')">Feature Extractor <span>+</span></div>
             </div>
             <div class="node-category-group">
                 <div class="category-title">Clustering &amp; PCA</div>
-                <div class="node-item" onclick="addWfNode('clustering_kmeans')">K-Means <span>+</span></div>
-                <div class="node-item" onclick="addWfNode('clustering_dbscan')">DBSCAN <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('clustering_kmeans')">K-Means Clustering <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('clustering_dbscan')">DBSCAN Clustering <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('clustering_hdbscan')">HDBSCAN Clustering <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('clustering_optics')">OPTICS Clustering <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('clustering_idec')">IDEC Deep Clustering <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('pca_analysis')">PCA Analysis <span>+</span></div>
             </div>
             <div class="node-category-group">
                 <div class="category-title">Exports</div>
+                <div class="node-item" onclick="addWfNode('save_dataset')">Save Processed Dataset <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('signal_export')">Signal Export <span>+</span></div>
             </div>
         </div>
@@ -72,9 +81,26 @@
 
     <!-- Center Canvas Area -->
     <div class="canvas-wrapper">
-        <div class="canvas-toolbar">
-            <button class="btn btn-secondary btn-sm" onclick="wfEditor.canvas.adjustMouseMoveSpeed()">Reset View</button>
-            <button class="btn btn-secondary btn-sm" onclick="wfEditor.graph.clear()">Clear Canvas</button>
+        <div class="canvas-toolbar nn-canvas-toolbar">
+            <div class="toolbar-group">
+                <select id="wf-template-select" class="toolbar-select" title="Load an end-to-end pipeline template">
+                    <option value="">Pipeline Templates...</option>
+                    <option value="ae_features_kmeans">Preprocess -> Train Autoencoder -> Extract Features -> K-Means</option>
+                    <option value="load_model_eval_export">Preprocess -> Load Model -> Evaluate -> Export</option>
+                    <option value="train_cnn_eval">Preprocess -> Train 1D CNN -> Evaluate -> HDBSCAN</option>
+                    <option value="preprocess_save_export">Data -> Preprocess -> Save Dataset &amp; Export</option>
+                </select>
+                <button class="toolbar-btn" onclick="wfEditor.applySelectedTemplate()">Apply Template</button>
+                <span class="toolbar-divider"></span>
+                <select id="wf-saved-select" class="toolbar-select" title="Load a saved workflow from this project">
+                    <option value="">Load Saved Workflow...</option>
+                </select>
+                <button class="toolbar-btn" onclick="wfEditor.loadSelectedWorkflow()">Load</button>
+            </div>
+            <div class="toolbar-group">
+                <button class="toolbar-btn" onclick="wfEditor.resetView()">Reset View</button>
+                <button class="toolbar-btn" onclick="wfEditor.clearCanvas()">Clear Canvas</button>
+            </div>
         </div>
         <canvas id="workflow-canvas" class="node-canvas"></canvas>
     </div>
@@ -106,6 +132,19 @@
             wfEditor.graph.add(node);
             SignalML.toast(`Added ${node.title}`, "info");
         }
+    }
+
+    function filterWfPalette(query) {
+        const q = (query || "").toLowerCase().trim();
+        document.querySelectorAll("#wf-palette-list .node-category-group").forEach(group => {
+            let visibleCount = 0;
+            group.querySelectorAll(".node-item").forEach(item => {
+                const match = !q || item.textContent.toLowerCase().includes(q);
+                item.style.display = match ? "" : "none";
+                if (match) visibleCount++;
+            });
+            group.style.display = visibleCount > 0 ? "" : "none";
+        });
     }
 
     document.addEventListener("DOMContentLoaded", () => {

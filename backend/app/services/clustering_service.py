@@ -1224,6 +1224,7 @@ class ClusteringService:
 
         params["standardize"] = bool(standardize)
         params["exclude_noise_silhouette"] = bool(exclude_noise_silhouette)
+        params.setdefault("random_state", int(random_state) if random_state is not None else 42)
         params["reduction_method"] = method_norm
         params["reduction_metric"] = metric_norm
         if method_norm == "tsne":
@@ -1417,6 +1418,7 @@ class ClusteringService:
             "sample_ids": np.array(sample_ids, dtype=str),
             "reduction_method": np.array(method_norm),
             "reduction_info_json": np.array(json.dumps(sanitize_for_json(reduction_info))),
+            "proj_input_matrix": np.asarray(proj_input_matrix, dtype=np.float64),
         }
         if compute_pca and pca_2d_coords is not None and pca_3d_coords is not None:
             save_dict["pca_2d"] = pca_2d_coords
@@ -1465,6 +1467,179 @@ class ClusteringService:
             "points": points,
             "available_extra_columns": DataManager.get_available_extra_columns(resolved_ds_id) if resolved_ds_id else []
         })
+
+    @staticmethod
+    def reproject_clustering(
+        clustering_id: str,
+        reduction_method: str,
+        tsne_perplexity: float = 30.0,
+        tsne_max_iter: int = 500,
+        umap_n_neighbors: int = 15,
+        umap_min_dist: float = 0.1,
+        reduction_metric: str = "euclidean",
+        random_state: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """
+        Re-computes ONLY the 2D/3D dimensionality reduction projection (PCA, t-SNE, UMAP)
+        for an existing saved clustering run WITHOUT re-running clustering.
+        Cluster labels, cluster distribution, soft probabilities, confidence, uncertainty,
+        and evaluation metrics remain 100% identical.
+        """
+        method_norm = str(reduction_method or "pca").strip().lower()
+        if method_norm not in ("pca", "tsne", "umap"):
+            raise ValueError(
+                f"Unsupported reduction_method '{reduction_method}'. Must be one of: pca, tsne, umap."
+            )
+        metric_norm = str(reduction_metric or "euclidean").strip().lower() or "euclidean"
+
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT * FROM clusterings WHERE id = ?", (clustering_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Clustering run {clustering_id} not found")
+            c_data = dict(row)
+
+        result_path = resolve_storage_path(c_data["result_path"])
+        if not result_path or not result_path.exists():
+            cand = CLUSTERS_DIR / c_data.get("project_id", "") / f"{clustering_id}.npz"
+            if cand.exists():
+                result_path = cand
+            else:
+                raise FileNotFoundError(f"Clustering result file not found: {c_data['result_path']}")
+
+        params: Dict[str, Any] = {}
+        try:
+            params = json.loads(c_data.get("params_json", "{}") or "{}")
+        except Exception:
+            params = {}
+
+        # Load ALL existing arrays so cluster_labels, distribution, probabilities,
+        # confidence, uncertainty, cluster_ids, sample_ids, ground_truth, etc. are preserved verbatim.
+        existing_arrays: Dict[str, np.ndarray] = {}
+        with np.load(str(result_path), allow_pickle=False) as npz:
+            for key in npz.files:
+                existing_arrays[key] = npz[key]
+
+        if "cluster_labels" not in existing_arrays:
+            raise ValueError(f"Clustering run {clustering_id} is missing cluster_labels.")
+
+        cluster_labels = existing_arrays["cluster_labels"]
+        num_samples = len(cluster_labels)
+        algo_lower = str(c_data.get("algorithm") or "").strip().lower()
+
+        # Resolve exact representation space used during clustering
+        if "proj_input_matrix" in existing_arrays:
+            proj_input_matrix = np.asarray(existing_arrays["proj_input_matrix"], dtype=np.float64)
+            if proj_input_matrix.ndim == 1:
+                proj_input_matrix = proj_input_matrix.reshape(-1, 1)
+            elif proj_input_matrix.ndim > 2:
+                proj_input_matrix = proj_input_matrix.reshape(proj_input_matrix.shape[0], -1)
+            if proj_input_matrix.shape[0] != num_samples:
+                raise ValueError(
+                    f"Saved projection input matrix row count ({proj_input_matrix.shape[0]}) "
+                    f"does not match saved cluster labels ({num_samples})."
+                )
+        else:
+            if algo_lower == "idec":
+                raise ValueError(
+                    "Cannot re-project this legacy IDEC clustering run because its learned latent "
+                    "representation (proj_input_matrix) was not persisted when the run was created. "
+                    "Please re-run IDEC clustering once to persist the latent space for projection switching."
+                )
+            # Legacy non-IDEC run: reconstruct X_cluster from source matrix + saved standardize setting
+            X_raw, _, _ = ClusteringService.load_source_matrix(
+                c_data.get("source_type", "dataset"),
+                c_data.get("source_id", ""),
+            )
+            if len(X_raw) != num_samples:
+                raise ValueError(
+                    f"Cannot re-project legacy clustering run: source matrix sample count ({len(X_raw)}) "
+                    f"does not match saved cluster labels ({num_samples})."
+                )
+            if np.isnan(X_raw).any() or np.isinf(X_raw).any():
+                X_raw = np.nan_to_num(X_raw, nan=0.0, posinf=0.0, neginf=0.0)
+
+            standardize_flag = bool(params.get("standardize", True))
+            if standardize_flag:
+                scaler = StandardScaler()
+                X_cluster = scaler.fit_transform(X_raw)
+                if np.isnan(X_cluster).any() or np.isinf(X_cluster).any():
+                    X_cluster = np.nan_to_num(X_cluster, nan=0.0, posinf=0.0, neginf=0.0)
+            else:
+                X_cluster = np.asarray(X_raw, dtype=np.float64)
+            proj_input_matrix = np.asarray(X_cluster, dtype=np.float64)
+
+        # Deterministic random_state defaulting to the run's saved random_state
+        if random_state is not None:
+            seed = int(random_state)
+        elif params.get("random_state") is not None:
+            try:
+                seed = int(params["random_state"])
+            except Exception:
+                seed = 42
+        else:
+            seed = 42
+
+        coords_2d, coords_3d, explained_variance_2d, explained_variance_3d, reduction_info = (
+            ClusteringService._compute_projection(
+                proj_input_matrix,
+                method=method_norm,
+                random_state=seed,
+                tsne_perplexity=float(tsne_perplexity),
+                tsne_max_iter=int(tsne_max_iter),
+                umap_n_neighbors=int(umap_n_neighbors),
+                umap_min_dist=float(umap_min_dist),
+                reduction_metric=metric_norm,
+            )
+        )
+
+        # Update ONLY projection arrays in the .npz while preserving all clustering arrays
+        existing_arrays["pca_2d"] = coords_2d
+        existing_arrays["pca_3d"] = coords_3d
+        existing_arrays["explained_variance_2d"] = np.array(explained_variance_2d, dtype=np.float64)
+        existing_arrays["explained_variance_3d"] = np.array(explained_variance_3d, dtype=np.float64)
+        existing_arrays["reduction_method"] = np.array(method_norm)
+        existing_arrays["reduction_info_json"] = np.array(json.dumps(sanitize_for_json(reduction_info)))
+        existing_arrays["proj_input_matrix"] = np.asarray(proj_input_matrix, dtype=np.float64)
+
+        tmp_file = result_path.with_name(f"{result_path.stem}.{uuid.uuid4().hex[:8]}.tmp.npz")
+        try:
+            np.savez_compressed(str(tmp_file), **existing_arrays)
+            os.replace(str(tmp_file), str(result_path))
+        except Exception:
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except Exception:
+                    pass
+            raise
+
+        # Update ONLY projection fields in params_json (never touch metrics_json)
+        params["reduction_method"] = method_norm
+        params["reduction_metric"] = metric_norm
+        if method_norm == "tsne":
+            params["tsne_perplexity"] = float(tsne_perplexity)
+            params["tsne_max_iter"] = int(tsne_max_iter)
+            params.pop("umap_n_neighbors", None)
+            params.pop("umap_min_dist", None)
+        elif method_norm == "umap":
+            params["umap_n_neighbors"] = int(umap_n_neighbors)
+            params["umap_min_dist"] = float(umap_min_dist)
+            params.pop("tsne_perplexity", None)
+            params.pop("tsne_max_iter", None)
+        else:
+            params.pop("tsne_perplexity", None)
+            params.pop("tsne_max_iter", None)
+            params.pop("umap_n_neighbors", None)
+            params.pop("umap_min_dist", None)
+
+        with get_db_connection() as conn:
+            conn.execute(
+                "UPDATE clusterings SET params_json = ? WHERE id = ?",
+                (json.dumps(sanitize_for_json(params)), clustering_id)
+            )
+            conn.commit()
+
+        return ClusteringService.get_clustering_detail(clustering_id)
 
     @staticmethod
     def get_clustering_detail(clustering_id: str) -> Dict[str, Any]:

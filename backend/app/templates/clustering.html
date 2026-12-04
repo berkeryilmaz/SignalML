@@ -204,6 +204,16 @@
             </div>
         </div>
 
+        <!-- Re-project loaded run without re-running clustering -->
+        <div class="form-group mt-2" id="reproject-controls-block">
+            <button type="button" class="btn btn-secondary w-full" id="reproject-btn" disabled onclick="reprojectCurrentRun()" title="Re-compute 2D/3D projection for the loaded clustering run without changing cluster labels or metrics">
+                {{ icon('refresh-cw') }} <span id="reproject-btn-label">Refresh Projection</span>
+            </button>
+            <div class="form-hint" id="reproject-status-hint">
+                Switch PCA / t-SNE / UMAP or tweak parameters to re-project without re-clustering.
+            </div>
+        </div>
+
         <hr class="mb-4">
 
         <div class="tile text-micro text-secondary">
@@ -385,7 +395,7 @@
                 <tr>
                     <th>Date</th>
                     <th>Algorithm</th>
-                    <th>Source</th>
+                    <th>Dataset / Source</th>
                     <th>Parameters</th>
                     <th class="num">Silhouette</th>
                     <th class="text-right">Actions</th>
@@ -410,6 +420,9 @@
     let activeClusterLabel = null;
     let clusterGroupChart = null;
     let cachedGroupData = null;
+    let isReprojecting = false;
+    let reprojectRequestSeq = 0;
+    let lastLoadedReductionMethod = "pca";
 
     // Probability Inspector State
     let inspectorAllPoints = [];
@@ -529,6 +542,9 @@
         if (redSel) {
             redSel.onchange = (e) => {
                 toggleReductionParams(e.target.value);
+                if (currentClusteringId) {
+                    reprojectCurrentRun("select");
+                }
             };
             toggleReductionParams(redSel.value);
         }
@@ -690,6 +706,124 @@
         }
     }
 
+    function enableReprojectButton(enabled) {
+        const btn = document.getElementById("reproject-btn");
+        if (btn) {
+            btn.disabled = !enabled || isReprojecting;
+        }
+        const hint = document.getElementById("reproject-status-hint");
+        if (hint && !enabled) {
+            hint.className = "form-hint";
+            hint.textContent = "Run clustering or load a saved run to re-project without re-clustering.";
+        }
+    }
+
+    async function reprojectCurrentRun(triggerSource = "button") {
+        if (!currentClusteringId) {
+            if (triggerSource === "button") {
+                SignalML.toast("Please run clustering or load a saved run first", "warning");
+            }
+            return;
+        }
+
+        const redSel = document.getElementById("cluster-reduction-method");
+        const reductionMethod = redSel ? redSel.value : "pca";
+        const methodLabel = reductionMethod === "tsne" ? "t-SNE" : (reductionMethod === "umap" ? "UMAP" : "PCA");
+
+        const payload = {
+            reduction_method: reductionMethod,
+            tsne_perplexity: Number(document.getElementById("tsne-perplexity")?.value || 30),
+            tsne_max_iter: Number(document.getElementById("tsne-max-iter")?.value || 500),
+            umap_n_neighbors: Number(document.getElementById("umap-n-neighbors")?.value || 15),
+            umap_min_dist: Number(document.getElementById("umap-min-dist")?.value || 0.1),
+            reduction_metric: reductionMethod === "tsne"
+                ? (document.getElementById("tsne-metric")?.value || "euclidean")
+                : (reductionMethod === "umap"
+                    ? (document.getElementById("umap-metric")?.value || "euclidean")
+                    : "euclidean")
+        };
+
+        const reqId = ++reprojectRequestSeq;
+        isReprojecting = true;
+        const btn = document.getElementById("reproject-btn");
+        const btnLabel = document.getElementById("reproject-btn-label");
+        const hint = document.getElementById("reproject-status-hint");
+
+        if (btn) btn.disabled = true;
+        if (redSel) redSel.disabled = true;
+        if (btnLabel) btnLabel.textContent = `Computing ${methodLabel}...`;
+        if (hint) {
+            hint.className = "form-hint text-secondary";
+            hint.textContent = `Computing ${methodLabel} projection — cluster assignments & metrics preserved...`;
+        }
+        if (pcaVis && typeof pcaVis.setLoading === "function") {
+            pcaVis.setLoading(true, `Computing 2D/3D ${methodLabel} projection (preserving clusters)...`);
+        }
+
+        SignalML.toast(`Re-computing 2D/3D ${methodLabel} projection (preserving cluster assignments)...`, "info");
+
+        try {
+            const res = await fetch(`/api/clustering/${currentClusteringId}/reproject`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            const data = await SignalML.safeJson(res);
+            if (reqId !== reprojectRequestSeq) return;
+
+            if (!res.ok) {
+                const errMsg = data.detail || data.error || res.statusText;
+                SignalML.toast(`Re-projection failed: ${errMsg}`, "error");
+                if (hint) {
+                    hint.className = "form-hint text-danger";
+                    hint.textContent = `Re-projection failed: ${errMsg}`;
+                }
+                if (redSel && lastLoadedReductionMethod) {
+                    redSel.value = lastLoadedReductionMethod;
+                    toggleReductionParams(lastLoadedReductionMethod);
+                }
+                return;
+            }
+
+            lastLoadedReductionMethod = String(data.reduction_method || reductionMethod).toLowerCase();
+            updateProjectionStatCard(data);
+            if (pcaVis) {
+                pcaVis.loadData(data, { preserveVisibility: true });
+            }
+            updateInspectorData(data, { preserveFilters: true });
+
+            if (hint) {
+                hint.className = "form-hint text-success";
+                hint.textContent = `${methodLabel} projection updated — cluster labels, probabilities & metrics preserved.`;
+            }
+            SignalML.toast(`${methodLabel} projection updated (cluster assignments & metrics preserved)`, "success");
+
+            await loadSavedClusterings();
+        } catch (e) {
+            if (reqId !== reprojectRequestSeq) return;
+            SignalML.toast(`Network Error during re-projection: ${e.message}`, "error");
+            if (hint) {
+                hint.className = "form-hint text-danger";
+                hint.textContent = `Network error: ${e.message}`;
+            }
+            if (redSel && lastLoadedReductionMethod) {
+                redSel.value = lastLoadedReductionMethod;
+                toggleReductionParams(lastLoadedReductionMethod);
+            }
+        } finally {
+            if (reqId === reprojectRequestSeq) {
+                isReprojecting = false;
+                if (pcaVis && typeof pcaVis.setLoading === "function") {
+                    pcaVis.setLoading(false);
+                }
+                if (redSel) redSel.disabled = false;
+                if (btn) btn.disabled = !currentClusteringId;
+                if (btnLabel) btnLabel.textContent = "Refresh Projection";
+            }
+        }
+    }
+    window.reprojectCurrentRun = reprojectCurrentRun;
+
     function downloadCurrentCSV() {
         if (!currentClusteringId) {
             SignalML.toast("Please run clustering or load a saved run first", "warning");
@@ -797,7 +931,14 @@
             SignalML.toast(`Clustering & ${methodLabel} completed successfully`, "success");
 
             currentClusteringId = data.clustering_id;
+            lastLoadedReductionMethod = String(data.reduction_method || reductionMethod || "pca").toLowerCase();
             enableExportButton(true);
+            enableReprojectButton(true);
+            const reprojHintRun = document.getElementById("reproject-status-hint");
+            if (reprojHintRun) {
+                reprojHintRun.className = "form-hint";
+                reprojHintRun.textContent = "Switch PCA / t-SNE / UMAP or click Refresh Projection to re-project without re-clustering.";
+            }
 
             if (Array.isArray(data.available_extra_columns)) {
                 renderExtraColumns(data.available_extra_columns);
@@ -1015,9 +1156,14 @@
     // =========================================================================
     // Signal Cluster Probability Inspector Functions
     // =========================================================================
-    function updateInspectorData(data) {
+    function updateInspectorData(data, options = {}) {
         const inspectorCard = document.getElementById("cluster-inspector-card");
         if (!inspectorCard) return;
+
+        const preserveFilters = Boolean(options && options.preserveFilters);
+        const filterSel = document.getElementById("inspector-filter-cluster");
+        const prevFilterVal = preserveFilters && filterSel ? filterSel.value : "all";
+        const prevPage = preserveFilters ? inspectorCurrentPage : 1;
 
         inspectorAllPoints = data.points || [];
         if (inspectorAllPoints.length > 0) {
@@ -1036,7 +1182,6 @@
         }
 
         // Update cluster filter dropdown options
-        const filterSel = document.getElementById("inspector-filter-cluster");
         const dist = data.cluster_distribution || {};
         let opts = `<option value="all">All clusters (${inspectorAllPoints.length})</option>`;
         Object.entries(dist).forEach(([cid, cnt]) => {
@@ -1045,8 +1190,11 @@
             opts += `<option value="${cNum}">${name}</option>`;
         });
         filterSel.innerHTML = opts;
+        if (preserveFilters && Array.from(filterSel.options).some(opt => opt.value === prevFilterVal)) {
+            filterSel.value = prevFilterVal;
+        }
 
-        inspectorCurrentPage = 1;
+        inspectorCurrentPage = prevPage;
         applyInspectorFilters();
     }
 
@@ -1197,6 +1345,42 @@
     // =========================================================================
     // Saved Clustering Runs CRUD
     // =========================================================================
+    function formatSavedRunSource(r) {
+        const escape = (s) => (window.SignalML && typeof SignalML.escapeHtml === "function")
+            ? SignalML.escapeHtml(s == null ? "" : String(s))
+            : String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+        const rawDatasetName = (r && r.dataset_name) ? String(r.dataset_name) : "(Deleted Dataset)";
+        const isDeleted = !r || !r.dataset_name || rawDatasetName === "(Deleted Dataset)";
+        const countNum = (r && r.num_samples !== null && r.num_samples !== undefined && Number.isFinite(Number(r.num_samples)))
+            ? Number(r.num_samples)
+            : null;
+        const countSuffix = countNum !== null ? ` (${countNum.toLocaleString()})` : "";
+
+        const isFeatures = r && (r.source_type === "features" || r.source_type === "feature");
+        let featureSuffix = "";
+        if (isFeatures && r.source_name) {
+            const marker = " · Features: ";
+            const idx = String(r.source_name).indexOf(marker);
+            if (idx !== -1) {
+                featureSuffix = String(r.source_name).slice(idx);
+            } else if (String(r.source_name) !== rawDatasetName) {
+                featureSuffix = ` · Features: ${r.source_name}`;
+            }
+        }
+
+        const fullTitle = `${rawDatasetName}${countSuffix}${featureSuffix}`;
+        const nameClass = isDeleted ? "text-muted" : "fw-500";
+        const nameStyle = isDeleted ? ' style="font-style: italic;"' : "";
+        const countHtml = countSuffix ? `<span class="text-secondary">${escape(countSuffix)}</span>` : "";
+        const featureHtml = featureSuffix ? `<span class="text-muted">${escape(featureSuffix)}</span>` : "";
+
+        return {
+            title: escape(fullTitle),
+            html: `<span class="${nameClass}"${nameStyle}>${escape(rawDatasetName)}</span>${countHtml}${featureHtml}`
+        };
+    }
+
     async function loadSavedClusterings() {
         const tbody = document.getElementById("saved-clusterings-body");
         const badge = document.getElementById("saved-runs-count-badge");
@@ -1225,12 +1409,13 @@
                 }
 
                 const silColorClass = sil !== "—" && Number(sil) > 0.4 ? "text-success fw-600" : "mono";
+                const sourceDisplay = formatSavedRunSource(r);
 
                 return `
                     <tr>
                         <td class="text-sm text-secondary">${dateStr}</td>
                         <td>${algoBadge}</td>
-                        <td class="text-sm">${r.source_type || 'dataset'}</td>
+                        <td class="text-sm" title="${sourceDisplay.title}">${sourceDisplay.html}</td>
                         <td class="mono text-micro text-muted truncate max-w-sm" title="${paramsSummary}">${paramsSummary || '—'}</td>
                         <td class="num ${silColorClass}">${sil}</td>
                         <td class="text-right">
@@ -1414,7 +1599,14 @@
             }
 
             currentClusteringId = data.clustering_id;
+            lastLoadedReductionMethod = String(data.reduction_method || data.params?.reduction_method || "pca").toLowerCase();
             enableExportButton(true);
+            enableReprojectButton(true);
+            const reprojHintLoad = document.getElementById("reproject-status-hint");
+            if (reprojHintLoad) {
+                reprojHintLoad.className = "form-hint";
+                reprojHintLoad.textContent = "Switch PCA / t-SNE / UMAP or click Refresh Projection to re-project without re-clustering.";
+            }
 
             // Populate Clustering settings panel from saved run configuration before fallback extra-col lookup
             const hasQueryFeature = silent && new URLSearchParams(window.location.search).has("feature_id");
@@ -1475,6 +1667,7 @@
             if (currentClusteringId === clusteringId) {
                 currentClusteringId = null;
                 enableExportButton(false);
+                enableReprojectButton(false);
                 const inspectorCard = document.getElementById("cluster-inspector-card");
                 if (inspectorCard) {
                     inspectorCard.classList.add("is-hidden");
