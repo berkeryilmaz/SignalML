@@ -126,6 +126,14 @@ Centralized download and model import hub for `.keras` weights, architecture JSO
 
 ---
 
+## MCP Server (Model Context Protocol)
+
+SignalML exposes an in-process **MCP Server** supporting both **Streamable HTTP** (`/mcp` on the FastAPI app) and **stdio** (`./run_mcp.sh` or `PYTHONPATH=backend python3 -m app.mcp --transport stdio`), including full tools, JSON resources (`signalml://...`), workflow prompts, and an optional `--read-only` / `SIGNALML_MCP_READ_ONLY=true` mode.
+
+See [docs/MCP_SERVER.md](docs/MCP_SERVER.md) for client configuration, environment variables, and the complete tool/resource reference.
+
+---
+
 ## Testing
 
 The repository includes **98 Pytest unit/integration tests** and **18 Node.js visual editor tests**:

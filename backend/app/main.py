@@ -1,7 +1,7 @@
 import os
 import sys
 from pathlib import Path
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
@@ -29,13 +29,25 @@ from app.api import (
 # Apply global defense-in-depth monkey patch to JSONResponse.render
 patch_starlette_json_response()
 
+MCP_ENABLED = os.getenv("SIGNALML_MCP_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+mcp_server = None
+mcp_http_mount = None
+if MCP_ENABLED:
+    from app.mcp.server import create_fastapi_mcp_mount, create_mcp_server
+
+    mcp_server = create_mcp_server(stateless_http=True, json_response=True, streamable_http_path="/")
+    mcp_http_mount = create_fastapi_mcp_mount(mcp_server)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initializes SQLite database and ensures a default project workspace exists."""
+    """Initializes SQLite database, ensures default project workspace, and manages MCP lifespan."""
     init_database()
     ensure_default_project()
-    yield
+    async with AsyncExitStack() as stack:
+        if mcp_http_mount is not None:
+            await stack.enter_async_context(mcp_http_mount.run_lifespan())
+        yield
 
 
 app = FastAPI(
@@ -54,6 +66,19 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+if mcp_http_mount is not None:
+
+    @app.middleware("http")
+    async def normalize_mcp_mount_path(request: Request, call_next):
+        """Ensures `/mcp` routes directly to the Streamable HTTP mount without a 307 redirect."""
+        if request.scope.get("path") == "/mcp":
+            request.scope["path"] = "/mcp/"
+            if request.scope.get("raw_path") == b"/mcp":
+                request.scope["raw_path"] = b"/mcp/"
+        return await call_next(request)
+
+    app.mount("/mcp", mcp_http_mount)
 
 
 @app.exception_handler(Exception)
@@ -111,7 +136,9 @@ def health_check():
         "gpu_available": len(gpus) > 0,
         "gpu_devices": [g.name for g in gpus],
         "storage_writable": os.access(str(STORAGE_DIR), os.W_OK),
-        "data_dir": str(DATA_DIR)
+        "data_dir": str(DATA_DIR),
+        "mcp_enabled": MCP_ENABLED,
+        "mcp_endpoint": "/mcp" if MCP_ENABLED else None,
     }
 
 
