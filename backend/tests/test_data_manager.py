@@ -926,7 +926,8 @@ def test_comma_decimal_does_not_corrupt_nan_values(tmp_path):
 
 def test_upload_sanitizes_filename_and_enforces_max_size(tmp_path, monkeypatch):
     """
-    Verifies /api/data/upload sanitizes path traversal filenames and enforces MAX_UPLOAD_SIZE.
+    Verifies /api/data/upload sanitizes path traversal filenames, allows unlimited size when MAX_UPLOAD_SIZE==0,
+    and still enforces an explicit positive MAX_UPLOAD_SIZE.
     """
     from fastapi.testclient import TestClient
     from app.main import app
@@ -934,7 +935,10 @@ def test_upload_sanitizes_filename_and_enforces_max_size(tmp_path, monkeypatch):
 
     client = TestClient(app)
 
-    # 1. Path traversal filename gets sanitized to basename
+    # 0. Default MAX_UPLOAD_SIZE is unlimited (0)
+    assert data_api.MAX_UPLOAD_SIZE == 0
+
+    # 1. Path traversal filename gets sanitized to basename (and succeeds when MAX_UPLOAD_SIZE == 0)
     res = client.post(
         "/api/data/upload",
         data={"project_id": "test-proj-upload"},
@@ -945,7 +949,7 @@ def test_upload_sanitizes_filename_and_enforces_max_size(tmp_path, monkeypatch):
     assert body["filename"] == "signals.csv"
     assert Path(body["temp_path"]).name == "signals.csv"
 
-    # 2. Enforce MAX_UPLOAD_SIZE
+    # 2. Explicit positive MAX_UPLOAD_SIZE is still enforced
     monkeypatch.setattr(data_api, "MAX_UPLOAD_SIZE", 10)
     res_big = client.post(
         "/api/data/upload",
