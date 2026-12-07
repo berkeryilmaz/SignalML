@@ -43,7 +43,7 @@ async def upload_file(
     """
     Uploads a data file or ZIP archive.
     If ZIP, extracts safely with zip-slip and zip-bomb protection.
-    Enforces filename sanitization and MAX_UPLOAD_SIZE limit.
+    Enforces filename sanitization and optional MAX_UPLOAD_SIZE limit (when > 0).
     """
     safe_project_id = Path(project_id).name
     if not safe_project_id or safe_project_id in (".", ".."):
@@ -62,7 +62,7 @@ async def upload_file(
     except SecurityError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    # Stream uploaded file with MAX_UPLOAD_SIZE enforcement
+    # Stream uploaded file with optional MAX_UPLOAD_SIZE enforcement (0 = unlimited)
     total_bytes = 0
     chunk_size = 1024 * 1024
     try:
@@ -72,7 +72,7 @@ async def upload_file(
                 if not chunk:
                     break
                 total_bytes += len(chunk)
-                if total_bytes > MAX_UPLOAD_SIZE:
+                if MAX_UPLOAD_SIZE and MAX_UPLOAD_SIZE > 0 and total_bytes > MAX_UPLOAD_SIZE:
                     raise HTTPException(
                         status_code=413,
                         detail=f"File exceeds maximum upload size of {MAX_UPLOAD_SIZE // (1024 * 1024)} MB"

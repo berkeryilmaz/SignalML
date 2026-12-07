@@ -36,8 +36,9 @@ for directory in [
 ]:
     directory.mkdir(parents=True, exist_ok=True)
 
-# Limits & Security
-MAX_UPLOAD_SIZE = int(os.getenv("MAX_UPLOAD_SIZE", 150 * 1024 * 1024))  # 150 MB
+# Limits & Security (0 or unset = unlimited upload size)
+_raw_max_upload = os.getenv("MAX_UPLOAD_SIZE", "0").strip()
+MAX_UPLOAD_SIZE = int(_raw_max_upload) if _raw_max_upload else 0
 ALLOWED_DATA_EXTENSIONS = {".csv", ".txt", ".tsv", ".json", ".jsonl", ".npy", ".npz", ".bin"}
 ALLOWED_ARCHIVE_EXTENSIONS = {".zip"}
 

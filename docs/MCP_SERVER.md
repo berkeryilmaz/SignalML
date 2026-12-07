@@ -1,0 +1,127 @@
+# SignalML MCP Server
+
+SignalML includes an in-process **Model Context Protocol (MCP)** server built on the official Python MCP SDK (`mcp.server.fastmcp.FastMCP`). It exposes SignalML's full backend—projects, dataset ingestion & schema inspection, 1D signal processing pipelines, Keras Functional API model building & custom layers, training & batch prediction, intermediate feature extraction, clustering & 2D/3D dimensionality reduction, cluster pivot analysis, visual workflow DAGs, and exports—directly to MCP-compatible AI assistants and developer tools.
+
+---
+
+## Transports
+
+SignalML supports both standard MCP transports out of the box:
+
+1. **Streamable HTTP (`/mcp`) — mounted on FastAPI**
+   - Enabled automatically when running SignalML (`./run.sh`, `uvicorn app.main:app`, or Docker Compose).
+   - Available at `http://localhost:8080/mcp` (and `http://localhost:8080/mcp/` without redirects).
+   - Verified in `/health` and `/api/health` via `"mcp_enabled": true, "mcp_endpoint": "/mcp"`.
+2. **Standalone `stdio` — local CLI / IDE clients**
+   - Uses `./run_mcp.sh` or `PYTHONPATH=backend python3 -m app.mcp --transport stdio`.
+   - Isolates OS file descriptor `1` (`stdout`) exclusively for MCP JSON-RPC frames and routes TensorFlow/Python logs to `stderr`, preventing stdout corruption.
+3. **Standalone Streamable HTTP (optional)**
+   - Run `PYTHONPATH=backend python3 -m app.mcp --transport streamable-http --host 0.0.0.0 --port 8081`.
+
+---
+
+## Environment Variables & CLI Flags
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SIGNALML_MCP_ENABLED` | `true` | Enables/disables mounting `/mcp` inside FastAPI (`app.main`). |
+| `SIGNALML_MCP_READ_ONLY` | `false` | When `true`/`1`, skips registration of mutating & destructive tools (and blocks IDEC `epochs > 0` fine-tuning). |
+| `SIGNALML_MCP_TRANSPORT` | `stdio` | Default transport for `python -m app.mcp` (`stdio` or `streamable-http`). |
+| `SIGNALML_MCP_HOST` | `0.0.0.0` | Host binding for standalone `streamable-http` mode. |
+| `SIGNALML_MCP_PORT` | `8081` | Port for standalone `streamable-http` mode. |
+| `SIGNALML_MCP_ALLOWED_HOSTS` | *(unset)* | Optional comma-separated Host header allowlist enabling DNS rebinding protection. |
+| `SIGNALML_MCP_ALLOWED_ORIGINS` | *(unset)* | Optional comma-separated Origin header allowlist when `SIGNALML_MCP_ALLOWED_HOSTS` is set. |
+| `SIGNALML_STORAGE_DIR` | `./storage` | Storage root for SQLite DB, `.npz` datasets, `.keras` models, features, clusters, and exports. |
+| `SIGNALML_DATA_DIR` | `./data` | Mounted raw dataset directory accessible to `scan_data_mount` and `register_dataset`. |
+
+CLI flags for `python -m app.mcp` (and `./run_mcp.sh`):
+- `--transport {stdio,streamable-http}`
+- `--host <host>`
+- `--port <port>`
+- `--read-only`
+
+---
+
+## Client Configuration Examples
+
+### Claude Desktop / Cursor / Antigravity CLI (`stdio`)
+
+```json
+{
+  "mcpServers": {
+    "signalml": {
+      "command": "/workspace/SignalML/run_mcp.sh",
+      "args": ["--transport", "stdio"],
+      "env": {
+        "SIGNALML_STORAGE_DIR": "/workspace/SignalML/storage",
+        "SIGNALML_DATA_DIR": "/workspace/SignalML/data"
+      }
+    }
+  }
+}
+```
+
+For read-only exploration mode, add `"--read-only"` to `"args"` or set `"SIGNALML_MCP_READ_ONLY": "true"`.
+
+### Streamable HTTP (Docker or Running FastAPI Server)
+
+Connect any Streamable HTTP MCP client to:
+- `http://localhost:8080/mcp`
+
+```json
+{
+  "mcpServers": {
+    "signalml-http": {
+      "url": "http://localhost:8080/mcp"
+    }
+  }
+}
+```
+
+---
+
+## Capabilities Reference
+
+### Tools
+
+- **System, Projects & Exports**
+  - `get_system_health`, `list_projects`, `create_project`, `get_project`, `update_project`, `duplicate_project`, `delete_project`
+  - `list_exports`, `get_model_export_info`, `delete_export_file`
+- **Data Manager**
+  - `scan_data_mount`, `analyze_raw_file`, `preview_raw_file`, `register_dataset`, `list_datasets`, `get_dataset_preview`, `get_dataset_io_schema`, `get_dataset_sample_ids`, `get_dataset_extra_columns`, `update_dataset`, `split_dataset_columns`, `delete_dataset_column_split`, `update_dataset_extra_column_role`, `export_dataset_csv`, `delete_dataset`
+- **Signal Processing**
+  - `list_signal_pipeline_operations`, `get_signal_waveforms`, `preview_signal_pipeline`, `apply_signal_pipeline`, `analyze_group_waveforms`, `export_signal_dataset`
+- **Neural Network Builder & IDEC**
+  - `validate_model_graph`, `build_model`, `list_models`, `get_model`, `update_model`, `freeze_model_layers`, `import_model_from_file`, `export_model_python`, `delete_model`
+  - `get_custom_layer_template`, `list_custom_layers`, `create_custom_layer`, `update_custom_layer`, `delete_custom_layer`
+  - `get_idec_probabilities`, `export_idec_probabilities_csv`
+- **Training & Prediction**
+  - `start_training`, `get_training_status`, `cancel_training`, `get_training_history`, `delete_training_run`, `run_batch_predictions`
+- **Feature Extraction**
+  - `get_model_layers`, `extract_features`, `list_features`, `rename_feature_set`, `save_features_as_dataset`, `export_features_csv`, `delete_feature_set`
+- **Clustering & Cluster Analysis / Pivot**
+  - `run_clustering`, `reproject_clustering`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_clustering_csv`, `delete_clustering`
+  - `list_analysis_clusterings`, `get_clustering_analysis_schema`, `get_clustering_analysis_rows`, `compute_clustering_pivot`
+- **Visual Workflow Engine**
+  - `get_workflow_node_catalog`, `validate_workflow_graph`, `save_workflow`, `execute_workflow`, `list_workflows`, `get_workflow`, `delete_workflow`
+
+### Resources (`application/json`)
+
+- `signalml://health`
+- `signalml://projects`
+- `signalml://projects/{project_id}`
+- `signalml://datasets/{dataset_id}/schema`
+- `signalml://datasets/{dataset_id}/preview`
+- `signalml://models/{model_id}`
+- `signalml://models/{model_id}/layers`
+- `signalml://clusterings/{clustering_id}/schema`
+- `signalml://workflows/catalog`
+- `signalml://signals/operations`
+
+### Prompts
+
+- `explore_and_register_dataset`
+- `signal_preprocessing_workflow`
+- `design_and_train_model`
+- `deep_clustering_analysis`
+- `build_and_run_workflow`
