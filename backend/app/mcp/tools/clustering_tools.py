@@ -20,7 +20,12 @@ from app.mcp.helpers import (
     save_export_artifact,
     unwrap_response_data,
 )
-from app.schemas.clustering import ClusteringReprojectRequest, ClusteringRequest
+from app.schemas.clustering import (
+    ClusteringReprojectRequest,
+    ClusteringRequest,
+    MergeSubClustersRequest,
+    SubClusteringRequest,
+)
 from app.services.analysis_service import AnalysisService
 from app.services.clustering_service import ClusteringService
 
@@ -163,6 +168,137 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
 
         return await run_sync(_run)
 
+    async def run_subclustering(
+        clustering_id: str,
+        parent_clusters: List[int],
+        split_mode: str = "pooled",
+        feature_space: str = "auto",
+        override_source_type: Optional[str] = None,
+        override_source_id: Optional[str] = None,
+        auto_merge: bool = False,
+        name: Optional[str] = None,
+        algorithm: str = "kmeans",
+        n_clusters: int = 3,
+        init: str = "k-means++",
+        n_init: int = 10,
+        eps: float = 0.5,
+        min_samples: Optional[int] = 5,
+        metric: str = "euclidean",
+        min_cluster_size: int = 5,
+        cluster_selection_epsilon: float = 0.0,
+        cluster_selection_method: str = "eom",
+        max_eps: Optional[float] = None,
+        xi: float = 0.05,
+        model_id: Optional[str] = None,
+        epochs: int = 15,
+        pretrain_epochs: int = 5,
+        gamma: float = 0.1,
+        update_interval: int = 1,
+        standardize: bool = True,
+        random_state: int = 42,
+        compute_pca: bool = True,
+        reduction_method: str = "pca",
+        tsne_perplexity: float = 30.0,
+        tsne_max_iter: int = 500,
+        umap_n_neighbors: int = 15,
+        umap_min_dist: float = 0.1,
+        reduction_metric: str = "euclidean",
+        include_ground_truth: bool = True,
+        exclude_noise_silhouette: bool = True,
+        include_points: bool = False,
+        max_points_preview: int = 100,
+    ) -> Dict[str, Any]:
+        """Splits one or more clusters from an existing clustering run into sub-clusters (supports pooled/separate modes, recursive depth, feature-space switching, and optional auto_merge)."""
+
+        def _run() -> Dict[str, Any]:
+            req = SubClusteringRequest(
+                parent_clusters=parent_clusters,
+                split_mode=split_mode,
+                feature_space=feature_space,
+                override_source_type=override_source_type,
+                override_source_id=override_source_id,
+                auto_merge=auto_merge,
+                name=name,
+                algorithm=algorithm,
+                n_clusters=n_clusters,
+                init=init,
+                n_init=n_init,
+                eps=eps,
+                min_samples=min_samples,
+                metric=metric,
+                min_cluster_size=min_cluster_size,
+                cluster_selection_epsilon=cluster_selection_epsilon,
+                cluster_selection_method=cluster_selection_method,
+                max_eps=max_eps,
+                xi=xi,
+                model_id=model_id,
+                epochs=epochs,
+                pretrain_epochs=pretrain_epochs,
+                gamma=gamma,
+                update_interval=update_interval,
+                standardize=standardize,
+                random_state=random_state,
+                compute_pca=compute_pca,
+                reduction_method=reduction_method,
+                tsne_perplexity=tsne_perplexity,
+                tsne_max_iter=tsne_max_iter,
+                umap_n_neighbors=umap_n_neighbors,
+                umap_min_dist=umap_min_dist,
+                reduction_metric=reduction_metric,
+                include_ground_truth=include_ground_truth,
+                exclude_noise_silhouette=exclude_noise_silhouette,
+            )
+            data = unwrap_response_data(api_clustering.run_subclustering(clustering_id, req))
+            trimmed = _trim_clustering_payload(data, include_points=include_points, max_points_preview=max_points_preview)
+            if isinstance(trimmed.get("merged_run"), dict):
+                trimmed["merged_run"] = _trim_clustering_payload(
+                    trimmed["merged_run"],
+                    include_points=include_points,
+                    max_points_preview=max_points_preview,
+                )
+            return trimmed
+
+        return await run_sync(_run)
+
+    async def get_clustering_tree(clustering_id: str) -> Dict[str, Any]:
+        """Returns the parent/child sub-clustering hierarchy tree, ancestor breadcrumbs, and merged runs."""
+        return await run_sync(lambda: unwrap_response_data(api_clustering.get_clustering_tree(clustering_id)))
+
+    async def merge_subclusters(
+        clustering_id: str,
+        child_clustering_ids: Optional[List[str]] = None,
+        recompute_projection: bool = False,
+        reduction_method: Optional[str] = None,
+        tsne_perplexity: float = 30.0,
+        tsne_max_iter: int = 500,
+        umap_n_neighbors: int = 15,
+        umap_min_dist: float = 0.1,
+        reduction_metric: str = "euclidean",
+        random_state: Optional[int] = None,
+        name: Optional[str] = None,
+        include_points: bool = False,
+        max_points_preview: int = 100,
+    ) -> Dict[str, Any]:
+        """Merges child/descendant sub-clustering runs back into a full-dataset hierarchical clustering run."""
+
+        def _run() -> Dict[str, Any]:
+            req = MergeSubClustersRequest(
+                child_clustering_ids=child_clustering_ids,
+                recompute_projection=recompute_projection,
+                reduction_method=reduction_method,
+                tsne_perplexity=tsne_perplexity,
+                tsne_max_iter=tsne_max_iter,
+                umap_n_neighbors=umap_n_neighbors,
+                umap_min_dist=umap_min_dist,
+                reduction_metric=reduction_metric,
+                random_state=random_state,
+                name=name,
+            )
+            data = unwrap_response_data(api_clustering.merge_subclusters(clustering_id, req))
+            return _trim_clustering_payload(data, include_points=include_points, max_points_preview=max_points_preview)
+
+        return await run_sync(_run)
+
     async def list_clusterings(project_id: str) -> List[Dict[str, Any]]:
         """Lists saved clustering runs for a project."""
         return await run_sync(lambda: unwrap_response_data(api_clustering.list_clusterings(project_id)))
@@ -277,6 +413,9 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
         )
 
     register_tool(mcp, run_clustering, annotations=CREATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, run_subclustering, annotations=CREATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, get_clustering_tree, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
+    register_tool(mcp, merge_subclusters, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, reproject_clustering, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, list_clusterings, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_clustering_detail, annotations=READ_ONLY_ANNOTATIONS, mutating=False)

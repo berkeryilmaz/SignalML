@@ -5,7 +5,12 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from app.core.config import CLUSTERS_DIR, resolve_storage_path
 from app.core.responses import SafeJSONResponse, sanitize_for_json
 from app.services.clustering_service import ClusteringService
-from app.schemas.clustering import ClusteringRequest, ClusteringReprojectRequest
+from app.schemas.clustering import (
+    ClusteringRequest,
+    ClusteringReprojectRequest,
+    SubClusteringRequest,
+    MergeSubClustersRequest,
+)
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
 
@@ -210,6 +215,140 @@ def run_clustering(payload: ClusteringRequest):
         raise HTTPException(status_code=400, detail=f"Clustering execution failed: {str(e)}")
 
 
+@router.post("/{clustering_id}/subcluster", response_class=SafeJSONResponse)
+def run_subclustering(clustering_id: str, payload: SubClusteringRequest):
+    """
+    Splits one or more clusters from an existing clustering run into sub-clusters.
+    Supports single-cluster, pooled multi-cluster, separate batch-split, recursive depth,
+    feature-space switching, and optional automatic full-dataset merging.
+    """
+    try:
+        result = ClusteringService.run_subclustering(
+            parent_clustering_id=clustering_id,
+            parent_clusters=payload.parent_clusters,
+            split_mode=payload.split_mode,
+            feature_space=payload.feature_space,
+            override_source_type=payload.override_source_type,
+            override_source_id=payload.override_source_id,
+            auto_merge=payload.auto_merge,
+            name=payload.name,
+            algorithm=payload.algorithm,
+            n_clusters=payload.n_clusters,
+            init=payload.init,
+            n_init=payload.n_init,
+            eps=payload.eps,
+            min_samples=payload.min_samples,
+            metric=payload.metric,
+            min_cluster_size=payload.min_cluster_size,
+            cluster_selection_epsilon=payload.cluster_selection_epsilon,
+            cluster_selection_method=payload.cluster_selection_method,
+            max_eps=payload.max_eps,
+            xi=payload.xi,
+            standardize=payload.standardize,
+            random_state=payload.random_state,
+            compute_pca=payload.compute_pca,
+            reduction_method=payload.reduction_method,
+            tsne_perplexity=payload.tsne_perplexity,
+            tsne_max_iter=payload.tsne_max_iter,
+            umap_n_neighbors=payload.umap_n_neighbors,
+            umap_min_dist=payload.umap_min_dist,
+            reduction_metric=payload.reduction_metric,
+            include_ground_truth=payload.include_ground_truth,
+            exclude_noise_silhouette=payload.exclude_noise_silhouette,
+            model_id=payload.model_id,
+            epochs=payload.epochs,
+            pretrain_epochs=payload.pretrain_epochs,
+            gamma=payload.gamma,
+            update_interval=payload.update_interval,
+        )
+        with get_db_connection() as conn:
+            meta = _resolve_clustering_source_metadata(
+                conn=conn,
+                source_type=result.get("source_type"),
+                source_id=result.get("source_id"),
+                metrics=result.get("metrics"),
+                project_id=result.get("project_id"),
+                clustering_id=result.get("clustering_id"),
+                existing_num_samples=result.get("num_samples"),
+            )
+        result["dataset_id"] = meta["dataset_id"]
+        result["dataset_name"] = meta["dataset_name"]
+        result["source_name"] = meta["source_name"]
+        result["num_samples"] = meta["num_samples"]
+        return result
+    except HTTPException:
+        raise
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Sub-clustering execution failed: {str(e)}")
+
+
+@router.get("/{clustering_id}/tree", response_class=SafeJSONResponse)
+def get_clustering_tree(clustering_id: str):
+    """Returns the parent/child sub-clustering hierarchy tree, ancestor breadcrumbs, and merged runs."""
+    try:
+        return ClusteringService.get_clustering_tree(clustering_id)
+    except HTTPException:
+        raise
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{clustering_id}/merge_subclusters", response_class=SafeJSONResponse)
+def merge_subclusters(clustering_id: str, payload: MergeSubClustersRequest):
+    """
+    Merges selected (or latest non-overlapping) child/descendant sub-clustering runs back into
+    this clustering run's full sample set, creating a persistent hierarchical merged clustering run.
+    """
+    try:
+        result = ClusteringService.merge_subclusters(
+            base_clustering_id=clustering_id,
+            child_clustering_ids=payload.child_clustering_ids,
+            recompute_projection=payload.recompute_projection,
+            reduction_method=payload.reduction_method,
+            tsne_perplexity=payload.tsne_perplexity,
+            tsne_max_iter=payload.tsne_max_iter,
+            umap_n_neighbors=payload.umap_n_neighbors,
+            umap_min_dist=payload.umap_min_dist,
+            reduction_metric=payload.reduction_metric,
+            random_state=payload.random_state,
+            name=payload.name,
+        )
+        with get_db_connection() as conn:
+            meta = _resolve_clustering_source_metadata(
+                conn=conn,
+                source_type=result.get("source_type"),
+                source_id=result.get("source_id"),
+                metrics=result.get("metrics"),
+                project_id=result.get("project_id"),
+                clustering_id=result.get("clustering_id"),
+                existing_num_samples=result.get("num_samples"),
+            )
+        result["dataset_id"] = meta["dataset_id"]
+        result["dataset_name"] = meta["dataset_name"]
+        result["source_name"] = meta["source_name"]
+        result["num_samples"] = meta["num_samples"]
+        return result
+    except HTTPException:
+        raise
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Merging sub-clusters failed: {str(e)}")
+
+
 @router.post("/{clustering_id}/reproject", response_class=SafeJSONResponse)
 def reproject_clustering(clustering_id: str, payload: ClusteringReprojectRequest):
     """
@@ -324,9 +463,20 @@ def list_clusterings(project_id: str):
     """Lists saved clustering runs for a project."""
     with get_db_connection() as conn:
         rows = conn.execute("SELECT * FROM clusterings WHERE project_id = ? ORDER BY created_at DESC", (project_id,)).fetchall()
+        row_dicts = [dict(r) for r in rows]
+
+        children_count_map: Dict[str, int] = {}
+        subcluster_children_count_map: Dict[str, int] = {}
+        for rd in row_dicts:
+            pid = rd.get("parent_clustering_id")
+            if pid:
+                pid_s = str(pid)
+                children_count_map[pid_s] = children_count_map.get(pid_s, 0) + 1
+                if str(rd.get("run_kind") or "standard").lower() == "subcluster":
+                    subcluster_children_count_map[pid_s] = subcluster_children_count_map.get(pid_s, 0) + 1
+
         out = []
-        for r in rows:
-            d = dict(r)
+        for d in row_dicts:
             try:
                 d["params"] = sanitize_for_json(json.loads(d.get("params_json", "{}")))
             except Exception:
@@ -350,6 +500,25 @@ def list_clusterings(project_id: str):
             d["source_name"] = meta["source_name"]
             d["num_samples"] = meta["num_samples"]
             d["available_extra_columns"] = DataManager.get_available_extra_columns(ds_id) if ds_id else []
+
+            lin_meta = ClusteringService._parse_lineage_metadata(d, None, d["params"])
+            if lin_meta["run_kind"] != "standard":
+                try:
+                    npz_path = ClusteringService._extract_npz_path(d, str(d["id"]))
+                    with np.load(str(npz_path), allow_pickle=False) as npz:
+                        lin_meta = ClusteringService._parse_lineage_metadata(d, npz, d["params"])
+                except Exception:
+                    pass
+            cid_str = str(d["id"])
+            d["run_kind"] = lin_meta["run_kind"]
+            d["parent_clustering_id"] = lin_meta["parent_clustering_id"]
+            d["root_clustering_id"] = lin_meta["root_clustering_id"]
+            d["parent_clusters"] = lin_meta["parent_clusters"]
+            d["hierarchy_depth"] = lin_meta["hierarchy_depth"]
+            d["label_prefix"] = lin_meta["label_prefix"]
+            d["cluster_label_map"] = lin_meta["cluster_label_map"]
+            d["children_count"] = children_count_map.get(cid_str, 0)
+            d["subcluster_children_count"] = subcluster_children_count_map.get(cid_str, 0)
             out.append(d)
         return out
 

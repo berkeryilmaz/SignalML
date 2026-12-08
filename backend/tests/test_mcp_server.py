@@ -91,8 +91,8 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 78
-        assert len(full_names) == 78
+        assert len(full_tools) == 81
+        assert len(full_names) == 81
         for t in full_tools:
             assert t.description and t.description.strip()
             assert t.annotations is not None
@@ -122,10 +122,13 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
             "delete_model",
             "start_training",
             "run_clustering",
+            "run_subclustering",
+            "merge_subclusters",
             "execute_workflow",
             "delete_export_file",
         ):
             assert forbidden not in ro_names
+        assert "get_clustering_tree" in ro_names
 
     anyio.run(_run)
 
@@ -471,6 +474,49 @@ def test_mcp_end_to_end_pipeline():
         )
         assert pivot["grand_total"]["count"] == 24
 
+        # 7b. Sub-Clustering, Tree Inspection, & Full-Dataset Merge via MCP
+        sub_target = max(
+            ((int(k), int(v)) for k, v in clust["cluster_distribution"].items()),
+            key=lambda kv: kv[1],
+        )[0]
+        sub_res = await _call_tool(
+            mcp,
+            "run_subclustering",
+            {
+                "clustering_id": clust_id,
+                "parent_clusters": [sub_target],
+                "algorithm": "kmeans",
+                "n_clusters": 2,
+                "include_points": False,
+            },
+        )
+        sub_id = sub_res["clustering_id"]
+        assert sub_res["run_kind"] == "subcluster"
+        assert sub_res["parent_clustering_id"] == clust_id
+        assert sub_res["hierarchy_depth"] == 1
+        assert sub_res["points_omitted"] is True
+
+        tree = await _call_tool(mcp, "get_clustering_tree", {"clustering_id": sub_id})
+        assert tree["root_id"] == clust_id
+        assert len(tree["ancestors"]) == 2
+        assert any(ch["id"] == sub_id for ch in tree["tree"]["children"])
+
+        merged_res = await _call_tool(
+            mcp,
+            "merge_subclusters",
+            {"clustering_id": clust_id, "child_clustering_ids": [sub_id], "include_points": False},
+        )
+        merged_id = merged_res["clustering_id"]
+        assert merged_res["run_kind"] == "merged"
+        assert merged_res["num_samples"] == 24
+
+        merged_pivot = await _call_tool(
+            mcp,
+            "compute_clustering_pivot",
+            {"clustering_id": merged_id, "row_cols": ["cluster_path"], "agg": "count"},
+        )
+        assert merged_pivot["grand_total"]["count"] == 24
+
         # 8. Visual Workflows
         catalog = await _call_tool(mcp, "get_workflow_node_catalog")
         assert len(catalog) > 0
@@ -547,6 +593,8 @@ def test_mcp_end_to_end_pipeline():
             await _call_tool(mcp, "delete_export_file", {"filename": fname})
 
         await _call_tool(mcp, "delete_workflow", {"workflow_id": wf_id})
+        await _call_tool(mcp, "delete_clustering", {"clustering_id": merged_id})
+        await _call_tool(mcp, "delete_clustering", {"clustering_id": sub_id})
         await _call_tool(mcp, "delete_clustering", {"clustering_id": clust_id})
         await _call_tool(mcp, "delete_feature_set", {"feature_id": feat_id})
         await _call_tool(mcp, "delete_training_run", {"run_id": job_id})
@@ -660,7 +708,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 78
+                assert len(tools_res.tools) == 81
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True
