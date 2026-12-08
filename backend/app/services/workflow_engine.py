@@ -79,6 +79,7 @@ class WorkflowEngine:
         # Runtime storage: node_id -> dict of slot_idx -> output_value
         runtime_outputs: Dict[str, Dict[int, Any]] = {}
         runtime_meta: Dict[str, Dict[str, Any]] = {}
+        runtime_slot_meta: Dict[Tuple[str, int], Dict[str, Any]] = {}
         node_status: Dict[str, Dict[str, Any]] = {}
 
         total_start = time.time()
@@ -114,7 +115,9 @@ class WorkflowEngine:
                     key = (nid, slot_idx)
                     if key not in link_map:
                         return {}
-                    src_id, _ = link_map[key]
+                    src_id, src_slot = link_map[key]
+                    if (src_id, src_slot) in runtime_slot_meta:
+                        return dict(runtime_slot_meta[(src_id, src_slot)])
                     return dict(runtime_meta.get(src_id) or {})
 
                 def propagate_signal_meta(src_meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -168,6 +171,88 @@ class WorkflowEngine:
                         "labels": labels,
                     }
                     status_entry["preview"] = f"Signals: {tuple(data.shape)}, Labels: {'Yes' if labels is not None else 'None'}"
+
+                # 2b. Train / Test Split Node
+                elif ntype in ("train_test_split", "TrainTestSplit"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Train / Test Split node requires input signals on slot 0.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    if signals.ndim == 1:
+                        signals = signals.reshape(-1, 1)
+                    n_total = int(signals.shape[0])
+                    if n_total < 2:
+                        raise ValueError("Train / Test Split requires at least 2 samples.")
+
+                    raw_labels = get_input(1)
+                    if raw_labels is None:
+                        raw_labels = src_meta.get("labels")
+                    labels_arr = model_ops.coerce_labels(raw_labels, expected=n_total)
+
+                    test_size = min(max(model_ops.to_float(props.get("test_size"), 0.2), 0.05), 0.8)
+                    raw_seed = props.get("seed", props.get("random_state", 42))
+                    seed_val = None if (raw_seed is None or raw_seed == "") else model_ops.to_int(raw_seed, 42)
+                    shuffle_val = model_ops.to_bool(props.get("shuffle"), True)
+                    stratify_val = model_ops.to_bool(props.get("stratify"), False)
+
+                    from app.services.split_utils import compute_train_val_test_split
+                    train_idx, _, test_idx, split_info = compute_train_val_test_split(
+                        n_samples=n_total,
+                        val_split=0.0,
+                        test_split=test_size,
+                        shuffle=shuffle_val,
+                        seed=seed_val,
+                        stratify=stratify_val,
+                        labels=labels_arr if stratify_val else None,
+                    )
+                    if test_idx is None or len(test_idx) == 0:
+                        raise ValueError("Train / Test Split produced an empty test set; increase sample count or test_size.")
+
+                    train_signals = signals[train_idx]
+                    test_signals = signals[test_idx]
+                    train_labels = labels_arr[train_idx] if labels_arr is not None else None
+                    test_labels = labels_arr[test_idx] if labels_arr is not None else None
+
+                    src_sids = src_meta.get("sample_ids")
+                    if isinstance(src_sids, list) and len(src_sids) >= n_total:
+                        train_sids = [src_sids[int(i)] for i in train_idx]
+                        test_sids = [src_sids[int(i)] for i in test_idx]
+                    else:
+                        train_sids = [str(int(i)) for i in train_idx]
+                        test_sids = [str(int(i)) for i in test_idx]
+
+                    runtime_outputs[nid][0] = train_signals
+                    runtime_outputs[nid][1] = train_labels
+                    runtime_outputs[nid][2] = test_signals
+                    runtime_outputs[nid][3] = test_labels
+
+                    train_meta = {
+                        "source_dataset_id": src_meta.get("source_dataset_id"),
+                        "labels": train_labels,
+                        "sample_ids": train_sids,
+                        "split_role": "train",
+                    }
+                    test_meta = {
+                        "source_dataset_id": src_meta.get("source_dataset_id"),
+                        "labels": test_labels,
+                        "sample_ids": test_sids,
+                        "split_role": "test",
+                    }
+                    runtime_meta[nid] = train_meta
+                    runtime_slot_meta[(nid, 0)] = train_meta
+                    runtime_slot_meta[(nid, 1)] = train_meta
+                    runtime_slot_meta[(nid, 2)] = test_meta
+                    runtime_slot_meta[(nid, 3)] = test_meta
+
+                    status_entry["metrics"] = sanitize_for_json({
+                        **split_info,
+                        "train_shape": list(train_signals.shape),
+                        "test_shape": list(test_signals.shape),
+                    })
+                    status_entry["preview"] = (
+                        f"Split {n_total} -> Train {len(train_idx)} / Test {len(test_idx)} "
+                        f"(seed={split_info['seed']})"
+                    )
 
                 # 3. Fixed Length / Signal Pad / Truncate / Preprocessing
                 elif ntype in ("fixed_length", "to_fixed_length"):

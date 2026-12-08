@@ -1,5 +1,5 @@
 from typing import Optional, List, Dict, Any, Union
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class DatasetCreateConfig(BaseModel):
@@ -43,6 +43,26 @@ class ExtraColumnRoleUpdate(BaseModel):
     role: str = Field(..., min_length=1)  # export_only | ignore
     offset: int = Field(default=0, ge=0)
     max_rows: int = Field(default=10, ge=1, le=200)
+
+
+class DatasetSplitRequest(BaseModel):
+    test_size: float = Field(default=0.2, ge=0.0, le=0.9)
+    val_size: float = Field(default=0.0, ge=0.0, le=0.9)
+    seed: Optional[int] = Field(default=42, ge=0)
+    shuffle: bool = Field(default=True)
+    stratify: bool = Field(default=False)
+    name_prefix: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_ratios(self) -> "DatasetSplitRequest":
+        total_holdout = self.test_size + self.val_size
+        if total_holdout <= 0.0:
+            raise ValueError("At least one of test_size or val_size must be greater than 0.0.")
+        if total_holdout >= 1.0:
+            raise ValueError(
+                f"test_size ({self.test_size}) + val_size ({self.val_size}) must be less than 1.0."
+            )
+        return self
 
 
 class SequenceGroupSuggestion(BaseModel):

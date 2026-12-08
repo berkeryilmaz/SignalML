@@ -140,6 +140,19 @@ class WorkflowEditor {
             { delimiter: ",", has_header: false },
             "Data & I/O"
         );
+        registerWfNode(
+            "train_test_split",
+            "Train / Test Split",
+            [{ name: "signals", type: "Signal" }, { name: "labels", type: "Label Array" }],
+            [
+                { name: "train_signals", type: "Signal" },
+                { name: "train_labels", type: "Label Array" },
+                { name: "test_signals", type: "Signal" },
+                { name: "test_labels", type: "Label Array" }
+            ],
+            { test_size: 0.2, random_state: 42, shuffle: true, stratify: false },
+            "Data & I/O"
+        );
 
         // 2. Preprocessing
         registerWfNode("fixed_length", "To Fixed Length", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { target_length: 512, pad_mode: "constant", truncate_pos: "end" }, "Signal Preprocessing");
@@ -176,6 +189,10 @@ class WorkflowEditor {
                 batch_size: 32,
                 learning_rate: 0.001,
                 validation_split: 0.2,
+                test_split: 0.0,
+                random_state: 42,
+                shuffle: true,
+                stratify: false,
                 latent_dim: 16,
                 optimizer: "adam"
             },

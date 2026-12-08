@@ -91,8 +91,9 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 78
-        assert len(full_names) == 78
+        assert len(full_tools) == 79
+        assert len(full_names) == 79
+        assert "split_dataset" in full_names
         for t in full_tools:
             assert t.description and t.description.strip()
             assert t.annotations is not None
@@ -117,6 +118,7 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
             "create_project",
             "delete_project",
             "register_dataset",
+            "split_dataset",
             "delete_dataset",
             "build_model",
             "delete_model",
@@ -660,7 +662,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 78
+                assert len(tools_res.tools) == 79
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True

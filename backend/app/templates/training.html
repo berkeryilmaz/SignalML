@@ -56,17 +56,52 @@
                 </div>
             </div>
             <div class="form-row">
-                <div class="form-group m-0">
+                <div class="form-group">
                     <label class="form-label">Val split</label>
                     <input type="number" id="train-val-split" class="form-control mono" value="0.2" step="0.05" min="0" max="0.5">
                 </div>
-                <div class="form-group m-0">
+                <div class="form-group">
+                    <label class="form-label">Test split</label>
+                    <input type="number" id="train-test-split" class="form-control mono" value="0.0" step="0.05" min="0" max="0.5">
+                </div>
+            </div>
+            <div class="tile p-2 mb-3" id="train-split-preview-box">
+                <div class="row-between text-xs mb-1">
+                    <span class="fw-600 text-secondary">Split Ratio</span>
+                    <span id="train-split-summary-text" class="mono text-primary">Train 80% · Val 20% · Test 0%</span>
+                </div>
+                <div id="train-split-bar" style="display:flex; height:6px; border-radius:4px; overflow:hidden; background:var(--surface-3, rgba(255,255,255,0.08));">
+                    <div id="train-split-bar-train" style="width:80%; background:#0090ff; transition:width 0.15s;"></div>
+                    <div id="train-split-bar-val" style="width:20%; background:#ffc53d; transition:width 0.15s;"></div>
+                    <div id="train-split-bar-test" style="width:0%; background:#30a46c; transition:width 0.15s;"></div>
+                </div>
+                <div id="train-split-warning" class="text-xs text-danger mt-1" hidden>Val + Test split must be less than 1.0.</div>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label class="form-label" for="train-seed">Random seed</label>
+                    <div class="row gap-1">
+                        <input type="number" id="train-seed" class="form-control mono" value="42" min="0" step="1" placeholder="Random (empty)">
+                        <button type="button" id="train-seed-random-btn" class="btn btn-secondary btn-sm btn-icon" title="Generate random seed" aria-label="Generate random seed">{{ icon('shuffle', 'icon-xs') }}</button>
+                    </div>
+                </div>
+                <div class="form-group">
                     <label class="form-label">Early stopping</label>
                     <select id="train-es" class="form-control">
                         <option value="true">Enabled (patience 5)</option>
                         <option value="false">Disabled</option>
                     </select>
                 </div>
+            </div>
+            <div class="row gap-4 text-xs">
+                <label class="check m-0">
+                    <input type="checkbox" id="train-shuffle" checked>
+                    <span>Shuffle samples</span>
+                </label>
+                <label class="check m-0" title="Preserve class proportions across Train/Val/Test splits (classification datasets)">
+                    <input type="checkbox" id="train-stratify">
+                    <span>Stratify split</span>
+                </label>
             </div>
 
             <!-- IDEC Deep Clustering Settings -->
@@ -189,8 +224,47 @@
     }
     window.toggleIdecParamsSection = toggleIdecParamsSection;
 
+    function updateTrainSplitPreview() {
+        const valEl = document.getElementById("train-val-split");
+        const testEl = document.getElementById("train-test-split");
+        const txtEl = document.getElementById("train-split-summary-text");
+        const warnEl = document.getElementById("train-split-warning");
+        const barTr = document.getElementById("train-split-bar-train");
+        const barVa = document.getElementById("train-split-bar-val");
+        const barTe = document.getElementById("train-split-bar-test");
+        if (!valEl || !testEl) return;
+
+        const valR = Math.max(0, Number(valEl.value) || 0);
+        const testR = Math.max(0, Number(testEl.value) || 0);
+        const invalid = (valR + testR) >= 1.0 || valR > 0.5 || testR > 0.5;
+        const trainR = Math.max(0, 1.0 - valR - testR);
+
+        if (txtEl) {
+            txtEl.textContent = `Train ${Math.round(trainR * 100)}% · Val ${Math.round(valR * 100)}% · Test ${Math.round(testR * 100)}%`;
+        }
+        if (warnEl) {
+            warnEl.hidden = !invalid;
+        }
+        if (barTr) barTr.style.width = `${Math.min(100, trainR * 100)}%`;
+        if (barVa) barVa.style.width = `${Math.min(100, valR * 100)}%`;
+        if (barTe) barTe.style.width = `${Math.min(100, testR * 100)}%`;
+    }
+    window.updateTrainSplitPreview = updateTrainSplitPreview;
+
     async function initTrainingView() {
         toggleIdecParamsSection();
+        updateTrainSplitPreview();
+        const valInput = document.getElementById("train-val-split");
+        const testInput = document.getElementById("train-test-split");
+        if (valInput) valInput.addEventListener("input", updateTrainSplitPreview);
+        if (testInput) testInput.addEventListener("input", updateTrainSplitPreview);
+        const randSeedBtn = document.getElementById("train-seed-random-btn");
+        if (randSeedBtn) {
+            randSeedBtn.addEventListener("click", () => {
+                const seedEl = document.getElementById("train-seed");
+                if (seedEl) seedEl.value = String(Math.floor(Math.random() * 100000));
+            });
+        }
         monitor = new TrainingMonitor("training-curves-chart");
 
         async function loadModelLayers(modelId) {
@@ -400,6 +474,25 @@
                 return null;
             }
 
+            const valSplit = Number(document.getElementById("train-val-split").value) || 0;
+            const testSplit = Number(document.getElementById("train-test-split")?.value) || 0;
+            if ((valSplit + testSplit) >= 1.0) {
+                SignalML.toast("Val split + Test split must be less than 1.0", "error");
+                return null;
+            }
+            const rawSeed = (document.getElementById("train-seed")?.value ?? "").trim();
+            let seedVal = null;
+            if (rawSeed !== "") {
+                const parsed = parseInt(rawSeed, 10);
+                if (!Number.isFinite(parsed) || parsed < 0) {
+                    SignalML.toast("Random seed must be a non-negative integer (or empty for random)", "error");
+                    return null;
+                }
+                seedVal = parsed;
+            }
+            const shuffleVal = document.getElementById("train-shuffle")?.checked ?? true;
+            const stratifyVal = document.getElementById("train-stratify")?.checked ?? false;
+
             const idecMode = document.getElementById("train-idec-mode")?.checked || false;
             const nClusters = parseInt(document.getElementById("train-idec-clusters")?.value || "5", 10);
             const gamma = parseFloat(document.getElementById("train-idec-gamma")?.value || "0.1");
@@ -413,7 +506,11 @@
                 batch_size: Number(document.getElementById("train-batch-size").value),
                 learning_rate: Number(document.getElementById("train-lr").value),
                 optimizer: document.getElementById("train-opt").value,
-                val_split: Number(document.getElementById("train-val-split").value),
+                val_split: valSplit,
+                test_split: testSplit,
+                seed: seedVal,
+                shuffle: shuffleVal,
+                stratify: stratifyVal,
                 early_stopping: document.getElementById("train-es").value === "true",
                 patience: 5,
                 resume: Boolean(isResume),

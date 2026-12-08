@@ -335,6 +335,76 @@
     </div>
 </div>
 
+<!-- Split Dataset (Train / Val / Test) Modal -->
+<div id="split-dataset-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="split-ds-modal-title">
+    <div class="modal modal-sm">
+        <div class="modal-header">
+            <h3 class="modal-title" id="split-ds-modal-title">
+                {{ icon('scissors') }}
+                <span>Split Dataset (Train / Val / Test)</span>
+            </h3>
+            <button type="button" class="btn btn-ghost btn-sm btn-icon modal-close" data-close-modal="split-dataset-modal" aria-label="Close modal">
+                {{ icon('x') }}
+            </button>
+        </div>
+        <div class="modal-body stack">
+            <div class="text-xs text-secondary">
+                Source: <strong id="split-ds-source-name" class="text-primary"></strong>
+                (<span id="split-ds-source-rows" class="mono">0</span> samples)
+            </div>
+            <div class="form-row">
+                <div class="form-group m-0">
+                    <label class="form-label" for="split-ds-test-size">Test ratio</label>
+                    <input type="number" id="split-ds-test-size" class="form-control mono" value="0.2" min="0" max="0.9" step="0.05">
+                </div>
+                <div class="form-group m-0">
+                    <label class="form-label" for="split-ds-val-size">Validation ratio</label>
+                    <input type="number" id="split-ds-val-size" class="form-control mono" value="0.0" min="0" max="0.9" step="0.05">
+                </div>
+            </div>
+            <div class="tile p-2">
+                <div class="row-between text-xs mb-1">
+                    <span class="fw-600 text-secondary">Preview</span>
+                    <span id="split-ds-preview-text" class="mono text-primary">Train 80% · Val 0% · Test 20%</span>
+                </div>
+                <div style="display:flex; height:6px; border-radius:4px; overflow:hidden; background:var(--surface-3, rgba(255,255,255,0.08));">
+                    <div id="split-ds-bar-train" style="width:80%; background:#0090ff; transition:width 0.15s;"></div>
+                    <div id="split-ds-bar-val" style="width:0%; background:#ffc53d; transition:width 0.15s;"></div>
+                    <div id="split-ds-bar-test" style="width:20%; background:#30a46c; transition:width 0.15s;"></div>
+                </div>
+                <div id="split-ds-warning" class="text-xs text-danger mt-1" hidden>Test + Val ratio must be &gt; 0 and &lt; 1.0.</div>
+            </div>
+            <div class="form-row">
+                <div class="form-group m-0">
+                    <label class="form-label" for="split-ds-seed">Random seed</label>
+                    <div class="row gap-1">
+                        <input type="number" id="split-ds-seed" class="form-control mono" value="42" min="0" step="1" placeholder="Random (empty)">
+                        <button type="button" id="split-ds-seed-random-btn" class="btn btn-secondary btn-sm btn-icon" title="Generate random seed" aria-label="Generate random seed">{{ icon('shuffle', 'icon-xs') }}</button>
+                    </div>
+                </div>
+                <div class="form-group m-0">
+                    <label class="form-label" for="split-ds-prefix">Name prefix</label>
+                    <input type="text" id="split-ds-prefix" class="form-control" placeholder="e.g. my_dataset">
+                </div>
+            </div>
+            <div class="row gap-4 text-xs">
+                <label class="check m-0">
+                    <input type="checkbox" id="split-ds-shuffle" checked>
+                    <span>Shuffle rows</span>
+                </label>
+                <label class="check m-0" title="Preserve class label proportions across splits">
+                    <input type="checkbox" id="split-ds-stratify">
+                    <span>Stratify by label</span>
+                </label>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary btn-sm" data-close-modal="split-dataset-modal">Cancel</button>
+            <button type="button" id="confirm-split-ds-btn" class="btn btn-primary btn-sm">Create Split Datasets</button>
+        </div>
+    </div>
+</div>
+
 <!-- Rename Dataset Modal -->
 <div id="rename-dataset-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
     <div class="modal modal-sm">
@@ -2597,7 +2667,7 @@
         btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
 
-    ["rename-dataset-modal", "delete-dataset-modal"].forEach(modalId => {
+    ["rename-dataset-modal", "delete-dataset-modal", "split-dataset-modal"].forEach(modalId => {
         const modal = document.getElementById(modalId);
         if (modal) {
             modal.addEventListener("click", (e) => {
@@ -2610,8 +2680,119 @@
         if (e.key === "Escape") {
             closeModal("rename-dataset-modal");
             closeModal("delete-dataset-modal");
+            closeModal("split-dataset-modal");
         }
     });
+
+    let activeSplitRowCount = 0;
+
+    function updateSplitDatasetPreview() {
+        const testEl = document.getElementById("split-ds-test-size");
+        const valEl = document.getElementById("split-ds-val-size");
+        const txtEl = document.getElementById("split-ds-preview-text");
+        const warnEl = document.getElementById("split-ds-warning");
+        const barTr = document.getElementById("split-ds-bar-train");
+        const barVa = document.getElementById("split-ds-bar-val");
+        const barTe = document.getElementById("split-ds-bar-test");
+        const confirmBtn = document.getElementById("confirm-split-ds-btn");
+        if (!testEl || !valEl) return;
+
+        const testR = Math.max(0, Number(testEl.value) || 0);
+        const valR = Math.max(0, Number(valEl.value) || 0);
+        const totalHoldout = testR + valR;
+        const invalid = totalHoldout <= 0 || totalHoldout >= 1.0;
+        const trainR = Math.max(0, 1.0 - totalHoldout);
+
+        const n = activeSplitRowCount || 0;
+        const nTe = testR > 0 ? Math.max(1, Math.round(n * testR)) : 0;
+        const nVa = valR > 0 ? Math.max(1, Math.round(n * valR)) : 0;
+        const nTr = Math.max(0, n - nTe - nVa);
+
+        if (txtEl) {
+            const countPart = n > 0 ? ` (${nTr} / ${nVa} / ${nTe})` : "";
+            txtEl.textContent = `Train ${Math.round(trainR * 100)}% · Val ${Math.round(valR * 100)}% · Test ${Math.round(testR * 100)}%${countPart}`;
+        }
+        if (warnEl) warnEl.hidden = !invalid;
+        if (confirmBtn) confirmBtn.disabled = invalid;
+        if (barTr) barTr.style.width = `${Math.min(100, trainR * 100)}%`;
+        if (barVa) barVa.style.width = `${Math.min(100, valR * 100)}%`;
+        if (barTe) barTe.style.width = `${Math.min(100, testR * 100)}%`;
+    }
+
+    function openSplitDatasetModal(datasetId, name, rowCount) {
+        activeModalDatasetId = datasetId;
+        activeModalDatasetName = name || "";
+        activeSplitRowCount = Number(rowCount) || 0;
+        const nameEl = document.getElementById("split-ds-source-name");
+        const rowsEl = document.getElementById("split-ds-source-rows");
+        const prefixEl = document.getElementById("split-ds-prefix");
+        if (nameEl) nameEl.textContent = activeModalDatasetName;
+        if (rowsEl) rowsEl.textContent = String(activeSplitRowCount);
+        if (prefixEl) prefixEl.value = activeModalDatasetName;
+        updateSplitDatasetPreview();
+        openModal("split-dataset-modal");
+    }
+
+    async function submitSplitDatasetModal() {
+        const confirmBtn = document.getElementById("confirm-split-ds-btn");
+        const datasetId = activeModalDatasetId;
+        if (!datasetId) return;
+
+        const testSize = Number(document.getElementById("split-ds-test-size")?.value) || 0;
+        const valSize = Number(document.getElementById("split-ds-val-size")?.value) || 0;
+        if ((testSize + valSize) <= 0 || (testSize + valSize) >= 1.0) {
+            SignalML.toast("Test + Val ratio must be > 0 and < 1.0", "error");
+            return;
+        }
+        const rawSeed = (document.getElementById("split-ds-seed")?.value ?? "").trim();
+        const seedVal = rawSeed === "" ? null : parseInt(rawSeed, 10);
+        if (rawSeed !== "" && (!Number.isFinite(seedVal) || seedVal < 0)) {
+            SignalML.toast("Random seed must be a non-negative integer (or empty for random)", "error");
+            return;
+        }
+        const prefix = (document.getElementById("split-ds-prefix")?.value || "").trim() || null;
+        const shuffleVal = document.getElementById("split-ds-shuffle")?.checked ?? true;
+        const stratifyVal = document.getElementById("split-ds-stratify")?.checked ?? false;
+
+        confirmBtn.disabled = true;
+        try {
+            const res = await fetch(`/api/data/${encodeURIComponent(datasetId)}/split`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    test_size: testSize,
+                    val_size: valSize,
+                    seed: seedVal,
+                    shuffle: shuffleVal,
+                    stratify: stratifyVal,
+                    name_prefix: prefix
+                })
+            });
+            const data = await SignalML.safeJson(res);
+            if (res.ok) {
+                const summary = (data.created_datasets || [])
+                    .map(d => `${d.name} (${d.row_count})`)
+                    .join(", ");
+                SignalML.toast(`Created split datasets: ${SignalML.escapeHtml(summary)}`, "success");
+                closeModal("split-dataset-modal");
+                loadProjectDatasets();
+            } else {
+                SignalML.toast(`Split failed: ${SignalML.escapeHtml(data.detail || res.statusText)}`, "error");
+            }
+        } catch (e) {
+            SignalML.toast(`Error: ${SignalML.escapeHtml(e.message)}`, "error");
+        } finally {
+            confirmBtn.disabled = false;
+        }
+    }
+
+    document.getElementById("split-ds-test-size")?.addEventListener("input", updateSplitDatasetPreview);
+    document.getElementById("split-ds-val-size")?.addEventListener("input", updateSplitDatasetPreview);
+    document.getElementById("split-ds-seed-random-btn")?.addEventListener("click", () => {
+        const seedEl = document.getElementById("split-ds-seed");
+        if (seedEl) seedEl.value = String(Math.floor(Math.random() * 100000));
+    });
+    document.getElementById("confirm-split-ds-btn")?.addEventListener("click", submitSplitDatasetModal);
 
     function renameDataset(datasetId, currentName) {
         activeModalDatasetId = datasetId;
@@ -2759,6 +2940,7 @@
                         <td>
                             <div class="row">
                                 <button type="button" class="btn btn-secondary btn-sm" data-ds-action="inspect" data-id="${escId}">Inspect</button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-ds-action="split" data-id="${escId}" data-name="${escName}" data-rows="${Number(d.row_count || 0)}" title="Split dataset into Train / Val / Test datasets with seed">${SignalML.icon('scissors', 'icon-xs')} <span>Split</span></button>
                                 <a href="/api/data/${encodeURIComponent(d.id)}/export_csv" class="btn btn-secondary btn-sm" title="Download dataset as CSV (includes Export Only columns)">${SignalML.icon('download', 'icon-xs')} <span>CSV</span></a>
                                 <a href="/signal-tagger?dataset_id=${encodeURIComponent(d.id)}" class="btn btn-primary btn-sm">Waveform</a>
                                 <button type="button" class="btn btn-secondary btn-sm btn-icon" data-ds-action="rename" data-id="${escId}" data-name="${escName}" title="Rename dataset" aria-label="Rename dataset">${SignalML.icon('pencil', 'icon-xs')}</button>
@@ -2785,6 +2967,8 @@
         if (action === "inspect") {
             previewState.pendingRowIdx = 0;
             loadPreview(id, 0, { scrollIntoView: true });
+        } else if (action === "split") {
+            openSplitDatasetModal(id, name, btn.dataset.rows || 0);
         } else if (action === "rename") {
             renameDataset(id, name);
         } else if (action === "delete") {

@@ -36,6 +36,27 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
             "label_col": {"type": "string", "default": ""}
         }
     },
+    "train_test_split": {
+        "display_name": "Train / Test Split",
+        "category": "Data & I/O",
+        "description": "Splits signals and optional labels into Train and Test branches with configurable ratio and random seed",
+        "inputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "outputs": [
+            {"name": "train_signals", "type": PortType.SIGNAL},
+            {"name": "train_labels", "type": PortType.LABEL_ARRAY},
+            {"name": "test_signals", "type": PortType.SIGNAL},
+            {"name": "test_labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "parameters": {
+            "test_size": {"type": "float", "default": 0.2, "min": 0.05, "max": 0.8},
+            "random_state": {"type": "int", "default": 42, "min": 0},
+            "shuffle": {"type": "boolean", "default": True},
+            "stratify": {"type": "boolean", "default": False}
+        }
+    },
     # Signal Preprocessing
     "signal_truncate": {
         "display_name": "Signal Truncate",
@@ -293,6 +314,10 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
             "batch_size": {"type": "int", "default": 32, "min": 1},
             "learning_rate": {"type": "float", "default": 0.001, "min": 1e-6},
             "validation_split": {"type": "float", "default": 0.2, "min": 0.0, "max": 0.5},
+            "test_split": {"type": "float", "default": 0.0, "min": 0.0, "max": 0.5},
+            "random_state": {"type": "int", "default": 42, "min": 0},
+            "shuffle": {"type": "boolean", "default": True},
+            "stratify": {"type": "boolean", "default": False},
             "latent_dim": {"type": "int", "default": 16, "min": 2},
             "optimizer": {"type": "select", "options": ["adam", "adamw", "sgd", "rmsprop"], "default": "adam"}
         }
