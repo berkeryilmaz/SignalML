@@ -99,10 +99,20 @@
     function displayCategoryValue(colName, rawKey) {
         if (rawKey === MISSING_LABEL) return MISSING_LABEL;
         if (colName === "cluster_label") {
+            const lmap = state && state.schema && state.schema.cluster_label_map;
+            if (lmap && Object.prototype.hasOwnProperty.call(lmap, String(rawKey))) {
+                const mapped = String(lmap[String(rawKey)]);
+                return mapped.toLowerCase() === "noise" ? "Noise (-1)" : `Cluster ${mapped}`;
+            }
             const n = Number(rawKey);
             if (Number.isInteger(n)) {
                 return n === -1 ? "Noise (-1)" : `Cluster ${n}`;
             }
+        }
+        if (colName === "cluster_path" || colName === "parent_cluster" || colName === "root_cluster") {
+            const s = String(rawKey);
+            if (s === "-1" || s.toLowerCase() === "noise") return "Noise (-1)";
+            return `Cluster ${s}`;
         }
         return String(rawKey);
     }
@@ -341,12 +351,22 @@
             select.innerHTML = state.runs
                 .map((r) => {
                     const algo = String(r.algorithm || "clustering").toUpperCase();
+                    const rk = String(r.run_kind || "standard").toLowerCase();
+                    let kindTag = "";
+                    if (rk === "subcluster") {
+                        const pref = r.label_prefix || (Array.isArray(r.parent_clusters) ? r.parent_clusters.join("+") : "");
+                        const depthStr = r.hierarchy_depth ? ` L${r.hierarchy_depth}` : "";
+                        kindTag = ` [Sub: C${pref}${depthStr}]`;
+                    } else if (rk === "merged") {
+                        const depthStr = r.hierarchy_depth ? ` L${r.hierarchy_depth}` : "";
+                        kindTag = ` [Merged${depthStr}]`;
+                    }
                     const ds = r.source_name || r.dataset_name || (r.source_id ? String(r.source_id).slice(0, 8) : "Dataset");
                     const nStr = r.num_samples !== null && r.num_samples !== undefined
                         ? ` (${Number(r.num_samples).toLocaleString("en-US")} samples)`
                         : "";
                     const ts = r.created_at ? ` · ${formatTimestamp(r.created_at)}` : "";
-                    return `<option value="${SignalML.escapeHtml(r.id)}">${SignalML.escapeHtml(`${algo} — ${ds}${nStr}${ts}`)}</option>`;
+                    return `<option value="${SignalML.escapeHtml(r.id)}">${SignalML.escapeHtml(`${algo}${kindTag} — ${ds}${nStr}${ts}`)}</option>`;
                 })
                 .join("");
 
@@ -384,6 +404,9 @@
             (schemaRes.columns || []).forEach((c) => {
                 state.colMap[c.name] = c;
             });
+            if (Array.isArray(schemaRes.default_row_cols) && schemaRes.default_row_cols.length > 0) {
+                state.rowCols = schemaRes.default_row_cols.slice();
+            }
 
             renderMetaStrip();
             populatePivotControls();
@@ -415,10 +438,30 @@
             <span class="badge">Projection: ${SignalML.escapeHtml(projMethod)}</span>
             <span class="badge">${(s.columns || []).length} aligned columns</span>
         `;
+        if (s.run_kind === "subcluster") {
+            const pref = s.label_prefix || (Array.isArray(s.parent_clusters) ? s.parent_clusters.join("+") : "");
+            html += `<span class="badge badge-accent">Sub-cluster: C${SignalML.escapeHtml(pref)} · Depth ${Number(s.hierarchy_depth || 1)}</span>`;
+        } else if (s.run_kind === "merged") {
+            html += `<span class="badge badge-success">Merged Hierarchy · Depth ${Number(s.hierarchy_depth || 1)}</span>`;
+        }
+        if (s.parent_clustering_id && state.runs.some((r) => r.id === s.parent_clustering_id)) {
+            html += `<button type="button" class="btn btn-ghost btn-xs" id="ca-jump-parent-btn" data-parent-id="${SignalML.escapeHtml(s.parent_clustering_id)}">&larr; Parent Run</button>`;
+        }
         if (sil !== null) {
             html += `<span class="badge">Silhouette: <span class="mono">${sil}</span></span>`;
         }
         el.innerHTML = html;
+        const jumpBtn = document.getElementById("ca-jump-parent-btn");
+        if (jumpBtn) {
+            jumpBtn.addEventListener("click", async () => {
+                const pid = jumpBtn.getAttribute("data-parent-id");
+                const sel = document.getElementById("ca-run-select");
+                if (sel && pid) {
+                    sel.value = pid;
+                    await selectClusteringRun(pid);
+                }
+            });
+        }
     }
 
     /* ------------------------------------------------------------------------
@@ -1106,7 +1149,9 @@
 
         const cols = state.schema ? state.schema.columns || [] : [];
         const hasCol = (n) => Boolean(state.colMap[n]);
-        const extraCat = cols.find((c) => c.kind === "categorical" && c.name !== "cluster_label" && c.name !== "ground_truth");
+        const primaryClusterCol = hasCol("cluster_path") ? "cluster_path" : "cluster_label";
+        const skipClusterCols = new Set(["cluster_label", "cluster_path", "parent_cluster", "root_cluster", "ground_truth"]);
+        const extraCat = cols.find((c) => c.kind === "categorical" && !skipClusterCols.has(c.name));
         const secondCat = extraCat ? extraCat.name : (hasCol("ground_truth") ? "ground_truth" : "");
         const defaultNum = hasCol("sig_rms") ? "sig_rms" : (hasCol("confidence") ? "confidence" : (getNumericColumns()[0]?.name || "__count__"));
 
@@ -1114,7 +1159,7 @@
         addCustomChart({
             title: secondCat ? `Cluster Distribution by ${getColLabel(secondCat)}` : "Cluster Distribution (Donut)",
             chartType: secondCat ? "stacked_column" : "pie",
-            xCol: "cluster_label",
+            xCol: primaryClusterCol,
             yCol: "__count__",
             yAgg: "mean",
             groupCols: secondCat ? [secondCat] : [],
@@ -1129,7 +1174,7 @@
                 xCol: "proj_x",
                 yCol: "proj_y",
                 yAgg: "raw",
-                groupCols: ["cluster_label"],
+                groupCols: [primaryClusterCol],
                 xLabel: "",
                 yLabel: ""
             }, false);
@@ -1137,7 +1182,7 @@
             addCustomChart({
                 title: `${getColLabel(defaultNum)} (Mean ± SD) by Cluster`,
                 chartType: "errorbar",
-                xCol: "cluster_label",
+                xCol: primaryClusterCol,
                 yCol: defaultNum,
                 yAgg: "mean",
                 groupCols: [],
@@ -1153,7 +1198,9 @@
         const id = `ca-chart-${state.nextChartSeq++}`;
         const cols = getGroupableColumns();
         const numCols = getNumericColumns();
-        const defaultX = state.colMap["cluster_label"] ? "cluster_label" : (cols[0]?.name || "cluster_label");
+        const defaultX = state.colMap["cluster_path"]
+            ? "cluster_path"
+            : (state.colMap["cluster_label"] ? "cluster_label" : (cols[0]?.name || "cluster_label"));
         const defaultY = overrides.yCol !== undefined ? overrides.yCol : "__count__";
         const defaultNum = numCols.find((c) => c.name === "sig_rms")?.name || numCols[0]?.name || "__count__";
 
@@ -2146,7 +2193,9 @@
 
         // Reset Pivot
         document.getElementById("ca-reset-pivot-btn").addEventListener("click", async () => {
-            state.rowCols = ["cluster_label"];
+            state.rowCols = (state.schema && Array.isArray(state.schema.default_row_cols) && state.schema.default_row_cols.length > 0)
+                ? state.schema.default_row_cols.slice()
+                : ["cluster_label"];
             state.colCol = "";
             state.agg = "count";
             state.filters = {};

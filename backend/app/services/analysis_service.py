@@ -148,10 +148,13 @@ def _build_sample_id_alignment_indices(
     target_sample_ids: List[str],
     source_sample_ids: Optional[List[str]],
     source_length: int,
+    source_row_indices: Optional[np.ndarray] = None,
 ) -> List[Optional[int]]:
     """
     Builds an exact sample_id-aligned index mapping from target_sample_ids (length N)
     into a source array/column of length source_length.
+    - If source_row_indices is provided (e.g. for a sub-clustering subset) and valid within bounds,
+      uses exact row indices when source_sample_ids agrees (or is absent / default zero-indexed).
     - If source_sample_ids is provided:
       - Fast path: exact positional & ID equality when lengths match (handles duplicate IDs identically).
       - General path: exact sample_id lookup via FIFO queues per ID (preserves duplicate-ID order,
@@ -163,6 +166,21 @@ def _build_sample_id_alignment_indices(
     n = len(target_sample_ids)
     if source_length <= 0:
         return [None] * n
+
+    if source_row_indices is not None and len(source_row_indices) == n and n > 0:
+        max_idx = int(np.max(source_row_indices))
+        min_idx = int(np.min(source_row_indices))
+        if min_idx >= 0 and max_idx < source_length:
+            if source_sample_ids is None or len(source_sample_ids) != source_length:
+                return [int(idx) for idx in source_row_indices]
+            src_sids_check = [str(s) for s in source_sample_ids]
+            tgt_sids_check = [str(s) for s in target_sample_ids]
+            if (
+                DataManager._is_default_zero_indexed(src_sids_check)
+                or DataManager._is_default_zero_indexed(tgt_sids_check)
+                or all(src_sids_check[int(source_row_indices[i])] == tgt_sids_check[i] for i in range(n))
+            ):
+                return [int(idx) for idx in source_row_indices]
 
     if source_sample_ids is not None and len(source_sample_ids) == source_length:
         src_sids = [str(s) for s in source_sample_ids]
@@ -264,6 +282,7 @@ class AnalysisService:
                 source_name = dataset_name
 
             num_samples: Optional[int] = None
+            lin_meta = ClusteringService._parse_lineage_metadata(d, None, params)
             result_path = resolve_storage_path(d.get("result_path"))
             if not result_path or not result_path.exists():
                 cand = CLUSTERS_DIR / (d.get("project_id") or "") / f"{d['id']}.npz"
@@ -276,6 +295,8 @@ class AnalysisService:
                             num_samples = int(len(npz["cluster_labels"]))
                         elif "sample_ids" in npz:
                             num_samples = int(len(npz["sample_ids"]))
+                        if lin_meta["run_kind"] != "standard" or "lineage_json" in npz:
+                            lin_meta = ClusteringService._parse_lineage_metadata(d, npz, params)
                 except Exception:
                     pass
             if num_samples is None and ds_info and ds_info.get("row_count") is not None:
@@ -291,6 +312,13 @@ class AnalysisService:
                     "dataset_name": dataset_name,
                     "source_name": source_name,
                     "algorithm": d.get("algorithm"),
+                    "run_kind": lin_meta["run_kind"],
+                    "parent_clustering_id": lin_meta["parent_clustering_id"],
+                    "root_clustering_id": lin_meta["root_clustering_id"],
+                    "parent_clusters": lin_meta["parent_clusters"],
+                    "hierarchy_depth": lin_meta["hierarchy_depth"],
+                    "label_prefix": lin_meta["label_prefix"],
+                    "cluster_label_map": lin_meta["cluster_label_map"],
                     "reduction_method": params.get("reduction_method", "pca"),
                     "num_samples": num_samples,
                     "params": params,
@@ -355,6 +383,26 @@ class AnalysisService:
                 if "sample_ids" in npz
                 else None
             )
+            source_row_indices = (
+                np.asarray(npz["source_row_indices"], dtype=np.int64).reshape(-1)
+                if "source_row_indices" in npz and len(npz["source_row_indices"]) == len(cluster_labels)
+                else None
+            )
+            cluster_path_labels = (
+                [s.decode("utf-8") if isinstance(s, bytes) else str(s) for s in npz["cluster_path_labels"]]
+                if "cluster_path_labels" in npz and len(npz["cluster_path_labels"]) == len(cluster_labels)
+                else None
+            )
+            parent_cluster_paths = (
+                [s.decode("utf-8") if isinstance(s, bytes) else str(s) for s in npz["parent_cluster_paths"]]
+                if "parent_cluster_paths" in npz and len(npz["parent_cluster_paths"]) == len(cluster_labels)
+                else None
+            )
+            root_cluster_labels = (
+                [s.decode("utf-8") if isinstance(s, bytes) else str(s) for s in npz["root_cluster_labels"]]
+                if "root_cluster_labels" in npz and len(npz["root_cluster_labels"]) == len(cluster_labels)
+                else None
+            )
             pca_2d = npz["pca_2d"] if "pca_2d" in npz else None
             pca_3d = npz["pca_3d"] if "pca_3d" in npz else None
             raw_gt = npz["ground_truth"] if "ground_truth" in npz else None
@@ -363,8 +411,10 @@ class AnalysisService:
                 if "reduction_method" in npz
                 else str(params.get("reduction_method", "pca")).strip().lower()
             )
+            lineage_meta = ClusteringService._parse_lineage_metadata(c_data, npz, params)
 
         num_samples = int(len(cluster_labels))
+        is_hierarchical = lineage_meta["run_kind"] in ("subcluster", "merged") or cluster_path_labels is not None
         source_type = (c_data.get("source_type") or "").strip().lower()
         source_id = str(c_data.get("source_id") or "")
         dataset_id = ClusteringService._resolve_dataset_id(source_type, source_id)
@@ -384,14 +434,27 @@ class AnalysisService:
             except Exception:
                 feature_fp = None
 
-        # Resolve canonical sample_ids for clustering rows
+        # Resolve canonical sample_ids for clustering rows (subset-safe via source_row_indices)
         sample_ids: Optional[List[str]] = None
         if (
             raw_sample_ids is not None
             and len(raw_sample_ids) == num_samples
-            and not DataManager._is_default_zero_indexed(raw_sample_ids)
+            and (is_hierarchical or not DataManager._is_default_zero_indexed(raw_sample_ids))
         ):
             sample_ids = raw_sample_ids
+            if (
+                is_hierarchical
+                and source_row_indices is not None
+                and dataset_id
+                and num_samples > 0
+                and DataManager._is_default_zero_indexed(raw_sample_ids)
+            ):
+                try:
+                    full_sids = DataManager.load_sample_ids(dataset_id, expected_count=None)
+                    if full_sids and int(np.max(source_row_indices)) < len(full_sids) and not DataManager._is_default_zero_indexed(full_sids):
+                        sample_ids = [str(full_sids[int(idx)]) for idx in source_row_indices]
+                except Exception:
+                    pass
         else:
             if feature_fp is not None:
                 try:
@@ -401,15 +464,24 @@ class AnalysisService:
                                 s.decode("utf-8") if isinstance(s, bytes) else str(s)
                                 for s in fnpz["sample_ids"]
                             ]
-                            if len(fsids) == num_samples and not DataManager._is_default_zero_indexed(fsids):
+                            if source_row_indices is not None and num_samples > 0 and int(np.max(source_row_indices)) < len(fsids):
+                                candidate = [fsids[int(idx)] for idx in source_row_indices]
+                                if not DataManager._is_default_zero_indexed(fsids):
+                                    sample_ids = candidate
+                            elif len(fsids) == num_samples and not DataManager._is_default_zero_indexed(fsids):
                                 sample_ids = fsids
                 except Exception:
                     pass
             if sample_ids is None and dataset_id:
                 try:
-                    loaded_sids = DataManager.load_sample_ids(dataset_id, expected_count=num_samples)
-                    if loaded_sids and len(loaded_sids) == num_samples:
-                        sample_ids = [str(s) for s in loaded_sids]
+                    if source_row_indices is not None and num_samples > 0:
+                        full_sids = DataManager.load_sample_ids(dataset_id, expected_count=None)
+                        if full_sids and int(np.max(source_row_indices)) < len(full_sids):
+                            sample_ids = [str(full_sids[int(idx)]) for idx in source_row_indices]
+                    else:
+                        loaded_sids = DataManager.load_sample_ids(dataset_id, expected_count=num_samples)
+                        if loaded_sids and len(loaded_sids) == num_samples:
+                            sample_ids = [str(s) for s in loaded_sids]
                 except Exception:
                     pass
             if sample_ids is None:
@@ -444,6 +516,16 @@ class AnalysisService:
             pca_3d is not None and len(pca_3d) == num_samples
         )
 
+        has_root_cluster_col = bool(
+            is_hierarchical
+            and root_cluster_labels is not None
+            and (
+                int(lineage_meta.get("hierarchy_depth") or 0) >= 2
+                or (parent_cluster_paths is not None and any(root_cluster_labels[i] != parent_cluster_paths[i] for i in range(num_samples)))
+            )
+        )
+        label_map = lineage_meta.get("cluster_label_map") or {}
+
         for i in range(num_samples):
             conf_val: Optional[float] = 1.0
             if confidence is not None and i < len(confidence):
@@ -460,6 +542,16 @@ class AnalysisService:
                 "confidence": conf_val,
                 "uncertainty": unc_val,
             }
+            if is_hierarchical:
+                rec_row["cluster_path"] = (
+                    str(cluster_path_labels[i])
+                    if (cluster_path_labels is not None and i < len(cluster_path_labels))
+                    else ClusteringService._resolve_cluster_display_token(int(cluster_labels[i]), label_map)
+                )
+                if parent_cluster_paths is not None and i < len(parent_cluster_paths):
+                    rec_row["parent_cluster"] = str(parent_cluster_paths[i])
+                if has_root_cluster_col and root_cluster_labels is not None and i < len(root_cluster_labels):
+                    rec_row["root_cluster"] = str(root_cluster_labels[i])
 
             if has_prob_cols:
                 for p_idx, p_col in enumerate(prob_col_names):
@@ -494,6 +586,12 @@ class AnalysisService:
 
         # Reserved names so dataset columns never silently overwrite core clustering columns
         reserved_core = {"sample_id", "cluster_label", "confidence", "uncertainty", "proj_x", "proj_y", "proj_z"}
+        if is_hierarchical:
+            reserved_core.add("cluster_path")
+            if parent_cluster_paths is not None:
+                reserved_core.add("parent_cluster")
+            if has_root_cluster_col:
+                reserved_core.add("root_cluster")
         reserved_core.update(prob_col_names)
 
         # Collect dataset metadata, export_only cols, extra columns, tabular cols, and signal stats
@@ -538,7 +636,7 @@ class AnalysisService:
                                 if not isinstance(col_vals, list):
                                     continue
                                 idx_map = _build_sample_id_alignment_indices(
-                                    sample_ids, f_sids, len(col_vals)
+                                    sample_ids, f_sids, len(col_vals), source_row_indices=source_row_indices
                                 )
                                 aligned = [
                                     col_vals[src_i] if src_i is not None else None
@@ -613,7 +711,7 @@ class AnalysisService:
                                         if not isinstance(col_vals, list):
                                             continue
                                         idx_map = _build_sample_id_alignment_indices(
-                                            sample_ids, ds_sids, len(col_vals)
+                                            sample_ids, ds_sids, len(col_vals), source_row_indices=source_row_indices
                                         )
                                         aligned = [
                                             col_vals[src_i] if src_i is not None else None
@@ -628,7 +726,7 @@ class AnalysisService:
                                     ds_lbls = ds_lbls.squeeze(1)
                                 if ds_lbls.ndim == 1 and len(ds_lbls) > 0:
                                     idx_map = _build_sample_id_alignment_indices(
-                                        sample_ids, ds_sids, len(ds_lbls)
+                                        sample_ids, ds_sids, len(ds_lbls), source_row_indices=source_row_indices
                                     )
                                     for i_row, src_i in enumerate(idx_map):
                                         if src_i is None or _is_missing(ds_lbls[src_i]):
@@ -649,7 +747,7 @@ class AnalysisService:
 
                                 if raw_data.ndim == 2 and raw_data.shape[0] > 0 and raw_data.shape[1] > 0:
                                     idx_map = _build_sample_id_alignment_indices(
-                                        sample_ids, ds_sids, raw_data.shape[0]
+                                        sample_ids, ds_sids, raw_data.shape[0], source_row_indices=source_row_indices
                                     )
                                     for i_row, src_i in enumerate(idx_map):
                                         if src_i is None:
@@ -719,7 +817,7 @@ class AnalysisService:
                     if csv_extra:
                         for col_name, col_vals in csv_extra.items():
                             idx_map = _build_sample_id_alignment_indices(
-                                sample_ids, ds_sids, len(col_vals)
+                                sample_ids, ds_sids, len(col_vals), source_row_indices=source_row_indices
                             )
                             aligned = [
                                 col_vals[src_i] if src_i is not None else None
@@ -778,6 +876,12 @@ class AnalysisService:
             ("sample_id", "Sample ID", "id", "clustering"),
             ("cluster_label", "Cluster Label", "categorical", "clustering"),
         ]
+        if is_hierarchical:
+            col_specs.append(("cluster_path", "Cluster Path", "categorical", "clustering"))
+            if parent_cluster_paths is not None:
+                col_specs.append(("parent_cluster", "Parent Cluster", "categorical", "clustering"))
+            if has_root_cluster_col:
+                col_specs.append(("root_cluster", "Root Cluster", "categorical", "clustering"))
         if gt_from_dataset:
             gt_vals = [r.get("ground_truth") for r in rows]
             gt_non_missing = [v for v in gt_vals if not _is_missing(v)]
@@ -871,12 +975,20 @@ class AnalysisService:
                 "dataset_id": dataset_id,
                 "dataset_name": dataset_name,
                 "algorithm": c_data.get("algorithm"),
+                "run_kind": lineage_meta["run_kind"],
+                "parent_clustering_id": lineage_meta["parent_clustering_id"],
+                "root_clustering_id": lineage_meta["root_clustering_id"],
+                "parent_clusters": lineage_meta["parent_clusters"],
+                "hierarchy_depth": lineage_meta["hierarchy_depth"],
+                "label_prefix": lineage_meta["label_prefix"],
+                "cluster_label_map": lineage_meta["cluster_label_map"],
+                "lineage": lineage_meta["lineage"],
                 "reduction_method": reduction_method,
                 "created_at": c_data.get("created_at"),
                 "num_samples": num_samples,
                 "params": params,
                 "metrics": metrics,
-                "default_row_cols": ["cluster_label"],
+                "default_row_cols": ["cluster_path"] if is_hierarchical else ["cluster_label"],
                 "categorical_columns": categorical_columns,
                 "numeric_columns": numeric_columns,
                 "columns": columns_schema,

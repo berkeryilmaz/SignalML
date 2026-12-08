@@ -101,7 +101,7 @@ Connect any Streamable HTTP MCP client to:
 - **Feature Extraction**
   - `get_model_layers`, `extract_features`, `list_features`, `rename_feature_set`, `save_features_as_dataset`, `export_features_csv`, `delete_feature_set`
 - **Clustering & Cluster Analysis / Pivot**
-  - `run_clustering`, `reproject_clustering`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_clustering_csv`, `delete_clustering`
+  - `run_clustering`, `run_subclustering`, `get_clustering_tree`, `merge_subclusters`, `reproject_clustering`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_clustering_csv`, `delete_clustering`
   - `list_analysis_clusterings`, `get_clustering_analysis_schema`, `get_clustering_analysis_rows`, `compute_clustering_pivot`
 - **Visual Workflow Engine**
   - `get_workflow_node_catalog`, `validate_workflow_graph`, `save_workflow`, `execute_workflow`, `list_workflows`, `get_workflow`, `delete_workflow`

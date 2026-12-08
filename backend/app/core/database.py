@@ -114,6 +114,11 @@ def init_database() -> None:
             pca_path TEXT,
             metrics_json TEXT DEFAULT '{}',
             created_at TEXT NOT NULL,
+            parent_clustering_id TEXT,
+            root_clustering_id TEXT,
+            parent_clusters_json TEXT,
+            hierarchy_depth INTEGER DEFAULT 0,
+            run_kind TEXT DEFAULT 'standard',
             FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
         );
 
@@ -141,6 +146,20 @@ def init_database() -> None:
             FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
         );
         """)
+        # Idempotent schema migration for clusterings sub-clustering lineage columns
+        existing_cluster_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(clusterings)").fetchall()
+        }
+        for col_name, col_def in [
+            ("parent_clustering_id", "TEXT"),
+            ("root_clustering_id", "TEXT"),
+            ("parent_clusters_json", "TEXT"),
+            ("hierarchy_depth", "INTEGER DEFAULT 0"),
+            ("run_kind", "TEXT DEFAULT 'standard'"),
+        ]:
+            if col_name not in existing_cluster_cols:
+                conn.execute(f"ALTER TABLE clusterings ADD COLUMN {col_name} {col_def}")
+
         # Normalize any /workspace/SignalML/storage paths in DB to /app/storage so host Docker
         # container always sees native /app/storage paths while resolve_storage_path() maps locally.
         for tbl, col in [
