@@ -403,7 +403,8 @@ def build_preset_graph(preset: str, input_len: int, n_classes: int = 2, latent_d
         add("dense", {"units": latent_dim, "activation": "relu", "custom_name": "embedding"})
         add("dense", {"units": max(2, n_classes), "activation": "softmax", "custom_name": "class_output"})
 
-    return {"nodes": nodes, "links": links, "preset": preset}
+    from app.services.keras_model_builder import KerasModelBuilder
+    return KerasModelBuilder.normalize_litegraph({"nodes": nodes, "links": links, "preset": preset})
 
 
 # --------------------------------------------------------------------------------------
@@ -503,6 +504,10 @@ def _save_model_record(
     dest_dir.mkdir(parents=True, exist_ok=True)
     weights_path = dest_dir / f"{model_id}.keras"
     model.save(str(weights_path))
+
+    if isinstance(graph_json, dict) and graph_json.get("nodes"):
+        from app.services.keras_model_builder import KerasModelBuilder
+        graph_json = KerasModelBuilder.normalize_litegraph(graph_json)
 
     trainable = int(sum(int(np.prod(w.shape)) for w in model.trainable_weights))
     non_trainable = int(sum(int(np.prod(w.shape)) for w in model.non_trainable_weights))

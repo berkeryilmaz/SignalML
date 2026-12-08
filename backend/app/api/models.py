@@ -78,6 +78,8 @@ def build_and_save_model(payload: Dict[str, Any] = Body(...)):
     if not project_id:
         raise HTTPException(status_code=400, detail="project_id is required")
 
+    graph_data = KerasModelBuilder.normalize_litegraph(graph_data)
+
     if _has_clustering_layer(graph_data):
         task_type = "idec_clustering"
 
@@ -149,7 +151,11 @@ def get_model(model_id: str):
 
     data["model_id"] = data["id"]
     try:
-        data["graph"] = json.loads(data["graph_json"]) if data.get("graph_json") else {}
+        parsed_graph = json.loads(data["graph_json"]) if data.get("graph_json") else {}
+        if isinstance(parsed_graph, dict) and parsed_graph.get("nodes"):
+            data["graph"] = KerasModelBuilder.normalize_litegraph(parsed_graph)
+        else:
+            data["graph"] = parsed_graph
     except Exception:
         data["graph"] = {}
     try:
@@ -170,7 +176,7 @@ def update_model(model_id: str, payload: Dict[str, Any] = Body(...)):
         project_id = row["project_id"]
 
     name = (payload.get("name") or "").strip() or row["name"]
-    graph_data = payload.get("graph", {})
+    graph_data = KerasModelBuilder.normalize_litegraph(payload.get("graph", {}))
     task_type = payload.get("task_type", row["task_type"])
     optimizer = payload.get("optimizer", "adam") or "adam"
     raw_lr = payload.get("learning_rate", 0.001)
@@ -496,12 +502,12 @@ def keras_model_to_litegraph(model: keras.Model) -> Dict[str, Any]:
         for i in range(1, len(nodes)):
             links.append([i, i, 0, i + 1, 0, "Tensor"])
 
-    return {
+    return KerasModelBuilder.normalize_litegraph({
         "last_node_id": len(nodes),
         "last_link_id": len(links),
         "nodes": nodes,
         "links": links
-    }
+    })
 
 
 @router.post("/import")
@@ -606,7 +612,7 @@ async def import_model(
             raise HTTPException(status_code=400, detail=f"Invalid JSON file: {str(e)}")
 
         if isinstance(parsed, dict) and ("nodes" in parsed or "last_node_id" in parsed):
-            graph_data = parsed
+            graph_data = KerasModelBuilder.normalize_litegraph(parsed)
             try:
                 model, summary = KerasModelBuilder.build_model(graph_data)
                 compiled_model = KerasModelBuilder.compile_model(
@@ -619,7 +625,7 @@ async def import_model(
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Failed to build model from graph JSON: {str(e)}")
         elif isinstance(parsed, dict) and "graph" in parsed and isinstance(parsed["graph"], dict) and ("nodes" in parsed["graph"] or "last_node_id" in parsed["graph"]):
-            graph_data = parsed["graph"]
+            graph_data = KerasModelBuilder.normalize_litegraph(parsed["graph"])
             try:
                 model, summary = KerasModelBuilder.build_model(graph_data)
                 compiled_model = KerasModelBuilder.compile_model(
@@ -710,6 +716,8 @@ def export_model_json(model_id: str):
             raise HTTPException(status_code=404, detail="Model not found")
 
         graph = json.loads(row["graph_json"] or "{}")
+        if isinstance(graph, dict) and graph.get("nodes"):
+            graph = KerasModelBuilder.normalize_litegraph(graph)
         content = json.dumps(graph, indent=2)
         filename = f"{row['name'].replace(' ', '_')}_{model_id[:8]}_graph.json"
         return Response(

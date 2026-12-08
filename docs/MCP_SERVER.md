@@ -95,6 +95,7 @@ Connect any Streamable HTTP MCP client to:
   - `validate_model_graph`, `build_model`, `list_models`, `get_model`, `update_model`, `freeze_model_layers`, `import_model_from_file`, `export_model_python`, `delete_model`
   - `get_custom_layer_template`, `list_custom_layers`, `create_custom_layer`, `update_custom_layer`, `delete_custom_layer`
   - `get_idec_probabilities`, `export_idec_probabilities_csv`
+  - *NNBuilder Graph Compatibility*: `build_model`, `update_model`, `get_model`, and `import_model_from_file` automatically normalize model graphs (including minimal graphs with unprefixed layer types, string IDs, `edges`/`connections` dict links, colliding merge target slots, or omitted `pos`/`inputs`/`outputs`) into canonical LiteGraph JSON with wired `inputs[].link` and `outputs[].links` references, positive integer IDs, `last_node_id`/`last_link_id`, and topological DAG coordinates so models open fully connected in NNBuilder.
 - **Training & Prediction**
   - `start_training`, `get_training_status`, `cancel_training`, `get_training_history`, `delete_training_run`, `run_batch_predictions`
 - **Feature Extraction**

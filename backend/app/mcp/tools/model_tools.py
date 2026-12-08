@@ -83,7 +83,30 @@ def register_model_tools(mcp: FastMCP) -> None:
     """Registers all Neural Network model, custom layer, and IDEC tools."""
 
     async def validate_model_graph(graph: Dict[str, Any]) -> Dict[str, Any]:
-        """Validates a LiteGraph neural network graph and infers intermediate tensor shapes."""
+        """
+        Validates a Neural Network graph and infers intermediate tensor shapes and parameter counts.
+
+        Preferred canonical NNBuilder LiteGraph JSON format:
+        {
+          "nodes": [
+            {"id": 1, "type": "keras/input", "title": "Input", "properties": {"shape": "512, 1"}},
+            {"id": 2, "type": "keras/conv1d", "properties": {"filters": 32, "kernel_size": 5, "activation": "relu"}},
+            {"id": 3, "type": "keras/global_averagepooling1d", "properties": {}},
+            {"id": 4, "type": "keras/dense", "properties": {"units": 4, "activation": "softmax"}},
+            {"id": 5, "type": "keras/output", "properties": {"activation": "softmax"}}
+          ],
+          "links": [
+            [1, 1, 0, 2, 0, "Tensor"],
+            [2, 2, 0, 3, 0, "Tensor"],
+            [3, 3, 0, 4, 0, "Tensor"],
+            [4, 4, 0, 5, 0, "Tensor"]
+          ]
+        }
+        Link tuple format: [link_id, origin_node_id, origin_slot, target_node_id, target_slot, "Tensor"].
+        For multi-input layers (e.g. keras/concatenate, keras/add, keras/multihead_attention), connect
+        each branch to distinct target slots (0, 1, ...). Shorthand inputs (unprefixed layer types,
+        string IDs, `edges`/`connections` dict links, omitted `pos`/`inputs`/`outputs`) are also accepted.
+        """
         return await run_sync(api_models.validate_keras_graph, {"graph": graph})
 
     async def build_model(
@@ -95,7 +118,14 @@ def register_model_tools(mcp: FastMCP) -> None:
         learning_rate: float = 0.001,
         loss: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Builds, compiles, saves, and registers a Keras Functional API model from a LiteGraph JSON."""
+        """
+        Builds, compiles, saves, and registers a Keras Functional API model from a LiteGraph JSON.
+
+        Automatically normalizes the saved graph into canonical NNBuilder LiteGraph format (positive
+        integer node/link IDs, `keras/<layer>` types, wired node `inputs[].link` and `outputs[].links`,
+        `last_node_id`/`last_link_id`, and topological DAG `pos` coordinates when omitted) so all layers
+        render cleanly connected in NNBuilder without manual rewiring.
+        """
         payload = {
             "project_id": project_id,
             "name": name,
@@ -124,7 +154,11 @@ def register_model_tools(mcp: FastMCP) -> None:
         learning_rate: float = 0.001,
         loss: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Updates an existing model's graph architecture/configuration and rebuilds weights."""
+        """
+        Updates an existing model's graph architecture/configuration and rebuilds weights.
+        Automatically normalizes the saved graph into canonical NNBuilder LiteGraph JSON with wired
+        input/output slot links and valid layout coordinates.
+        """
 
         def _do_update() -> Dict[str, Any]:
             resolved_graph = graph
@@ -266,6 +300,7 @@ def register_model_tools(mcp: FastMCP) -> None:
                     graph_data = {}
 
                 if graph_data:
+                    graph_data = KerasModelBuilder.normalize_litegraph(graph_data)
                     if not task_type and api_models._has_clustering_layer(graph_data):
                         detected_task_type = "idec_clustering"
                     try:

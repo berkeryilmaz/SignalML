@@ -1,5 +1,8 @@
+import copy
 import inspect
 import json
+import math
+import re
 from typing import Dict, List, Any, Optional, Tuple, Union
 from collections import defaultdict, deque
 import numpy as np
@@ -201,6 +204,107 @@ class KerasModelBuilder:
         "dot": "Dot",
     }
 
+    ATTENTION_MULTI_INPUT_TYPES: set = {
+        "multiheadattention",
+        "mha",
+        "attention",
+        "additiveattention",
+    }
+
+    CANONICAL_NODE_TYPES: Dict[str, Tuple[str, str]] = {
+        "input": ("keras/input", "Input"),
+        "inputlayer": ("keras/input", "Input"),
+        "output": ("keras/output", "Model Output"),
+        "modeloutput": ("keras/output", "Model Output"),
+        "dense": ("keras/dense", "Dense"),
+        "activation": ("keras/activation", "Activation"),
+        "embedding": ("keras/embedding", "Embedding"),
+        "identity": ("keras/identity", "Identity"),
+        "leakyrelu": ("keras/leaky_relu", "LeakyReLU"),
+        "elu": ("keras/elu", "ELU"),
+        "prelu": ("keras/prelu", "PReLU"),
+        "softmax": ("keras/softmax", "Softmax"),
+        "flatten": ("keras/flatten", "Flatten"),
+        "reshape": ("keras/reshape", "Reshape"),
+        "permute": ("keras/permute", "Permute"),
+        "repeatvector": ("keras/repeat_vector", "RepeatVector"),
+        "masking": ("keras/masking", "Masking"),
+        "dropout": ("keras/dropout", "Dropout"),
+        "spatialdropout1d": ("keras/spatial_dropout1d", "SpatialDropout1D"),
+        "spatialdropout2d": ("keras/spatial_dropout2d", "SpatialDropout2D"),
+        "gaussiannoise": ("keras/gaussian_noise", "GaussianNoise"),
+        "gaussiandropout": ("keras/gaussian_dropout", "GaussianDropout"),
+        "batchnormalization": ("keras/batchnorm", "BatchNormalization"),
+        "batchnorm": ("keras/batchnorm", "BatchNormalization"),
+        "bn": ("keras/batchnorm", "BatchNormalization"),
+        "layernormalization": ("keras/layernorm", "LayerNormalization"),
+        "layernorm": ("keras/layernorm", "LayerNormalization"),
+        "ln": ("keras/layernorm", "LayerNormalization"),
+        "groupnormalization": ("keras/group_norm", "GroupNormalization"),
+        "groupnorm": ("keras/group_norm", "GroupNormalization"),
+        "unitnormalization": ("keras/unitnorm", "UnitNormalization"),
+        "unitnorm": ("keras/unitnorm", "UnitNormalization"),
+        "conv1d": ("keras/conv1d", "Conv1D"),
+        "conv1dtranspose": ("keras/conv1dtranspose", "Conv1DTranspose"),
+        "deconv1d": ("keras/conv1dtranspose", "Conv1DTranspose"),
+        "separableconv1d": ("keras/separable_conv1d", "SeparableConv1D"),
+        "depthwiseconv1d": ("keras/depthwise_conv1d", "DepthwiseConv1D"),
+        "upsampling1d": ("keras/upsampling1d", "UpSampling1D"),
+        "zeropadding1d": ("keras/zeropadding1d", "ZeroPadding1D"),
+        "zeropadding": ("keras/zeropadding1d", "ZeroPadding1D"),
+        "cropping1d": ("keras/cropping1d", "Cropping1D"),
+        "maxpooling1d": ("keras/maxpooling1d", "MaxPooling1D"),
+        "maxpool1d": ("keras/maxpooling1d", "MaxPooling1D"),
+        "averagepooling1d": ("keras/averagepooling1d", "AveragePooling1D"),
+        "avgpooling1d": ("keras/averagepooling1d", "AveragePooling1D"),
+        "avgpool1d": ("keras/averagepooling1d", "AveragePooling1D"),
+        "globalmaxpooling1d": ("keras/global_maxpooling1d", "GlobalMaxPooling1D"),
+        "globalmaxpool1d": ("keras/global_maxpooling1d", "GlobalMaxPooling1D"),
+        "globalaveragepooling1d": ("keras/global_averagepooling1d", "GlobalAveragePooling1D"),
+        "globalavgpooling1d": ("keras/global_averagepooling1d", "GlobalAveragePooling1D"),
+        "globalavgpool1d": ("keras/global_averagepooling1d", "GlobalAveragePooling1D"),
+        "conv2d": ("keras/conv2d", "Conv2D"),
+        "conv2dtranspose": ("keras/conv2d_transpose", "Conv2DTranspose"),
+        "deconv2d": ("keras/conv2d_transpose", "Conv2DTranspose"),
+        "separableconv2d": ("keras/separable_conv2d", "SeparableConv2D"),
+        "depthwiseconv2d": ("keras/depthwise_conv2d", "DepthwiseConv2D"),
+        "upsampling2d": ("keras/upsampling2d", "UpSampling2D"),
+        "zeropadding2d": ("keras/zeropadding2d", "ZeroPadding2D"),
+        "cropping2d": ("keras/cropping2d", "Cropping2D"),
+        "maxpooling2d": ("keras/maxpooling2d", "MaxPooling2D"),
+        "maxpool2d": ("keras/maxpooling2d", "MaxPooling2D"),
+        "averagepooling2d": ("keras/averagepooling2d", "AveragePooling2D"),
+        "avgpooling2d": ("keras/averagepooling2d", "AveragePooling2D"),
+        "avgpool2d": ("keras/averagepooling2d", "AveragePooling2D"),
+        "globalmaxpooling2d": ("keras/global_maxpooling2d", "GlobalMaxPooling2D"),
+        "globalmaxpool2d": ("keras/global_maxpooling2d", "GlobalMaxPooling2D"),
+        "globalaveragepooling2d": ("keras/global_averagepooling2d", "GlobalAveragePooling2D"),
+        "globalavgpooling2d": ("keras/global_averagepooling2d", "GlobalAveragePooling2D"),
+        "globalavgpool2d": ("keras/global_averagepooling2d", "GlobalAveragePooling2D"),
+        "simplernn": ("keras/simplernn", "SimpleRNN"),
+        "lstm": ("keras/lstm", "LSTM"),
+        "gru": ("keras/gru", "GRU"),
+        "bidirectional": ("keras/bidirectional", "Bidirectional"),
+        "timedistributed": ("keras/timedistributed", "TimeDistributed"),
+        "multiheadattention": ("keras/multihead_attention", "MultiHeadAttention"),
+        "mha": ("keras/multihead_attention", "MultiHeadAttention"),
+        "attention": ("keras/attention", "Attention"),
+        "additiveattention": ("keras/additive_attention", "AdditiveAttention"),
+        "positionalencoding": ("keras/positional_encoding", "PositionalEncoding"),
+        "concatenate": ("keras/concatenate", "Concatenate"),
+        "add": ("keras/add", "Add"),
+        "subtract": ("keras/subtract", "Subtract"),
+        "multiply": ("keras/multiply", "Multiply"),
+        "average": ("keras/average", "Average"),
+        "maximum": ("keras/maximum", "Maximum"),
+        "minimum": ("keras/minimum", "Minimum"),
+        "dot": ("keras/dot", "Dot"),
+        "clustering": ("keras/clustering", "ClusteringLayer (IDEC)"),
+        "clusteringlayer": ("keras/clustering", "ClusteringLayer (IDEC)"),
+        "customlayer": ("keras/custom_layer", "Custom Layer"),
+        "customsignallayer": ("keras/custom_layer", "Custom Layer"),
+    }
+
     @staticmethod
     def _parse_int_or_tuple(val: Any, default: Union[int, Tuple[int, ...]] = 2) -> Union[int, Tuple[int, ...]]:
         """Parses an integer or comma-separated/iterable pair of integers for kernel, pool, stride, or padding args."""
@@ -327,51 +431,503 @@ class KerasModelBuilder:
         return bool(val)
 
     @staticmethod
+    def _parse_slot_index(raw_slot: Any, default: int = 0, slot_defs: Optional[List[Dict[str, Any]]] = None) -> int:
+        """Parses a numeric or named LiteGraph slot reference into a non-negative integer index."""
+        if raw_slot is None or isinstance(raw_slot, bool):
+            return default
+        if isinstance(raw_slot, (int, np.integer)):
+            return max(0, int(raw_slot))
+        if isinstance(raw_slot, float) and math.isfinite(raw_slot):
+            return max(0, int(raw_slot))
+        if isinstance(raw_slot, str):
+            s = raw_slot.strip()
+            if not s:
+                return default
+            if s.isdigit():
+                return max(0, int(s))
+            s_lower = s.lower()
+            if slot_defs:
+                for idx, sdef in enumerate(slot_defs):
+                    if isinstance(sdef, dict) and str(sdef.get("name", "")).strip().lower() == s_lower:
+                        return idx
+            if s_lower == "query":
+                return 0
+            if s_lower in ("value", "key"):
+                return 1
+            m_in = re.match(r"^(?:in|input)[_-]?(\d+)$", s_lower)
+            if m_in:
+                num = int(m_in.group(1))
+                return max(0, num - 1) if num >= 1 else 0
+            m_slot = re.match(r"^(?:slot|port)[_-]?(\d+)$", s_lower)
+            if m_slot:
+                return max(0, int(m_slot.group(1)))
+        return default
+
+    @staticmethod
+    def _try_parse_positive_int(val: Any) -> Optional[int]:
+        """Returns a positive integer (> 0) if val represents one, otherwise None."""
+        if isinstance(val, bool) or val is None:
+            return None
+        if isinstance(val, (int, np.integer)):
+            iv = int(val)
+            return iv if iv > 0 else None
+        if isinstance(val, str):
+            s = val.strip()
+            if s.isdigit():
+                iv = int(s)
+                return iv if iv > 0 else None
+        return None
+
+    @staticmethod
     def parse_graph(graph_data: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
         """Parses and normalizes nodes and links from graph payload."""
         if not isinstance(graph_data, dict):
             return {}, []
+        if "nodes" not in graph_data and isinstance(graph_data.get("graph"), dict):
+            graph_data = graph_data["graph"]
+
         raw_nodes = graph_data.get("nodes", [])
         if isinstance(raw_nodes, dict):
             raw_nodes = list(raw_nodes.values())
+        elif not isinstance(raw_nodes, list):
+            raw_nodes = []
 
         raw_links = graph_data.get("links")
-        if raw_links is None:
-            raw_links = graph_data.get("edges", [])
+        if not raw_links:
+            raw_links = graph_data.get("edges")
+        if not raw_links:
+            raw_links = graph_data.get("connections", [])
         if isinstance(raw_links, dict):
             raw_links = list(raw_links.values())
+        elif not isinstance(raw_links, list):
+            raw_links = []
 
         nodes_by_id = {}
         for n in raw_nodes:
-            if isinstance(n, dict):
+            if isinstance(n, dict) and n.get("id") is not None:
                 nid = str(n.get("id"))
                 nodes_by_id[nid] = n
 
         links = []
         for l in raw_links:
-            if isinstance(l, list) and len(l) >= 5:
+            if isinstance(l, (list, tuple)) and len(l) >= 5:
                 # LiteGraph link: [id, origin_id, origin_slot, target_id, target_slot, type]
+                orig_id = str(l[1])
+                targ_id = str(l[3])
+                orig_node = nodes_by_id.get(orig_id, {})
+                targ_node = nodes_by_id.get(targ_id, {})
                 links.append({
-                    "id": str(l[0]),
-                    "origin_id": str(l[1]),
-                    "origin_slot": int(l[2]),
-                    "target_id": str(l[3]),
-                    "target_slot": int(l[4]),
+                    "id": str(l[0]) if l[0] is not None else "",
+                    "origin_id": orig_id,
+                    "origin_slot": KerasModelBuilder._parse_slot_index(l[2], 0, orig_node.get("outputs")),
+                    "target_id": targ_id,
+                    "target_slot": KerasModelBuilder._parse_slot_index(l[4], 0, targ_node.get("inputs")),
+                    "type": str(l[5]) if len(l) > 5 and l[5] else "Tensor",
                 })
             elif isinstance(l, dict):
-                orig_id = l.get("origin_id", l.get("source", l.get("source_id", l.get("from"))))
-                orig_slot = l.get("origin_slot", l.get("source_slot", l.get("from_slot", 0)))
-                targ_id = l.get("target_id", l.get("target", l.get("target_id", l.get("to"))))
-                targ_slot = l.get("target_slot", l.get("to_slot", 0))
+                orig_id = l.get(
+                    "origin_id",
+                    l.get("source", l.get("source_id", l.get("from", l.get("from_id", l.get("src"))))),
+                )
+                targ_id = l.get(
+                    "target_id",
+                    l.get("target", l.get("to", l.get("to_id", l.get("dst")))),
+                )
+                if orig_id is None or targ_id is None:
+                    continue
+                orig_id_str = str(orig_id)
+                targ_id_str = str(targ_id)
+                orig_node = nodes_by_id.get(orig_id_str, {})
+                targ_node = nodes_by_id.get(targ_id_str, {})
+                raw_orig_slot = l.get(
+                    "origin_slot",
+                    l.get("source_slot", l.get("from_slot", l.get("source_port", l.get("from_port", l.get("sourceHandle", 0))))),
+                )
+                raw_targ_slot = l.get(
+                    "target_slot",
+                    l.get("to_slot", l.get("target_port", l.get("to_port", l.get("targetHandle", 0)))),
+                )
                 links.append({
-                    "id": str(l.get("id", "")),
-                    "origin_id": str(orig_id),
-                    "origin_slot": int(orig_slot) if orig_slot is not None else 0,
-                    "target_id": str(targ_id),
-                    "target_slot": int(targ_slot) if targ_slot is not None else 0,
+                    "id": str(l.get("id", "")) if l.get("id") is not None else "",
+                    "origin_id": orig_id_str,
+                    "origin_slot": KerasModelBuilder._parse_slot_index(raw_orig_slot, 0, orig_node.get("outputs")),
+                    "target_id": targ_id_str,
+                    "target_slot": KerasModelBuilder._parse_slot_index(raw_targ_slot, 0, targ_node.get("inputs")),
+                    "type": str(l.get("type") or "Tensor"),
                 })
 
         return nodes_by_id, links
+
+    @classmethod
+    def normalize_litegraph(cls, graph_data: Any) -> Dict[str, Any]:
+        """
+        Normalizes any accepted Keras graph payload (full LiteGraph, minimal MCP JSON,
+        edges/connections aliases, dict links, string node/link IDs, missing slots or coordinates)
+        into a canonical, fully wired NNBuilder/LiteGraph JSON structure where:
+        - Every node has a positive integer ID, canonical 'keras/<type>' type, valid pos/size,
+          and populated inputs[slot].link / outputs[slot].links references.
+        - Every link is a 6-tuple [link_id, origin_id, origin_slot, target_id, target_slot, "Tensor"]
+          with positive integer IDs and conflict-free target slots on multi-input layers.
+        - last_node_id and last_link_id match the maximum node/link IDs.
+        Never mutates the caller's input dictionary.
+        """
+        if not isinstance(graph_data, dict):
+            return {
+                "last_node_id": 0,
+                "last_link_id": 0,
+                "nodes": [],
+                "links": [],
+                "groups": [],
+                "config": {},
+                "extra": {},
+                "version": 0.4,
+                "flowMode": "lr",
+            }
+
+        data = copy.deepcopy(graph_data)
+        if "nodes" not in data and isinstance(data.get("graph"), dict) and "nodes" in data["graph"]:
+            data = data["graph"]
+
+        raw_nodes = data.get("nodes", [])
+        if isinstance(raw_nodes, dict):
+            raw_nodes = list(raw_nodes.values())
+        elif not isinstance(raw_nodes, list):
+            raw_nodes = []
+        raw_nodes = [n for n in raw_nodes if isinstance(n, dict)]
+
+        _, parsed_links = cls.parse_graph(data)
+
+        # 1. Assign unique positive integer node IDs (preserving existing valid positive ints)
+        used_node_ids: set = set()
+        preliminary_ids: List[Optional[int]] = []
+        for n in raw_nodes:
+            pid = cls._try_parse_positive_int(n.get("id"))
+            if pid is not None and pid not in used_node_ids:
+                used_node_ids.add(pid)
+                preliminary_ids.append(pid)
+            else:
+                preliminary_ids.append(None)
+
+        next_node_id = 1
+        old_to_new_id: Dict[str, int] = {}
+        norm_nodes: List[Dict[str, Any]] = []
+        norm_nodes_by_id: Dict[int, Dict[str, Any]] = {}
+        clean_type_by_id: Dict[int, str] = {}
+        had_valid_pos: Dict[int, bool] = {}
+
+        for idx, raw_n in enumerate(raw_nodes):
+            new_id = preliminary_ids[idx]
+            if new_id is None:
+                while next_node_id in used_node_ids:
+                    next_node_id += 1
+                new_id = next_node_id
+                used_node_ids.add(new_id)
+                next_node_id += 1
+
+            raw_id = raw_n.get("id")
+            if raw_id is not None:
+                old_to_new_id[str(raw_id)] = new_id
+
+            raw_type = str(raw_n.get("type", "") or "").strip()
+            clean_ntype = cls.clean_node_type(raw_type)
+            canonical_entry = cls.CANONICAL_NODE_TYPES.get(clean_ntype)
+            if canonical_entry:
+                canonical_type, default_title = canonical_entry
+            else:
+                canonical_type = raw_type if "/" in raw_type or not raw_type else f"keras/{raw_type.lower()}"
+                default_title = raw_type or f"Node {new_id}"
+
+            props = raw_n.get("properties")
+            props = dict(props) if isinstance(props, dict) else {}
+
+            title = raw_n.get("title")
+            if not isinstance(title, str) or not title.strip():
+                title = default_title
+
+            raw_pos = raw_n.get("pos")
+            pos_valid = (
+                isinstance(raw_pos, (list, tuple))
+                and len(raw_pos) >= 2
+                and not isinstance(raw_pos[0], bool)
+                and not isinstance(raw_pos[1], bool)
+                and isinstance(raw_pos[0], (int, float, np.number))
+                and isinstance(raw_pos[1], (int, float, np.number))
+                and math.isfinite(float(raw_pos[0]))
+                and math.isfinite(float(raw_pos[1]))
+            )
+            had_valid_pos[new_id] = pos_valid
+            pos_val = [int(round(float(raw_pos[0]))), int(round(float(raw_pos[1])))] if pos_valid else None
+
+            raw_size = raw_n.get("size")
+            size_valid = (
+                isinstance(raw_size, (list, tuple))
+                and len(raw_size) >= 2
+                and not isinstance(raw_size[0], bool)
+                and not isinstance(raw_size[1], bool)
+                and isinstance(raw_size[0], (int, float, np.number))
+                and isinstance(raw_size[1], (int, float, np.number))
+                and float(raw_size[0]) > 0
+                and float(raw_size[1]) > 0
+            )
+            default_height = max(60, 50 + len(props) * 20)
+            size_val = (
+                [int(round(float(raw_size[0]))), int(round(float(raw_size[1])))]
+                if size_valid
+                else [180, default_height]
+            )
+
+            node_copy = {
+                k: v
+                for k, v in raw_n.items()
+                if k not in ("id", "type", "title", "pos", "size", "properties", "inputs", "outputs", "flags", "mode")
+            }
+            node_copy.update({
+                "id": new_id,
+                "type": canonical_type,
+                "title": title,
+                "pos": pos_val,
+                "size": size_val,
+                "flags": dict(raw_n["flags"]) if isinstance(raw_n.get("flags"), dict) else {},
+                "mode": int(raw_n["mode"]) if isinstance(raw_n.get("mode"), (int, np.integer)) and not isinstance(raw_n.get("mode"), bool) else 0,
+                "properties": props,
+                "_raw_inputs": raw_n.get("inputs") if isinstance(raw_n.get("inputs"), list) else None,
+                "_raw_outputs": raw_n.get("outputs") if isinstance(raw_n.get("outputs"), list) else None,
+            })
+
+            norm_nodes.append(node_copy)
+            norm_nodes_by_id[new_id] = node_copy
+            clean_type_by_id[new_id] = clean_ntype
+
+        # 2. Normalize links: remap IDs, resolve slot collisions on multi-input nodes, assign positive int link IDs
+        used_link_ids: set = set()
+        used_target_slots: Dict[int, set] = defaultdict(set)
+        norm_links: List[List[Any]] = []
+
+        valid_parsed_links = []
+        for l in parsed_links:
+            orig_id = old_to_new_id.get(l["origin_id"])
+            targ_id = old_to_new_id.get(l["target_id"])
+            if orig_id is None or targ_id is None:
+                continue
+            valid_parsed_links.append((l, orig_id, targ_id))
+
+        preliminary_link_ids: List[Optional[int]] = []
+        for l, _, _ in valid_parsed_links:
+            plid = cls._try_parse_positive_int(l.get("id"))
+            if plid is not None and plid not in used_link_ids:
+                used_link_ids.add(plid)
+                preliminary_link_ids.append(plid)
+            else:
+                preliminary_link_ids.append(None)
+
+        next_link_id = 1
+        max_target_slot_by_node: Dict[int, int] = defaultdict(lambda: -1)
+        max_origin_slot_by_node: Dict[int, int] = defaultdict(lambda: -1)
+
+        for idx, (l, orig_id, targ_id) in enumerate(valid_parsed_links):
+            lid = preliminary_link_ids[idx]
+            if lid is None:
+                while next_link_id in used_link_ids:
+                    next_link_id += 1
+                lid = next_link_id
+                used_link_ids.add(lid)
+                next_link_id += 1
+
+            orig_clean = clean_type_by_id.get(orig_id, "")
+            targ_clean = clean_type_by_id.get(targ_id, "")
+            is_multi_input = (
+                targ_clean in cls.MERGE_LAYER_CLASSES
+                or targ_clean in cls.ATTENTION_MULTI_INPUT_TYPES
+            )
+
+            raw_orig_outputs = norm_nodes_by_id[orig_id].get("_raw_outputs") or []
+            orig_slot = max(0, int(l.get("origin_slot", 0)))
+            if orig_clean not in ("output", "modeloutput") and len(raw_orig_outputs) <= 1:
+                orig_slot = 0
+
+            targ_slot = max(0, int(l.get("target_slot", 0)))
+            if is_multi_input:
+                if targ_slot in used_target_slots[targ_id]:
+                    candidate = 0
+                    while candidate in used_target_slots[targ_id]:
+                        candidate += 1
+                    targ_slot = candidate
+                used_target_slots[targ_id].add(targ_slot)
+            else:
+                raw_targ_inputs = norm_nodes_by_id[targ_id].get("_raw_inputs") or []
+                if len(raw_targ_inputs) <= 1:
+                    targ_slot = 0
+                used_target_slots[targ_id].add(targ_slot)
+
+            link_type = str(l.get("type") or "Tensor")
+            norm_links.append([lid, orig_id, orig_slot, targ_id, targ_slot, link_type])
+            if targ_slot > max_target_slot_by_node[targ_id]:
+                max_target_slot_by_node[targ_id] = targ_slot
+            if orig_slot > max_origin_slot_by_node[orig_id]:
+                max_origin_slot_by_node[orig_id] = orig_slot
+
+        # 3. Build canonical inputs/outputs slots on every node and wire link IDs bidirectionally
+        for n in norm_nodes:
+            nid = n["id"]
+            clean_ntype = clean_type_by_id.get(nid, "")
+            raw_inputs = n.pop("_raw_inputs", None) or []
+            raw_outputs = n.pop("_raw_outputs", None) or []
+            needed_in = max_target_slot_by_node[nid] + 1
+            needed_out = max_origin_slot_by_node[nid] + 1
+
+            # Build inputs
+            if clean_ntype in ("input", "inputlayer") and needed_in <= 0:
+                inputs_list: List[Dict[str, Any]] = []
+            elif clean_ntype in cls.ATTENTION_MULTI_INPUT_TYPES:
+                base_names = ["query", "value"]
+                count = max(2, len(raw_inputs), needed_in)
+                inputs_list = []
+                for i in range(count):
+                    existing = dict(raw_inputs[i]) if i < len(raw_inputs) and isinstance(raw_inputs[i], dict) else {}
+                    default_name = base_names[i] if i < len(base_names) else f"in{i + 1}"
+                    existing["name"] = existing.get("name") or default_name
+                    existing["type"] = existing.get("type") or "Tensor"
+                    existing["link"] = None
+                    inputs_list.append(existing)
+            elif clean_ntype in cls.MERGE_LAYER_CLASSES:
+                count = max(2, len(raw_inputs), needed_in)
+                inputs_list = []
+                for i in range(count):
+                    existing = dict(raw_inputs[i]) if i < len(raw_inputs) and isinstance(raw_inputs[i], dict) else {}
+                    existing["name"] = existing.get("name") or f"in{i + 1}"
+                    existing["type"] = existing.get("type") or "Tensor"
+                    existing["link"] = None
+                    inputs_list.append(existing)
+                n["size"][1] = max(n["size"][1], 40 + count * 24)
+            else:
+                count = max(1, len(raw_inputs), needed_in)
+                inputs_list = []
+                for i in range(count):
+                    existing = dict(raw_inputs[i]) if i < len(raw_inputs) and isinstance(raw_inputs[i], dict) else {}
+                    default_name = "in" if count == 1 else f"in{i + 1}"
+                    existing["name"] = existing.get("name") or default_name
+                    existing["type"] = existing.get("type") or "Tensor"
+                    existing["link"] = None
+                    inputs_list.append(existing)
+
+            # Build outputs
+            if clean_ntype in ("output", "modeloutput") and needed_out <= 0:
+                outputs_list: List[Dict[str, Any]] = []
+            else:
+                default_out_name = "tensor" if clean_ntype in ("input", "inputlayer") else (
+                    "prob" if clean_ntype in ("clustering", "clusteringlayer") else "out"
+                )
+                count = max(1, len(raw_outputs), needed_out)
+                outputs_list = []
+                for i in range(count):
+                    existing = dict(raw_outputs[i]) if i < len(raw_outputs) and isinstance(raw_outputs[i], dict) else {}
+                    existing["name"] = existing.get("name") or (default_out_name if i == 0 else f"out{i + 1}")
+                    existing["type"] = existing.get("type") or "Tensor"
+                    existing["links"] = []
+                    outputs_list.append(existing)
+
+            n["inputs"] = inputs_list
+            n["outputs"] = outputs_list
+
+        for lid, orig_id, orig_slot, targ_id, targ_slot, _ in norm_links:
+            orig_node = norm_nodes_by_id[orig_id]
+            targ_node = norm_nodes_by_id[targ_id]
+            if 0 <= targ_slot < len(targ_node["inputs"]):
+                targ_node["inputs"][targ_slot]["link"] = lid
+            if 0 <= orig_slot < len(orig_node["outputs"]):
+                out_links = orig_node["outputs"][orig_slot]["links"]
+                if lid not in out_links:
+                    out_links.append(lid)
+
+        # 4. Topological order & auto-layout for nodes missing valid/distinct positions
+        adj: Dict[int, List[int]] = defaultdict(list)
+        in_deg: Dict[int, int] = {n["id"]: 0 for n in norm_nodes}
+        seen_edges: set = set()
+        for _, orig_id, _, targ_id, _, _ in norm_links:
+            edge = (orig_id, targ_id)
+            if edge not in seen_edges:
+                seen_edges.add(edge)
+                adj[orig_id].append(targ_id)
+                in_deg[targ_id] += 1
+
+        depth: Dict[int, int] = {n["id"]: 0 for n in norm_nodes}
+        queue = deque([n["id"] for n in norm_nodes if in_deg[n["id"]] == 0])
+        topo_ids: List[int] = []
+        while queue:
+            u = queue.popleft()
+            topo_ids.append(u)
+            for v in adj[u]:
+                if depth[v] < depth[u] + 1:
+                    depth[v] = depth[u] + 1
+                in_deg[v] -= 1
+                if in_deg[v] == 0:
+                    queue.append(v)
+
+        if len(topo_ids) < len(norm_nodes):
+            max_d = max(depth.values(), default=0)
+            for n in norm_nodes:
+                if n["id"] not in topo_ids:
+                    max_d += 1
+                    depth[n["id"]] = max_d
+                    topo_ids.append(n["id"])
+
+        topo_index = {nid: idx for idx, nid in enumerate(topo_ids)}
+        for n in norm_nodes:
+            if not isinstance(n.get("order"), int) or isinstance(n.get("order"), bool):
+                n["order"] = topo_index.get(n["id"], 0)
+
+        # Detect if all nodes with valid pos are collapsed onto one identical coordinate
+        valid_positions = {tuple(n["pos"]) for n in norm_nodes if had_valid_pos.get(n["id"]) and n["pos"] is not None}
+        all_stacked = len(norm_nodes) > 1 and len(valid_positions) <= 1
+        needs_layout_ids = {
+            n["id"] for n in norm_nodes if (not had_valid_pos.get(n["id"])) or all_stacked
+        }
+
+        if needs_layout_ids:
+            occupied = {
+                tuple(n["pos"])
+                for n in norm_nodes
+                if n["id"] not in needs_layout_ids and n["pos"] is not None
+            }
+            depth_groups: Dict[int, List[int]] = defaultdict(list)
+            for nid in topo_ids:
+                if nid in needs_layout_ids:
+                    depth_groups[depth[nid]].append(nid)
+
+            start_x, start_y, col_w, row_h = 80, 140, 260, 160
+            for d in sorted(depth_groups.keys()):
+                for row_idx, nid in enumerate(depth_groups[d]):
+                    x = start_x + d * col_w
+                    y = start_y + row_idx * row_h
+                    while (x, y) in occupied:
+                        y += row_h
+                    norm_nodes_by_id[nid]["pos"] = [x, y]
+                    occupied.add((x, y))
+
+        # 5. Compute last_node_id / last_link_id and assemble canonical LiteGraph object
+        existing_last_node = cls._try_parse_positive_int(data.get("last_node_id")) or 0
+        existing_last_link = cls._try_parse_positive_int(data.get("last_link_id")) or 0
+        max_node_id = max([existing_last_node] + [n["id"] for n in norm_nodes])
+        max_link_id = max([existing_last_link] + [l[0] for l in norm_links])
+
+        result: Dict[str, Any] = {
+            k: v
+            for k, v in data.items()
+            if k not in ("nodes", "links", "edges", "connections", "last_node_id", "last_link_id")
+        }
+        result["last_node_id"] = max_node_id
+        result["last_link_id"] = max_link_id
+        result["nodes"] = norm_nodes
+        result["links"] = norm_links
+        if not isinstance(result.get("groups"), list):
+            result["groups"] = []
+        if not isinstance(result.get("config"), dict):
+            result["config"] = {}
+        if not isinstance(result.get("extra"), dict):
+            result["extra"] = {}
+        result.setdefault("version", 0.4)
+        result["flowMode"] = result.get("flowMode") or result.get("flow_mode") or "lr"
+        return result
 
     @staticmethod
     def clean_node_type(node_type: str) -> str:
@@ -601,7 +1157,7 @@ class KerasModelBuilder:
             padding = props.get("padding", "same")
             return layers.MaxPooling1D(pool_size=pool_size, padding=padding, name=name)
 
-        elif t in ("averagepooling1d", "avgpool1d"):
+        elif t in ("averagepooling1d", "avgpooling1d", "avgpool1d"):
             pool_size = int(props.get("pool_size", 2))
             padding = props.get("padding", "same")
             return layers.AveragePooling1D(pool_size=pool_size, padding=padding, name=name)
@@ -611,7 +1167,7 @@ class KerasModelBuilder:
             padding = props.get("padding", "valid")
             return layers.MaxPooling2D(pool_size=pool_size, padding=padding, name=name)
 
-        elif t in ("averagepooling2d", "avgpool2d"):
+        elif t in ("averagepooling2d", "avgpooling2d", "avgpool2d"):
             pool_size = KerasModelBuilder._parse_int_or_tuple(props.get("pool_size", 2), 2)
             padding = props.get("padding", "valid")
             return layers.AveragePooling2D(pool_size=pool_size, padding=padding, name=name)
@@ -619,13 +1175,13 @@ class KerasModelBuilder:
         elif t in ("globalmaxpooling1d", "globalmaxpool1d"):
             return layers.GlobalMaxPooling1D(name=name)
 
-        elif t in ("globalaveragepooling1d", "globalavgpool1d"):
+        elif t in ("globalaveragepooling1d", "globalavgpooling1d", "globalavgpool1d"):
             return layers.GlobalAveragePooling1D(name=name)
 
         elif t in ("globalmaxpooling2d", "globalmaxpool2d"):
             return layers.GlobalMaxPooling2D(name=name)
 
-        elif t in ("globalaveragepooling2d", "globalavgpool2d"):
+        elif t in ("globalaveragepooling2d", "globalavgpooling2d", "globalavgpool2d"):
             return layers.GlobalAveragePooling2D(name=name)
 
         elif t in ("zeropadding1d", "zeropadding"):
