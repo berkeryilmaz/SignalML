@@ -652,8 +652,13 @@ class NNEditor {
         return ["concatenate", "add", "subtract", "multiply", "average", "maximum", "minimum", "dot"].includes(t);
     }
 
+    isAttentionNodeType(nodeType) {
+        const t = String(nodeType || "").toLowerCase().replace(/^keras\//, "").replace(/[\s_]+/g, "");
+        return ["multiheadattention", "mha", "attention", "additiveattention"].includes(t);
+    }
+
     normalizeKerasNodeType(rawType) {
-        let t = String(rawType || "").toLowerCase().trim();
+        let t = String(rawType || "").toLowerCase().trim().replace(/\s+/g, "");
         if (!t.startsWith("keras/")) {
             t = "keras/" + t;
         }
@@ -673,12 +678,15 @@ class NNEditor {
             "keras/time_distributed": "keras/timedistributed",
             "keras/repeatvector": "keras/repeat_vector",
             "keras/batchnormalization": "keras/batchnorm",
+            "keras/batch_norm": "keras/batchnorm",
             "keras/bn": "keras/batchnorm",
             "keras/layernormalization": "keras/layernorm",
+            "keras/layer_norm": "keras/layernorm",
             "keras/ln": "keras/layernorm",
             "keras/groupnorm": "keras/group_norm",
             "keras/groupnormalization": "keras/group_norm",
             "keras/unitnormalization": "keras/unitnorm",
+            "keras/unit_norm": "keras/unitnorm",
             "keras/gaussiannoise": "keras/gaussian_noise",
             "keras/gaussiandropout": "keras/gaussian_dropout",
             "keras/leakyrelu": "keras/leaky_relu",
@@ -688,8 +696,11 @@ class NNEditor {
             "keras/avg_pooling1d": "keras/averagepooling1d",
             "keras/avgpool1d": "keras/averagepooling1d",
             "keras/globalmaxpooling1d": "keras/global_maxpooling1d",
+            "keras/globalmaxpool1d": "keras/global_maxpooling1d",
             "keras/globalaveragepooling1d": "keras/global_averagepooling1d",
             "keras/globalavgpooling1d": "keras/global_averagepooling1d",
+            "keras/global_avg_pooling1d": "keras/global_averagepooling1d",
+            "keras/globalavgpool1d": "keras/global_averagepooling1d",
             "keras/max_pooling2d": "keras/maxpooling2d",
             "keras/maxpool2d": "keras/maxpooling2d",
             "keras/avgpooling2d": "keras/averagepooling2d",
@@ -699,13 +710,20 @@ class NNEditor {
             "keras/globalmaxpool2d": "keras/global_maxpooling2d",
             "keras/globalaveragepooling2d": "keras/global_averagepooling2d",
             "keras/globalavgpooling2d": "keras/global_averagepooling2d",
+            "keras/global_avg_pooling2d": "keras/global_averagepooling2d",
             "keras/globalavgpool2d": "keras/global_averagepooling2d",
             "keras/zeropadding": "keras/zeropadding1d",
+            "keras/zero_padding1d": "keras/zeropadding1d",
+            "keras/zero_padding2d": "keras/zeropadding2d",
+            "keras/up_sampling1d": "keras/upsampling1d",
+            "keras/up_sampling2d": "keras/upsampling2d",
+            "keras/simple_rnn": "keras/simplernn",
             "keras/multiheadattention": "keras/multihead_attention",
             "keras/mha": "keras/multihead_attention",
             "keras/additiveattention": "keras/additive_attention",
             "keras/positionalencoding": "keras/positional_encoding",
             "keras/clusteringlayer": "keras/clustering",
+            "keras/clustering_layer": "keras/clustering",
             "keras/customsignallayer": "keras/custom_layer",
             "keras/customlayer": "keras/custom_layer"
         };
@@ -2124,6 +2142,421 @@ class NNEditor {
         };
     }
 
+    _parseSlotIndex(rawSlot, defaultIdx = 0, slotDefs = null) {
+        if (rawSlot === null || rawSlot === undefined || typeof rawSlot === "boolean") {
+            return defaultIdx;
+        }
+        if (typeof rawSlot === "number" && Number.isFinite(rawSlot)) {
+            return Math.max(0, Math.trunc(rawSlot));
+        }
+        if (typeof rawSlot === "string") {
+            const s = rawSlot.trim();
+            if (!s) return defaultIdx;
+            if (/^\d+$/.test(s)) return Math.max(0, parseInt(s, 10));
+            const sLower = s.toLowerCase();
+            if (Array.isArray(slotDefs)) {
+                for (let i = 0; i < slotDefs.length; i++) {
+                    if (slotDefs[i] && String(slotDefs[i].name || "").trim().toLowerCase() === sLower) {
+                        return i;
+                    }
+                }
+            }
+            if (sLower === "query") return 0;
+            if (sLower === "value" || sLower === "key") return 1;
+            const mIn = sLower.match(/^(?:in|input)[_-]?(\d+)$/);
+            if (mIn) {
+                const n = parseInt(mIn[1], 10);
+                return n >= 1 ? n - 1 : 0;
+            }
+            const mSlot = sLower.match(/^(?:slot|port)[_-]?(\d+)$/);
+            if (mSlot) {
+                return Math.max(0, parseInt(mSlot[1], 10));
+            }
+        }
+        return defaultIdx;
+    }
+
+    _tryPositiveInt(val) {
+        if (typeof val === "boolean" || val === null || val === undefined) return null;
+        if (typeof val === "number" && Number.isInteger(val) && val > 0) return val;
+        if (typeof val === "string" && /^\d+$/.test(val.trim())) {
+            const iv = parseInt(val.trim(), 10);
+            return iv > 0 ? iv : null;
+        }
+        return null;
+    }
+
+    normalizeGraphForLiteGraph(rawGraphData) {
+        const data = JSON.parse(JSON.stringify(rawGraphData || {}));
+        let rawNodes = data.nodes || [];
+        if (!Array.isArray(rawNodes) && typeof rawNodes === "object") {
+            rawNodes = Object.values(rawNodes);
+        }
+        if (!Array.isArray(rawNodes)) rawNodes = [];
+        rawNodes = rawNodes.filter(n => n && typeof n === "object");
+
+        let rawLinks = data.links;
+        if (!rawLinks || (Array.isArray(rawLinks) && rawLinks.length === 0)) {
+            rawLinks = data.edges;
+        }
+        if (!rawLinks || (Array.isArray(rawLinks) && rawLinks.length === 0)) {
+            rawLinks = data.connections;
+        }
+        if (!Array.isArray(rawLinks) && rawLinks && typeof rawLinks === "object") {
+            rawLinks = Object.values(rawLinks);
+        }
+        if (!Array.isArray(rawLinks)) rawLinks = [];
+
+        const grid = (this.canvas && this.canvas.snap_grid_size) || 20;
+
+        // 1. Assign unique positive integer node IDs
+        const usedNodeIds = new Set();
+        const prelimNodeIds = rawNodes.map(n => {
+            const pid = this._tryPositiveInt(n.id);
+            if (pid !== null && !usedNodeIds.has(pid)) {
+                usedNodeIds.add(pid);
+                return pid;
+            }
+            return null;
+        });
+
+        let nextNodeId = 1;
+        const oldToNewId = new Map();
+        const normNodes = [];
+        const nodeById = new Map();
+        const hadValidPos = new Map();
+
+        rawNodes.forEach((rawN, idx) => {
+            let newId = prelimNodeIds[idx];
+            if (newId === null) {
+                while (usedNodeIds.has(nextNodeId)) nextNodeId++;
+                newId = nextNodeId++;
+                usedNodeIds.add(newId);
+            }
+            if (rawN.id !== undefined && rawN.id !== null) {
+                oldToNewId.set(String(rawN.id), newId);
+            }
+
+            const normType = rawN.type ? this.normalizeKerasNodeType(rawN.type) : rawN.type;
+            const props = (rawN.properties && typeof rawN.properties === "object") ? { ...rawN.properties } : {};
+            const posValid = Array.isArray(rawN.pos) && rawN.pos.length >= 2
+                && typeof rawN.pos[0] === "number" && Number.isFinite(rawN.pos[0])
+                && typeof rawN.pos[1] === "number" && Number.isFinite(rawN.pos[1]);
+            hadValidPos.set(newId, posValid);
+
+            const posVal = posValid
+                ? [Math.round(rawN.pos[0] / grid) * grid, Math.round(rawN.pos[1] / grid) * grid]
+                : null;
+
+            const sizeValid = Array.isArray(rawN.size) && rawN.size.length >= 2
+                && typeof rawN.size[0] === "number" && rawN.size[0] > 0
+                && typeof rawN.size[1] === "number" && rawN.size[1] > 0;
+            const sizeVal = sizeValid
+                ? [rawN.size[0], rawN.size[1]]
+                : [180, Math.max(60, 50 + Object.keys(props).length * 20)];
+
+            const nodeCopy = {
+                ...rawN,
+                id: newId,
+                type: normType,
+                pos: posVal,
+                size: sizeVal,
+                properties: props,
+                flags: (rawN.flags && typeof rawN.flags === "object") ? { ...rawN.flags } : {},
+                mode: typeof rawN.mode === "number" ? rawN.mode : 0,
+                _rawInputs: Array.isArray(rawN.inputs) ? rawN.inputs : null,
+                _rawOutputs: Array.isArray(rawN.outputs) ? rawN.outputs : null
+            };
+            normNodes.push(nodeCopy);
+            nodeById.set(newId, nodeCopy);
+        });
+
+        // 2. Parse & normalize links (supports LiteGraph arrays, 5-tuples, and dict edges)
+        const parsedLinks = [];
+        for (const l of rawLinks) {
+            if (!l) continue;
+            if (Array.isArray(l) && l.length >= 5) {
+                const origId = oldToNewId.get(String(l[1]));
+                const targId = oldToNewId.get(String(l[3]));
+                if (origId === undefined || targId === undefined) continue;
+                const origNode = nodeById.get(origId);
+                const targNode = nodeById.get(targId);
+                parsedLinks.push({
+                    rawId: l[0],
+                    origin_id: origId,
+                    origin_slot: this._parseSlotIndex(l[2], 0, origNode._rawOutputs),
+                    target_id: targId,
+                    target_slot: this._parseSlotIndex(l[4], 0, targNode._rawInputs),
+                    type: (l.length > 5 && l[5]) ? String(l[5]) : "Tensor"
+                });
+            } else if (typeof l === "object") {
+                const rawOrig = l.origin_id ?? l.source ?? l.source_id ?? l.from ?? l.from_id ?? l.src;
+                const rawTarg = l.target_id ?? l.target ?? l.to ?? l.to_id ?? l.dst;
+                if (rawOrig === undefined || rawOrig === null || rawTarg === undefined || rawTarg === null) continue;
+                const origId = oldToNewId.get(String(rawOrig));
+                const targId = oldToNewId.get(String(rawTarg));
+                if (origId === undefined || targId === undefined) continue;
+                const origNode = nodeById.get(origId);
+                const targNode = nodeById.get(targId);
+                const rawOrigSlot = l.origin_slot ?? l.source_slot ?? l.from_slot ?? l.source_port ?? l.from_port ?? l.sourceHandle ?? 0;
+                const rawTargSlot = l.target_slot ?? l.to_slot ?? l.target_port ?? l.to_port ?? l.targetHandle ?? 0;
+                parsedLinks.push({
+                    rawId: l.id,
+                    origin_id: origId,
+                    origin_slot: this._parseSlotIndex(rawOrigSlot, 0, origNode._rawOutputs),
+                    target_id: targId,
+                    target_slot: this._parseSlotIndex(rawTargSlot, 0, targNode._rawInputs),
+                    type: l.type ? String(l.type) : "Tensor"
+                });
+            }
+        }
+
+        const usedLinkIds = new Set();
+        const prelimLinkIds = parsedLinks.map(l => {
+            const pid = this._tryPositiveInt(l.rawId);
+            if (pid !== null && !usedLinkIds.has(pid)) {
+                usedLinkIds.add(pid);
+                return pid;
+            }
+            return null;
+        });
+
+        let nextLinkId = 1;
+        const usedTargetSlots = new Map();
+        const maxTargetSlotByNode = new Map();
+        const maxOriginSlotByNode = new Map();
+        const normLinks = [];
+
+        parsedLinks.forEach((l, idx) => {
+            let lid = prelimLinkIds[idx];
+            if (lid === null) {
+                while (usedLinkIds.has(nextLinkId)) nextLinkId++;
+                lid = nextLinkId++;
+                usedLinkIds.add(lid);
+            }
+
+            const origNode = nodeById.get(l.origin_id);
+            const targNode = nodeById.get(l.target_id);
+            const origIsOutput = origNode.type === "keras/output";
+            const isMultiInput = this.isMergeNodeType(targNode.type) || this.isAttentionNodeType(targNode.type);
+
+            let origSlot = Math.max(0, l.origin_slot || 0);
+            if (!origIsOutput && (!origNode._rawOutputs || origNode._rawOutputs.length <= 1)) {
+                origSlot = 0;
+            }
+
+            if (!usedTargetSlots.has(l.target_id)) usedTargetSlots.set(l.target_id, new Set());
+            const targSlotSet = usedTargetSlots.get(l.target_id);
+
+            let targSlot = Math.max(0, l.target_slot || 0);
+            if (isMultiInput) {
+                if (targSlotSet.has(targSlot)) {
+                    let cand = 0;
+                    while (targSlotSet.has(cand)) cand++;
+                    targSlot = cand;
+                }
+                targSlotSet.add(targSlot);
+            } else {
+                if (!targNode._rawInputs || targNode._rawInputs.length <= 1) {
+                    targSlot = 0;
+                }
+                targSlotSet.add(targSlot);
+            }
+
+            normLinks.push([lid, l.origin_id, origSlot, l.target_id, targSlot, l.type || "Tensor"]);
+            maxTargetSlotByNode.set(l.target_id, Math.max(maxTargetSlotByNode.get(l.target_id) ?? -1, targSlot));
+            maxOriginSlotByNode.set(l.origin_id, Math.max(maxOriginSlotByNode.get(l.origin_id) ?? -1, origSlot));
+        });
+
+        // 3. Build canonical inputs/outputs slots on every node and wire link IDs
+        normNodes.forEach(n => {
+            const rawInputs = n._rawInputs || [];
+            const rawOutputs = n._rawOutputs || [];
+            delete n._rawInputs;
+            delete n._rawOutputs;
+
+            const neededIn = (maxTargetSlotByNode.get(n.id) ?? -1) + 1;
+            const neededOut = (maxOriginSlotByNode.get(n.id) ?? -1) + 1;
+            const isInput = n.type === "keras/input";
+            const isOutput = n.type === "keras/output";
+            const isMerge = this.isMergeNodeType(n.type);
+            const isAttn = this.isAttentionNodeType(n.type);
+            const isClust = n.type === "keras/clustering";
+
+            let inputsList = [];
+            if (isInput && neededIn <= 0) {
+                inputsList = [];
+            } else if (isAttn) {
+                const baseNames = ["query", "value"];
+                const count = Math.max(2, rawInputs.length, neededIn);
+                for (let i = 0; i < count; i++) {
+                    const existing = (rawInputs[i] && typeof rawInputs[i] === "object") ? { ...rawInputs[i] } : {};
+                    existing.name = existing.name || baseNames[i] || `in${i + 1}`;
+                    existing.type = existing.type || "Tensor";
+                    existing.link = null;
+                    inputsList.push(existing);
+                }
+            } else if (isMerge) {
+                const count = Math.max(2, rawInputs.length, neededIn);
+                for (let i = 0; i < count; i++) {
+                    const existing = (rawInputs[i] && typeof rawInputs[i] === "object") ? { ...rawInputs[i] } : {};
+                    existing.name = existing.name || `in${i + 1}`;
+                    existing.type = existing.type || "Tensor";
+                    existing.link = null;
+                    inputsList.push(existing);
+                }
+                n.size[1] = Math.max(n.size[1], 40 + count * 24);
+            } else {
+                const count = Math.max(1, rawInputs.length, neededIn);
+                for (let i = 0; i < count; i++) {
+                    const existing = (rawInputs[i] && typeof rawInputs[i] === "object") ? { ...rawInputs[i] } : {};
+                    existing.name = existing.name || (count === 1 ? "in" : `in${i + 1}`);
+                    existing.type = existing.type || "Tensor";
+                    existing.link = null;
+                    inputsList.push(existing);
+                }
+            }
+
+            let outputsList = [];
+            if (isOutput && neededOut <= 0) {
+                outputsList = [];
+            } else {
+                const defaultOutName = isInput ? "tensor" : (isClust ? "prob" : "out");
+                const count = Math.max(1, rawOutputs.length, neededOut);
+                for (let i = 0; i < count; i++) {
+                    const existing = (rawOutputs[i] && typeof rawOutputs[i] === "object") ? { ...rawOutputs[i] } : {};
+                    existing.name = existing.name || (i === 0 ? defaultOutName : `out${i + 1}`);
+                    existing.type = existing.type || "Tensor";
+                    existing.links = [];
+                    outputsList.push(existing);
+                }
+            }
+
+            n.inputs = inputsList;
+            n.outputs = outputsList;
+        });
+
+        normLinks.forEach(([lid, origId, origSlot, targId, targSlot]) => {
+            const origNode = nodeById.get(origId);
+            const targNode = nodeById.get(targId);
+            if (targNode && targNode.inputs && targNode.inputs[targSlot]) {
+                targNode.inputs[targSlot].link = lid;
+            }
+            if (origNode && origNode.outputs && origNode.outputs[origSlot]) {
+                if (!Array.isArray(origNode.outputs[origSlot].links)) {
+                    origNode.outputs[origSlot].links = [];
+                }
+                if (!origNode.outputs[origSlot].links.includes(lid)) {
+                    origNode.outputs[origSlot].links.push(lid);
+                }
+            }
+        });
+
+        // 4. Topological auto-layout for nodes without valid/distinct coordinates
+        const adj = new Map();
+        const inDeg = new Map();
+        normNodes.forEach(n => {
+            adj.set(n.id, []);
+            inDeg.set(n.id, 0);
+        });
+        const seenEdges = new Set();
+        normLinks.forEach(([, origId, , targId]) => {
+            const key = `${origId}->${targId}`;
+            if (!seenEdges.has(key)) {
+                seenEdges.add(key);
+                adj.get(origId).push(targId);
+                inDeg.set(targId, (inDeg.get(targId) || 0) + 1);
+            }
+        });
+
+        const depth = new Map();
+        const queue = [];
+        normNodes.forEach(n => {
+            depth.set(n.id, 0);
+            if ((inDeg.get(n.id) || 0) === 0) queue.push(n.id);
+        });
+        const topoIds = [];
+        while (queue.length > 0) {
+            const u = queue.shift();
+            topoIds.push(u);
+            for (const v of (adj.get(u) || [])) {
+                if (depth.get(v) < depth.get(u) + 1) {
+                    depth.set(v, depth.get(u) + 1);
+                }
+                inDeg.set(v, inDeg.get(v) - 1);
+                if (inDeg.get(v) === 0) queue.push(v);
+            }
+        }
+        if (topoIds.length < normNodes.length) {
+            let maxD = 0;
+            depth.forEach(d => { if (d > maxD) maxD = d; });
+            normNodes.forEach(n => {
+                if (!topoIds.includes(n.id)) {
+                    maxD += 1;
+                    depth.set(n.id, maxD);
+                    topoIds.push(n.id);
+                }
+            });
+        }
+
+        const validPosSet = new Set();
+        normNodes.forEach(n => {
+            if (hadValidPos.get(n.id) && Array.isArray(n.pos)) {
+                validPosSet.add(`${n.pos[0]},${n.pos[1]}`);
+            }
+        });
+        const allStacked = normNodes.length > 1 && validPosSet.size <= 1;
+        const needsLayout = new Set(
+            normNodes.filter(n => !hadValidPos.get(n.id) || allStacked).map(n => n.id)
+        );
+
+        if (needsLayout.size > 0) {
+            const occupied = new Set();
+            normNodes.forEach(n => {
+                if (!needsLayout.has(n.id) && Array.isArray(n.pos)) {
+                    occupied.add(`${n.pos[0]},${n.pos[1]}`);
+                }
+            });
+            const depthGroups = new Map();
+            topoIds.forEach(nid => {
+                if (!needsLayout.has(nid)) return;
+                const d = depth.get(nid) || 0;
+                if (!depthGroups.has(d)) depthGroups.set(d, []);
+                depthGroups.get(d).push(nid);
+            });
+            const startX = 80, startY = 140, colW = 260, rowH = 160;
+            Array.from(depthGroups.keys()).sort((a, b) => a - b).forEach(d => {
+                depthGroups.get(d).forEach((nid, rowIdx) => {
+                    let x = Math.round((startX + d * colW) / grid) * grid;
+                    let y = Math.round((startY + rowIdx * rowH) / grid) * grid;
+                    while (occupied.has(`${x},${y}`)) {
+                        y += rowH;
+                    }
+                    nodeById.get(nid).pos = [x, y];
+                    occupied.add(`${x},${y}`);
+                });
+            });
+        }
+
+        const existingLastNode = this._tryPositiveInt(data.last_node_id) || 0;
+        const existingLastLink = this._tryPositiveInt(data.last_link_id) || 0;
+        const maxNodeId = normNodes.reduce((acc, n) => Math.max(acc, n.id), existingLastNode);
+        const maxLinkId = normLinks.reduce((acc, l) => Math.max(acc, l[0]), existingLastLink);
+
+        delete data.edges;
+        delete data.connections;
+        data.last_node_id = maxNodeId;
+        data.last_link_id = maxLinkId;
+        data.nodes = normNodes;
+        data.links = normLinks;
+        if (!Array.isArray(data.groups)) data.groups = [];
+        if (!data.config || typeof data.config !== "object") data.config = {};
+        if (!data.extra || typeof data.extra !== "object") data.extra = {};
+        if (data.version === undefined) data.version = 0.4;
+        data.flowMode = data.flowMode || data.flow_mode || "lr";
+        return data;
+    }
+
     loadGraph(graphData) {
         if (!graphData) return;
         if (typeof graphData === "string") {
@@ -2153,27 +2586,10 @@ class NNEditor {
         this.flowMode = loadedFlow;
         if (this.graph) this.graph.flowMode = loadedFlow;
 
-        if (graphData.nodes && Array.isArray(graphData.nodes)) {
-            const grid = (this.canvas && this.canvas.snap_grid_size) || 20;
-            for (let n of graphData.nodes) {
-                if (!n.type) continue;
-                n.type = this.normalizeKerasNodeType(n.type);
-
-                if (!n.pos || !Array.isArray(n.pos)) {
-                    n.pos = [100 + Math.random() * 200, 100 + Math.random() * 200];
-                }
-                // Snap loaded node positions to 20px grid
-                n.pos[0] = Math.round(n.pos[0] / grid) * grid;
-                n.pos[1] = Math.round(n.pos[1] / grid) * grid;
-
-                if (!n.properties || typeof n.properties !== "object") {
-                    n.properties = {};
-                }
-            }
-        }
+        const normalizedGraph = this.normalizeGraphForLiteGraph(graphData);
 
         this.graph.clear();
-        this.graph.configure(graphData);
+        this.graph.configure(normalizedGraph);
 
         if (this.graph && this.graph._nodes) {
             this.graph._nodes.forEach(node => {
