@@ -565,14 +565,20 @@ def train_model(
     epochs = max(1, to_int(props.get("epochs"), 10))
     batch_size = max(1, to_int(props.get("batch_size"), 32))
     lr = to_float(props.get("learning_rate"), 1e-3)
-    val_split = min(max(to_float(props.get("validation_split"), 0.2), 0.0), 0.5)
+    val_split = min(max(to_float(props.get("validation_split", props.get("val_split")), 0.2), 0.0), 0.5)
+    test_split = min(max(to_float(props.get("test_split"), 0.0), 0.0), 0.5)
+    if (val_split + test_split) >= 1.0:
+        raise WorkflowModelError(
+            f"validation_split ({val_split}) + test_split ({test_split}) must be less than 1.0."
+        )
+    shuffle = to_bool(props.get("shuffle"), True)
+    stratify = to_bool(props.get("stratify"), False)
     latent_dim = max(2, to_int(props.get("latent_dim"), 16))
     optimizer = str(props.get("optimizer") or "adam")
-    seed = to_int(props.get("random_state"), 42)
-    try:
-        keras.utils.set_random_seed(seed)
-    except Exception:
-        pass
+    raw_seed = props.get("seed", props.get("random_state", 42))
+    seed = None if (raw_seed is None or raw_seed == "") else to_int(raw_seed, 42)
+    from app.services.split_utils import apply_random_seed, compute_train_val_test_split
+    apply_random_seed(seed)
 
     labels_arr = coerce_labels(labels, expected=n)
     source_model_id = resolve_model_id(model_input, props)
@@ -691,13 +697,35 @@ def train_model(
     else:
         train_dataset_id = source_dataset_id
 
-    use_val = val_split > 0 and n >= 5
+    strat_labels = y_cls if (stratify and task_type == "classification" and y_cls is not None) else None
+    train_idx, val_idx, test_idx, split_info = compute_train_val_test_split(
+        n_samples=n,
+        val_split=val_split if n >= 3 else 0.0,
+        test_split=test_split if n >= 3 else 0.0,
+        shuffle=shuffle,
+        seed=seed,
+        stratify=stratify,
+        labels=strat_labels,
+    )
+    X_train, y_train = X[train_idx], y[train_idx]
+    X_val = X[val_idx] if val_idx is not None else None
+    y_val = y[val_idx] if val_idx is not None else None
+    X_test = X[test_idx] if test_idx is not None else None
+    y_test = y[test_idx] if test_idx is not None else None
+    validation_data = (X_val, y_val) if X_val is not None else None
+    use_val = validation_data is not None
+
     t0 = time.time()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         hist = model.fit(
-            X, y, epochs=epochs, batch_size=min(batch_size, n), validation_split=val_split if use_val else 0.0,
-            shuffle=True, verbose=0,
+            X_train,
+            y_train,
+            epochs=epochs,
+            batch_size=min(batch_size, len(X_train)),
+            validation_data=validation_data,
+            shuffle=shuffle,
+            verbose=0,
         )
     train_seconds = time.time() - t0
     history = {k: [float(v) if np.isfinite(v) else None for v in vals] for k, vals in hist.history.items()}
@@ -730,16 +758,29 @@ def train_model(
     saved = _save_model_record(project_id, model, name, task_type, graph_json, summary)
     model_id = saved["model_id"]
 
-    # Evaluate on the training matrix for the run summary
-    y_pred = batched_predict(model, X, batch_size=max(32, batch_size))
-    if task_type == "classification":
-        evaluation = classification_metrics(y_cls, y_pred, class_labels)
+    # Evaluate on held-out test set if present, else validation set, else training set
+    if X_test is not None:
+        eval_idx, eval_X, eval_y = test_idx, X_test, y_test
+    elif X_val is not None:
+        eval_idx, eval_X, eval_y = val_idx, X_val, y_val
     else:
-        evaluation = regression_metrics(y, y_pred)
+        eval_idx, eval_X, eval_y = train_idx, X_train, y_train
+
+    y_pred = batched_predict(model, eval_X, batch_size=max(32, batch_size))
+    if task_type == "classification":
+        evaluation = classification_metrics(y_cls[eval_idx], y_pred, class_labels)
+    else:
+        evaluation = regression_metrics(eval_y, y_pred)
+    evaluation["evaluated_on"] = split_info["evaluated_on"]
+    evaluation["split_info"] = split_info
 
     config = {
         "source": "workflow", "workflow_node": node_id, "architecture": architecture_type,
-        "epochs": epochs, "batch_size": batch_size, "learning_rate": lr, "validation_split": val_split if use_val else 0.0,
+        "epochs": epochs, "batch_size": batch_size, "learning_rate": lr,
+        "validation_split": val_split if use_val else 0.0,
+        "val_split": val_split if use_val else 0.0,
+        "test_split": test_split if X_test is not None else 0.0,
+        "seed": seed, "random_state": seed, "shuffle": shuffle, "stratify": stratify,
         "latent_dim": latent_dim, "optimizer": optimizer, "loss": loss, "task_type": task_type,
         "input_notes": notes,
     }
@@ -779,6 +820,8 @@ def train_model(
         "final": final,
         "history": history,
         "evaluation": evaluation,
+        "split_info": split_info,
+        "seed": seed,
         "model_id": model_id,
         "training_run_id": run_id,
         "training_dataset_id": train_dataset_id,

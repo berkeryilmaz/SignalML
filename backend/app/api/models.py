@@ -1660,12 +1660,18 @@ def export_python_preview(payload: Dict[str, Any] = Body(...)):
     graph_data = payload.get("graph", payload)
     name = payload.get("model_name", "SignalML_Functional_Model")
     task_type = payload.get("task_type", "classification")
+    val_split = float(payload.get("val_split", 0.2))
+    test_split = float(payload.get("test_split", 0.0))
+    seed = payload.get("seed", 42)
 
     try:
         code = KerasModelBuilder.generate_functional_python_code(
             graph_data=graph_data,
             model_name=name,
-            task_type=task_type
+            task_type=task_type,
+            val_split=val_split,
+            test_split=test_split,
+            seed=seed,
         )
         return {"code": code}
     except Exception as e:
@@ -1673,7 +1679,12 @@ def export_python_preview(payload: Dict[str, Any] = Body(...)):
 
 
 @router.get("/{model_id}/export_python")
-def export_model_python(model_id: str):
+def export_model_python(
+    model_id: str,
+    val_split: Optional[float] = Query(default=None, ge=0.0, le=0.5),
+    test_split: Optional[float] = Query(default=None, ge=0.0, le=0.5),
+    seed: Optional[int] = Query(default=None, ge=0),
+):
     """Exports saved model architecture as a runnable Python Functional API script download."""
     with get_db_connection() as conn:
         row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
@@ -1685,11 +1696,30 @@ def export_model_python(model_id: str):
         name = model_record.get("name", "SignalML_Functional_Model")
         task_type = model_record.get("task_type", "classification")
 
+        # Fall back to latest training run's split/seed configuration if query params not provided
+        last_cfg: Dict[str, Any] = {}
+        try:
+            run_row = conn.execute(
+                "SELECT config_json FROM training_runs WHERE model_id = ? ORDER BY created_at DESC LIMIT 1",
+                (model_id,),
+            ).fetchone()
+            if run_row and run_row["config_json"]:
+                last_cfg = json.loads(run_row["config_json"])
+        except Exception:
+            last_cfg = {}
+
+        eff_val = val_split if isinstance(val_split, (int, float)) else float(last_cfg.get("val_split", last_cfg.get("validation_split", 0.2)))
+        eff_test = test_split if isinstance(test_split, (int, float)) else float(last_cfg.get("test_split", 0.0))
+        eff_seed = seed if isinstance(seed, int) else last_cfg.get("seed", last_cfg.get("random_state", 42))
+
         try:
             code = KerasModelBuilder.generate_functional_python_code(
                 graph_data=graph,
                 model_name=name,
-                task_type=task_type
+                task_type=task_type,
+                val_split=eff_val,
+                test_split=eff_test,
+                seed=eff_seed,
             )
             safe_name = name.replace(" ", "_")
             filename = f"{safe_name}_{model_id[:8]}_functional_api.py"

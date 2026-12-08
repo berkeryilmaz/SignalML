@@ -3655,3 +3655,256 @@ class DataManager:
             "available_signal_channels": available_signal_channels,
             "available_target_sources": available_target_sources
         }
+
+    @staticmethod
+    def split_dataset(
+        dataset_id: str,
+        test_size: float = 0.2,
+        val_size: float = 0.0,
+        seed: Optional[int] = 42,
+        shuffle: bool = True,
+        stratify: bool = False,
+        name_prefix: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Splits a registered dataset into persistent child datasets (Train, optional Val, optional Test)
+        using deterministic seeded splitting, preserving sample_ids, labels, multi-modal arrays,
+        extra columns, and export_only column metadata without mutating the source dataset.
+        """
+        from app.services.split_utils import compute_train_val_test_split
+
+        test_r = float(test_size or 0.0)
+        val_r = float(val_size or 0.0)
+        if test_r < 0.0 or val_r < 0.0 or (test_r + val_r) <= 0.0 or (test_r + val_r) >= 1.0:
+            raise ValueError(
+                f"Invalid split ratios: test_size={test_r}, val_size={val_r}. "
+                "Both must be >= 0, their sum must be > 0 and < 1.0."
+            )
+
+        record = DataManager.get_dataset(dataset_id)
+        if not record:
+            raise DatasetNotFoundError(f"Dataset {dataset_id} not found")
+
+        project_id = str(record["project_id"])
+        parent_name = str(record.get("name") or dataset_id)
+        prefix = (name_prefix or "").strip() or parent_name
+
+        file_path = resolve_storage_path(record.get("file_path"))
+        if not file_path or not file_path.exists():
+            cand = DATASETS_DIR / project_id / f"{dataset_id}.npz"
+            if cand.exists():
+                file_path = cand
+            else:
+                raise FileNotFoundError(f"Dataset file missing: {record.get('file_path')}")
+
+        with np.load(str(file_path), allow_pickle=False) as npz:
+            npz_contents = {k: npz[k] for k in npz.files}
+
+        primary_arr = npz_contents.get("data")
+        if primary_arr is None:
+            primary_arr = npz_contents.get("X_seq")
+        if primary_arr is None:
+            primary_arr = npz_contents.get("X_tabular")
+        if primary_arr is None:
+            raise ValueError("Dataset contains no data arrays to split.")
+
+        if primary_arr.ndim == 0:
+            raise ValueError("Dataset must have at least 2 samples to split.")
+        n_rows = int(primary_arr.shape[0])
+        min_required = 3 if (test_r > 0.0 and val_r > 0.0) else 2
+        if n_rows < min_required:
+            raise ValueError(
+                f"Dataset has only {n_rows} sample(s); at least {min_required} required for this split."
+            )
+
+        labels_arr = npz_contents.get("labels")
+        if labels_arr is None:
+            labels_arr = npz_contents.get("y")
+
+        # Resolve sample_ids & extra_columns from parent lineage BEFORE slicing so children are self-contained
+        try:
+            parent_sample_ids = DataManager.load_sample_ids(dataset_id, expected_count=n_rows)
+        except Exception:
+            parent_sample_ids = [str(i) for i in range(n_rows)]
+        if len(parent_sample_ids) < n_rows:
+            parent_sample_ids = list(parent_sample_ids) + [str(i) for i in range(len(parent_sample_ids), n_rows)]
+        elif len(parent_sample_ids) > n_rows:
+            parent_sample_ids = list(parent_sample_ids[:n_rows])
+
+        try:
+            parent_extra_cols = DataManager.load_extra_columns(dataset_id, expected_count=n_rows)
+        except Exception:
+            parent_extra_cols = {}
+
+        parent_meta = record.get("metadata") or {}
+        if isinstance(parent_meta, str):
+            try:
+                parent_meta = json.loads(parent_meta)
+            except Exception:
+                parent_meta = {}
+
+        export_only_cols = parent_meta.get("export_only_columns", [])
+        if "export_only_columns_json" in npz_contents:
+            try:
+                parsed_eo = json.loads(str(npz_contents["export_only_columns_json"].item()))
+                if isinstance(parsed_eo, list):
+                    export_only_cols = parsed_eo
+            except Exception:
+                pass
+
+        train_idx, val_idx, test_idx, split_info = compute_train_val_test_split(
+            n_samples=n_rows,
+            val_split=val_r,
+            test_split=test_r,
+            shuffle=shuffle,
+            seed=seed,
+            stratify=stratify,
+            labels=labels_arr if stratify else None,
+        )
+
+        role_indices: List[Tuple[str, np.ndarray]] = [("train", train_idx)]
+        if val_idx is not None and len(val_idx) > 0:
+            role_indices.append(("val", val_idx))
+        if test_idx is not None and len(test_idx) > 0:
+            role_indices.append(("test", test_idx))
+
+        dest_dir = DATASETS_DIR / project_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc).isoformat()
+        file_format = str(record.get("file_format") or "npz")
+        has_header = bool(record.get("has_header", False))
+        label_col = record.get("label_col")
+
+        splits_out: Dict[str, Dict[str, Any]] = {}
+        created_datasets: List[Dict[str, Any]] = []
+
+        # Row-aligned array keys to slice; other scalar/metadata keys copied verbatim
+        row_aligned_keys = {"data", "X_seq", "X_tabular", "labels", "y", "region_labels"}
+
+        with get_db_connection() as conn:
+            for role, idx in role_indices:
+                child_id = str(uuid.uuid4())
+                child_name = f"{prefix}_{role}"
+                child_path = dest_dir / f"{child_id}.npz"
+
+                child_npz: Dict[str, Any] = {}
+                for k, arr in npz_contents.items():
+                    if k in ("sample_ids", "extra_columns_json", "export_only_columns_json"):
+                        continue
+                    if k in row_aligned_keys and hasattr(arr, "ndim") and arr.ndim >= 1 and arr.shape[0] == n_rows:
+                        child_npz[k] = arr[idx]
+                    elif hasattr(arr, "ndim") and arr.ndim >= 1 and arr.shape[0] == n_rows:
+                        child_npz[k] = arr[idx]
+                    else:
+                        child_npz[k] = arr
+
+                sliced_sids = np.array([parent_sample_ids[int(i)] for i in idx], dtype=str)
+                child_npz["sample_ids"] = sliced_sids
+                child_npz["export_only_columns_json"] = np.array(json.dumps(export_only_cols))
+
+                sliced_extra: Dict[str, List[str]] = {}
+                for col_name, col_vals in parent_extra_cols.items():
+                    if isinstance(col_vals, list) and len(col_vals) >= n_rows:
+                        sliced_extra[col_name] = [str(col_vals[int(i)]) for i in idx]
+                if sliced_extra:
+                    child_npz["extra_columns_json"] = np.array(json.dumps(sliced_extra))
+
+                np.savez_compressed(str(child_path), **child_npz)
+
+                child_data = child_npz.get("data")
+                if child_data is None:
+                    child_data = child_npz.get("X_seq")
+                if child_data is None:
+                    child_data = child_npz.get("X_tabular")
+                child_rows = int(len(idx))
+                child_cols = int(child_data.shape[1]) if (child_data is not None and child_data.ndim >= 2) else int(record.get("col_count") or 0)
+
+                # Recompute basic stats for the child slice
+                stats = {"min": 0.0, "max": 0.0, "mean": 0.0, "std": 0.0}
+                if child_data is not None and child_data.size > 0:
+                    finite_vals = child_data[np.isfinite(child_data)]
+                    if len(finite_vals) > 0:
+                        stats = {
+                            "min": float(np.min(finite_vals)),
+                            "max": float(np.max(finite_vals)),
+                            "mean": float(np.mean(finite_vals)),
+                            "std": float(np.std(finite_vals)),
+                        }
+
+                # Build self-contained metadata (do NOT copy top-level original_dataset_id / parent_dataset_id
+                # so resolve_dataset_chain stays on the self-contained child slice and never mismatches row count)
+                child_meta = {
+                    k: v for k, v in parent_meta.items()
+                    if k not in ("original_dataset_id", "parent_dataset_id", "source_feature_id")
+                }
+                child_meta["row_count"] = child_rows
+                child_meta["num_rows"] = child_rows
+                child_meta["col_count"] = child_cols
+                child_meta["num_cols"] = child_cols
+                child_meta["sample_ids_count"] = child_rows
+                child_meta["stats"] = stats
+                child_meta["export_only_columns"] = list(export_only_cols)
+                if sliced_extra:
+                    child_meta["extra_columns"] = list(sliced_extra.keys())
+                if "X_seq" in child_npz and hasattr(child_npz["X_seq"], "shape"):
+                    child_meta["seq_shape"] = list(child_npz["X_seq"].shape)
+                if "X_tabular" in child_npz and hasattr(child_npz["X_tabular"], "shape"):
+                    child_meta["tabular_shape"] = list(child_npz["X_tabular"].shape)
+                child_meta["split_info"] = {
+                    "source_dataset_id": dataset_id,
+                    "source_dataset_name": parent_name,
+                    "split_role": role,
+                    "seed": split_info["seed"],
+                    "shuffle": split_info["shuffle"],
+                    "stratify_requested": split_info["stratify_requested"],
+                    "stratify_applied": split_info["stratify_applied"],
+                    "ratio": round(child_rows / n_rows, 4),
+                    "total_source_rows": n_rows,
+                    "requested_ratios": {
+                        "train": round(1.0 - val_r - test_r, 4),
+                        "val": val_r,
+                        "test": test_r,
+                    },
+                }
+
+                conn.execute(
+                    """
+                    INSERT INTO datasets (
+                        id, project_id, name, file_path, file_format,
+                        row_count, col_count, has_header, label_col,
+                        created_at, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        child_id, project_id, child_name, str(child_path), file_format,
+                        child_rows, child_cols, 1 if has_header else 0, label_col,
+                        now, json.dumps(child_meta)
+                    ),
+                )
+
+                entry = {
+                    "dataset_id": child_id,
+                    "id": child_id,
+                    "name": child_name,
+                    "role": role,
+                    "row_count": child_rows,
+                    "col_count": child_cols,
+                    "ratio": round(child_rows / n_rows, 4),
+                }
+                splits_out[role] = entry
+                created_datasets.append(entry)
+
+            conn.commit()
+
+        return {
+            "parent_dataset_id": dataset_id,
+            "parent_name": parent_name,
+            "total_rows": n_rows,
+            "seed": split_info["seed"],
+            "shuffle": split_info["shuffle"],
+            "stratify_requested": split_info["stratify_requested"],
+            "stratify_applied": split_info["stratify_applied"],
+            "split_info": split_info,
+            "splits": splits_out,
+            "created_datasets": created_datasets,
+        }

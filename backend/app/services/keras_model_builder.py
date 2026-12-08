@@ -1842,7 +1842,10 @@ class KerasModelBuilder:
         graph_data: Dict[str, Any],
         model_name: str = "SignalML_Model",
         task_type: str = "classification",
-        dataset_metadata: Optional[Dict[str, Any]] = None
+        dataset_metadata: Optional[Dict[str, Any]] = None,
+        val_split: float = 0.2,
+        test_split: float = 0.0,
+        seed: Optional[int] = 42,
     ) -> str:
         """
         Generates a standalone, runnable Python script implementing the neural network model
@@ -2386,6 +2389,9 @@ class PositionalEncoding(layers.Layer):
                     break
 
         dataset_filename = dataset_metadata.get("name", "dataset.csv") if dataset_metadata else "dataset.csv"
+        val_split_val = float(val_split if val_split is not None else 0.2)
+        test_split_val = float(test_split if test_split is not None else 0.0)
+        seed_repr = repr(int(seed)) if seed is not None else "None"
 
         # Code generator assembly
         script = f'''"""
@@ -2396,6 +2402,7 @@ Architecture: Fully Topological Functional Model with Data Preprocessing Pipelin
 """
 
 import os
+import random
 import sys
 import numpy as np
 import pandas as pd
@@ -2405,6 +2412,16 @@ from keras import layers, ops, models
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, MinMaxScaler, OneHotEncoder
 from sklearn.cluster import KMeans
+
+# Reproducibility & Split Configuration
+RANDOM_SEED = {seed_repr}
+VAL_SPLIT = {val_split_val}
+TEST_SPLIT = {test_split_val}
+
+if RANDOM_SEED is not None:
+    random.seed(RANDOM_SEED)
+    np.random.seed(RANDOM_SEED)
+    keras.utils.set_random_seed(RANDOM_SEED)
 
 {custom_layers_block}
 
@@ -2584,7 +2601,7 @@ def main():
         encoder = keras.Model(inputs=model.inputs, outputs=clustering_layer.input)
         bottleneck_features = encoder.predict(X_data, verbose=0)
         n_clusters = clustering_layer.n_clusters
-        kmeans = KMeans(n_clusters=n_clusters, n_init=20, random_state=42)
+        kmeans = KMeans(n_clusters=n_clusters, n_init=20, random_state=RANDOM_SEED)
         kmeans.fit(bottleneck_features)
         clustering_layer.set_weights([kmeans.cluster_centers_])
         print(f"[+] Successfully initialized {{n_clusters}} cluster centers!")
@@ -2594,25 +2611,37 @@ def main():
     q_initial = initial_preds[{clustering_out_idx}] if isinstance(initial_preds, list) else initial_preds
     P_targets = target_distribution(q_initial)
 
-    # Split Train/Val
-    idx_train, idx_val = train_test_split(np.arange(len(X_data)), test_size=0.2, random_state=42)
-    X_train, X_val = X_data[idx_train], X_data[idx_val]
-    ids_train, ids_val = input_ids[idx_train], input_ids[idx_val]
-    P_train, P_val = P_targets[idx_train], P_targets[idx_val]
+    # Split Train / Val / (optional Test)
+    all_idx = np.arange(len(X_data))
+    if TEST_SPLIT > 0.0:
+        rem_idx, idx_test = train_test_split(all_idx, test_size=TEST_SPLIT, random_state=RANDOM_SEED)
+    else:
+        rem_idx, idx_test = all_idx, None
+    if VAL_SPLIT > 0.0:
+        rel_val = VAL_SPLIT / (1.0 - TEST_SPLIT) if TEST_SPLIT > 0.0 else VAL_SPLIT
+        idx_train, idx_val = train_test_split(rem_idx, test_size=rel_val, random_state=RANDOM_SEED)
+    else:
+        idx_train, idx_val = rem_idx, None
+    X_train = X_data[idx_train]
+    X_val = X_data[idx_val] if idx_val is not None else None
+    ids_train = input_ids[idx_train]
+    ids_val = input_ids[idx_val] if idx_val is not None else None
+    P_train = P_targets[idx_train]
+    P_val = P_targets[idx_val] if idx_val is not None else None
 
     # Target sets for dual-output model
     if {clustering_out_idx} == 0:
         targets_train = [P_train, X_train]
-        targets_val = [P_val, X_val]
+        targets_val = [P_val, X_val] if X_val is not None else None
     else:
         targets_train = [X_train, P_train]
-        targets_val = [X_val, P_val]
+        targets_val = [X_val, P_val] if X_val is not None else None
 
     print("[*] Commencing IDEC Dual-Objective Training...")
     model.fit(
         X_train,
         targets_train,
-        validation_data=(X_val, targets_val),
+        validation_data=(X_val, targets_val) if X_val is not None else None,
         epochs=10,
         batch_size=32,
         verbose=1
@@ -2644,26 +2673,37 @@ def main():
         metrics={metrics_choice}
     )
 
-    # Split train/val
-    if y_labels is not None:
-        X_train, X_val, y_train, y_val, ids_train, ids_val = train_test_split(
-            X_data, y_labels, input_ids, test_size=0.2, random_state=42
-        )
+    # Split Train / Val / (optional Test)
+    y_target = y_labels if y_labels is not None else X_data
+    all_idx = np.arange(len(X_data))
+    if TEST_SPLIT > 0.0:
+        rem_idx, idx_test = train_test_split(all_idx, test_size=TEST_SPLIT, random_state=RANDOM_SEED)
     else:
-        y_dummy = X_data
-        X_train, X_val, y_train, y_val, ids_train, ids_val = train_test_split(
-            X_data, y_dummy, input_ids, test_size=0.2, random_state=42
-        )
+        rem_idx, idx_test = all_idx, None
+    if VAL_SPLIT > 0.0:
+        rel_val = VAL_SPLIT / (1.0 - TEST_SPLIT) if TEST_SPLIT > 0.0 else VAL_SPLIT
+        idx_train, idx_val = train_test_split(rem_idx, test_size=rel_val, random_state=RANDOM_SEED)
+    else:
+        idx_train, idx_val = rem_idx, None
+
+    X_train, y_train, ids_train = X_data[idx_train], y_target[idx_train], input_ids[idx_train]
+    X_val = X_data[idx_val] if idx_val is not None else None
+    y_val = y_target[idx_val] if idx_val is not None else None
+    X_test = X_data[idx_test] if idx_test is not None else None
+    y_test = y_target[idx_test] if idx_test is not None else None
 
     print("[*] Training model...")
     model.fit(
         X_train,
         y_train,
-        validation_data=(X_val, y_val),
+        validation_data=(X_val, y_val) if X_val is not None else None,
         epochs=10,
         batch_size=32,
         verbose=1
     )
+    if X_test is not None:
+        test_metrics = model.evaluate(X_test, y_test, verbose=0)
+        print(f"[+] Held-out Test Evaluation: {{test_metrics}}")
 
     # 4. Inference & CSV Export with Input ID
     print("[*] Running inference and exporting predictions...")

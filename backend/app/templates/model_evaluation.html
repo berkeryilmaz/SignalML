@@ -167,12 +167,21 @@
                 `;
             }
 
+            const splitInfo = evalData.split_info || null;
+            const latestCfg = latest.config || {};
+            const evalTargetLabel = (evalData.evaluated_on || (splitInfo && splitInfo.evaluated_on))
+                ? `${String(evalData.evaluated_on || splitInfo.evaluated_on).toUpperCase()} Split`
+                : "Validation / Test Set";
+            const latestSeed = latestCfg.seed !== undefined
+                ? (latestCfg.seed === null ? "Random" : latestCfg.seed)
+                : (latestCfg.random_state !== undefined ? latestCfg.random_state : "—");
+
             html += `
                 <div class="stat-grid mb-6">
                     <div class="stat">
                         <div class="stat-label">Run Status</div>
                         <div class="stat-value"><span class="${statusBadgeClass}">${latest.status.toUpperCase()}</span></div>
-                        <div class="stat-meta">Run ID: <span class="mono">${latest.id.slice(0, 8)}</span></div>
+                        <div class="stat-meta">Run ID: <span class="mono">${latest.id.slice(0, 8)}</span> · Seed: <span class="mono">${latestSeed}</span></div>
                     </div>
             `;
 
@@ -181,7 +190,7 @@
                     <div class="stat">
                         <div class="stat-label">Accuracy</div>
                         <div class="stat-value num">${(evalData.accuracy * 100).toFixed(2)}%</div>
-                        <div class="stat-meta">Validation / Test Set</div>
+                        <div class="stat-meta">${evalTargetLabel}</div>
                     </div>
                 `;
             } else if (evalData.rmse !== undefined && evalData.rmse !== null) {
@@ -197,6 +206,16 @@
                     <div class="stat">
                         <div class="stat-label">R² Score</div>
                         <div class="stat-value num">${evalData.r2}</div>
+                    </div>
+                `;
+            }
+
+            if (splitInfo) {
+                html += `
+                    <div class="stat">
+                        <div class="stat-label">Split (Tr / Va / Te)</div>
+                        <div class="stat-value num mono text-sm">${splitInfo.train_count ?? 0} / ${splitInfo.val_count ?? 0} / ${splitInfo.test_count ?? 0}</div>
+                        <div class="stat-meta">${Math.round((splitInfo.train_ratio || 0) * 100)}% / ${Math.round((splitInfo.val_ratio || 0) * 100)}% / ${Math.round((splitInfo.test_ratio || 0) * 100)}%</div>
                     </div>
                 `;
             }
@@ -241,19 +260,33 @@
                                     <th>Status</th>
                                     <th class="num">Epochs</th>
                                     <th class="num">Learning Rate</th>
+                                    <th class="num">Split (Tr/Va/Te)</th>
+                                    <th class="num">Seed</th>
                                     <th>Started At</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                ${runs.map(r => `
+                                ${runs.map(r => {
+                                    const cfg = r.config || {};
+                                    const va = Number(cfg.val_split ?? cfg.validation_split ?? 0);
+                                    const te = Number(cfg.test_split ?? 0);
+                                    const tr = Math.max(0, 1 - va - te);
+                                    const splitLabel = `${Math.round(tr * 100)}/${Math.round(va * 100)}/${Math.round(te * 100)}%`;
+                                    const seedDisp = cfg.seed !== undefined
+                                        ? (cfg.seed === null ? "Random" : cfg.seed)
+                                        : (cfg.random_state !== undefined ? cfg.random_state : "—");
+                                    return `
                                     <tr>
                                         <td class="mono">${r.id.slice(0, 8)}...</td>
                                         <td><span class="status-badge ${r.status === 'completed' ? 'success' : 'error'}">${r.status}</span></td>
-                                        <td class="num">${r.config.epochs || '—'}</td>
-                                        <td class="num">${r.config.learning_rate || '—'}</td>
+                                        <td class="num">${cfg.epochs || '—'}</td>
+                                        <td class="num">${cfg.learning_rate || '—'}</td>
+                                        <td class="num mono text-xs">${splitLabel}</td>
+                                        <td class="num mono text-xs">${seedDisp}</td>
                                         <td class="text-sm text-secondary">${new Date(r.created_at).toLocaleString()}</td>
                                     </tr>
-                                `).join("")}
+                                `;
+                                }).join("")}
                             </tbody>
                         </table>
                     </div>

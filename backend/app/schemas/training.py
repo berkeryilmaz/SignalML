@@ -1,5 +1,5 @@
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class TrainingConfig(BaseModel):
@@ -12,10 +12,12 @@ class TrainingConfig(BaseModel):
     loss: Optional[str] = None  # auto-detected if None
     metrics: Optional[List[str]] = Field(default=None)
     val_split: float = Field(default=0.2, ge=0.0, le=0.5)
+    test_split: float = Field(default=0.0, ge=0.0, le=0.5)
     shuffle: bool = Field(default=True)
+    stratify: bool = Field(default=False)
     early_stopping: bool = Field(default=True)
     patience: int = Field(default=5, ge=1)
-    seed: Optional[int] = Field(default=42)
+    seed: Optional[int] = Field(default=42, ge=0)
     resume: bool = Field(default=False)
     frozen_layers: Optional[List[str]] = None
     idec_mode: bool = Field(default=False, description="Force or enable IDEC clustering training")
@@ -23,6 +25,15 @@ class TrainingConfig(BaseModel):
     gamma: float = Field(default=0.1, ge=0.001, le=10.0, description="Clustering KLD loss weight")
     pretrain_epochs: int = Field(default=5, ge=0, le=500, description="Autoencoder pre-training epochs before IDEC clustering")
     update_interval: int = Field(default=1, ge=1, le=50, description="Target distribution P update interval in epochs")
+
+    @model_validator(mode="after")
+    def validate_split_ratios(self) -> "TrainingConfig":
+        if (self.val_split + self.test_split) >= 1.0:
+            raise ValueError(
+                f"val_split ({self.val_split}) + test_split ({self.test_split}) must be less than 1.0 "
+                "so the training split is non-empty."
+            )
+        return self
 
 
 class TrainingJobStatus(BaseModel):

@@ -19,6 +19,7 @@ from app.schemas.data import (
     RawPreviewRequest,
     DatasetUpdateConfig,
     DatasetSplitColumnRequest,
+    DatasetSplitRequest,
     ExtraColumnRoleUpdate,
 )
 
@@ -253,6 +254,33 @@ def get_dataset_extra_columns(dataset_id: str):
         return {"dataset_id": dataset_id, "extra_columns": cols}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{dataset_id}/split", response_model=Dict[str, Any])
+def split_registered_dataset(
+    dataset_id: str,
+    payload: DatasetSplitRequest,
+):
+    """
+    Splits a registered dataset into persistent Train / optional Validation / optional Test child datasets
+    using deterministic seeded splitting. Preserves sample IDs, labels, and extra/export-only columns.
+    """
+    try:
+        return DataManager.split_dataset(
+            dataset_id=dataset_id,
+            test_size=payload.test_size,
+            val_size=payload.val_size,
+            seed=payload.seed,
+            shuffle=payload.shuffle,
+            stratify=payload.stratify,
+            name_prefix=payload.name_prefix,
+        )
+    except (DatasetNotFoundError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

@@ -88,7 +88,7 @@ Connect any Streamable HTTP MCP client to:
   - `get_system_health`, `list_projects`, `create_project`, `get_project`, `update_project`, `duplicate_project`, `delete_project`
   - `list_exports`, `get_model_export_info`, `delete_export_file`
 - **Data Manager**
-  - `scan_data_mount`, `analyze_raw_file`, `preview_raw_file`, `register_dataset`, `list_datasets`, `get_dataset_preview`, `get_dataset_io_schema`, `get_dataset_sample_ids`, `get_dataset_extra_columns`, `update_dataset`, `split_dataset_columns`, `delete_dataset_column_split`, `update_dataset_extra_column_role`, `export_dataset_csv`, `delete_dataset`
+  - `scan_data_mount`, `analyze_raw_file`, `preview_raw_file`, `register_dataset`, `list_datasets`, `get_dataset_preview`, `get_dataset_io_schema`, `get_dataset_sample_ids`, `get_dataset_extra_columns`, `update_dataset`, `split_dataset`, `split_dataset_columns`, `delete_dataset_column_split`, `update_dataset_extra_column_role`, `export_dataset_csv`, `delete_dataset`
 - **Signal Processing**
   - `list_signal_pipeline_operations`, `get_signal_waveforms`, `preview_signal_pipeline`, `apply_signal_pipeline`, `analyze_group_waveforms`, `export_signal_dataset`
 - **Neural Network Builder & IDEC**
