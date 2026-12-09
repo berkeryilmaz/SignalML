@@ -17,6 +17,9 @@ from app.services.signal_processing import (
     peak_asymmetric_window,
     normalize_zscore,
     normalize_minmax,
+    normalize_l1,
+    normalize_l2,
+    transpose_signals,
     subtract_median,
     subtract_mode,
     subtract_gaussian_peak,
@@ -228,9 +231,14 @@ class WorkflowEngine:
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     method = str(props.get("method", "zscore")).lower()
                     per_sig = model_ops.to_bool(props.get("per_signal", True), True)
+                    scope = props.get("scope", props.get("axis"))
 
                     if method == "minmax":
-                        processed = normalize_minmax(signals, per_signal=per_sig)
+                        processed = normalize_minmax(signals, per_signal=per_sig, scope=scope)
+                    elif method in ("l1", "normalize_l1", "l1_norm"):
+                        processed = normalize_l1(signals, per_signal=per_sig, scope=scope)
+                    elif method in ("l2", "normalize_l2", "l2_norm"):
+                        processed = normalize_l2(signals, per_signal=per_sig, scope=scope)
                     elif method in ("mean", "subtract_mean", "dc_offset"):
                         processed = subtract_mean(signals, per_signal=per_sig)
                     elif method in ("median", "subtract_median"):
@@ -252,14 +260,48 @@ class WorkflowEngine:
                     elif method in ("rolling_baseline", "subtract_rolling_baseline"):
                         processed = subtract_rolling_baseline(signals, window_size=int(props.get("window_size", 101)), method=str(props.get("method", "median")))
                     elif method in ("scale_min", "min_scaler"):
-                        processed = scale_min(signals, per_signal=per_sig)
+                        processed = scale_min(signals, per_signal=per_sig, scope=scope)
                     elif method in ("scale_max", "max_scaler"):
-                        processed = scale_max(signals, per_signal=per_sig)
+                        processed = scale_max(signals, per_signal=per_sig, scope=scope)
                     else:
-                        processed = normalize_zscore(signals, per_signal=per_sig)
+                        processed = normalize_zscore(signals, per_signal=per_sig, scope=scope)
                     runtime_outputs[nid][0] = processed
                     runtime_meta[nid] = propagate_signal_meta(src_meta)
-                    status_entry["preview"] = f"Normalized {tuple(processed.shape)} (method={method}, per_waveform={per_sig})"
+                    status_entry["preview"] = f"Normalized {tuple(processed.shape)} (method={method}, scope={scope or ('row' if per_sig else 'global')})"
+
+                elif ntype in ("transpose", "transpose_signals"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Transpose requires input signals.")
+                    signals, _src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    processed = transpose_signals(signals)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = {}
+                    status_entry["preview"] = f"Transposed {tuple(processed.shape)}"
+
+                elif ntype in ("normalize_l1", "l1_normalize"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("L1 Normalization requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
+                    scope = props.get("scope", props.get("axis"))
+                    processed = normalize_l1(signals, per_signal=per_sig, scope=scope)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"L1 normalized {tuple(processed.shape)} (scope={scope or ('row' if per_sig else 'global')})"
+
+                elif ntype in ("normalize_l2", "l2_normalize"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("L2 Normalization requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    per_sig = model_ops.to_bool(props.get("per_signal", True), True)
+                    scope = props.get("scope", props.get("axis"))
+                    processed = normalize_l2(signals, per_signal=per_sig, scope=scope)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"L2 normalized {tuple(processed.shape)} (scope={scope or ('row' if per_sig else 'global')})"
 
                 elif ntype in ("reverse_signals", "reverse"):
                     raw_sig = get_input(0)
@@ -279,7 +321,8 @@ class WorkflowEngine:
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     mode = str(props.get("mode", "divide_abs_min"))
                     per_sig = model_ops.to_bool(props.get("per_signal", True), True)
-                    processed = scale_min(signals, mode=mode, per_signal=per_sig)
+                    scope = props.get("scope", props.get("axis"))
+                    processed = scale_min(signals, mode=mode, per_signal=per_sig, scope=scope)
                     runtime_outputs[nid][0] = processed
                     runtime_meta[nid] = propagate_signal_meta(src_meta)
                     status_entry["preview"] = f"Min scaled {tuple(processed.shape)} (mode={mode})"
@@ -291,7 +334,8 @@ class WorkflowEngine:
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
                     mode = str(props.get("mode", "divide_max"))
                     per_sig = model_ops.to_bool(props.get("per_signal", True), True)
-                    processed = scale_max(signals, mode=mode, per_signal=per_sig)
+                    scope = props.get("scope", props.get("axis"))
+                    processed = scale_max(signals, mode=mode, per_signal=per_sig, scope=scope)
                     runtime_outputs[nid][0] = processed
                     runtime_meta[nid] = propagate_signal_meta(src_meta)
                     status_entry["preview"] = f"Max scaled {tuple(processed.shape)} (mode={mode})"

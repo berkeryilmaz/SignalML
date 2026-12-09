@@ -15,6 +15,9 @@ from app.services.signal_processing import (
     peak_asymmetric_window,
     normalize_minmax,
     normalize_zscore,
+    normalize_l1,
+    normalize_l2,
+    transpose_signals,
     subtract_median,
     subtract_mode,
     subtract_gaussian_peak,
@@ -23,7 +26,8 @@ from app.services.signal_processing import (
     scale_max,
     handle_missing,
     export_signals,
-    run_pipeline
+    run_pipeline,
+    run_pipeline_with_indices
 )
 
 
@@ -368,3 +372,427 @@ def test_signal_processing_pipeline_and_api_export_with_non_zero_ids(tmp_path):
     assert df_compat.shape == (5, 6)
     # Check that there is no header text row
     assert isinstance(df_compat.iloc[0, 0], (float, np.floating))
+
+
+def test_transpose_signals_and_pipeline_indices():
+    # Direct transpose_signals on 2D and 1D arrays
+    x = np.arange(12, dtype=np.float32).reshape(3, 4)
+    xt = transpose_signals(x)
+    assert xt.shape == (4, 3)
+    assert xt.dtype == np.float32
+    assert xt.flags["C_CONTIGUOUS"]
+    assert np.array_equal(xt, x.T)
+
+    x1d = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+    xt1d = transpose_signals(x1d)
+    assert xt1d.shape == (3, 1)
+    assert np.array_equal(xt1d, x1d.reshape(1, -1).T)
+
+    # Single odd transpose via aliases invalidates kept_indices -> empty array
+    for alias in ("transpose", "transpose_signals", "t"):
+        out, kept = run_pipeline_with_indices(x, [{"name": alias, "params": {}}])
+        assert out.shape == (4, 3)
+        assert np.array_equal(out, x.T)
+        assert kept.size == 0
+
+    # Even number of transposes preserves kept_indices
+    even_steps = [
+        {"name": "transpose", "params": {}},
+        {"name": "normalize_zscore", "params": {"scope": "row"}},
+        {"name": "transpose", "params": {}},
+    ]
+    out_even, kept_even = run_pipeline_with_indices(x, even_steps)
+    assert out_even.shape == (3, 4)
+    assert np.array_equal(kept_even, np.array([0, 1, 2]))
+
+    # Length-changing op while transposed invalidates kept_indices even after transposing back
+    # (3, 4) -> transpose (4, 3) -> first_n(2) (4, 2) -> transpose (2, 4)
+    len_change_steps = [
+        {"name": "transpose", "params": {}},
+        {"name": "first_n", "params": {"n": 2}},
+        {"name": "transpose", "params": {}},
+    ]
+    out_len, kept_len = run_pipeline_with_indices(x, len_change_steps)
+    assert out_len.shape == (2, 4)
+    assert kept_len.size == 0
+
+    # Even when final shape happens to match original row count, length-changing op while transposed invalidates kept_indices
+    # (3, 4) -> transpose (4, 3) -> to_fixed_length(3) (4, 3) -> transpose (3, 4)
+    same_shape_steps = [
+        {"name": "transpose", "params": {}},
+        {"name": "to_fixed_length", "params": {"target_length": 3}},
+        {"name": "transpose", "params": {}},
+    ]
+    out_same, kept_same = run_pipeline_with_indices(x, same_shape_steps)
+    assert out_same.shape == (3, 4)
+    assert kept_same.size == 0
+
+
+def test_normalize_zscore_scopes_and_constant_safety():
+    # Column 2 is constant (std=0) to verify zero-std safety
+    x = np.array([
+        [1.0, 10.0, 5.0],
+        [2.0, 20.0, 5.0],
+        [3.0, 30.0, 5.0],
+        [4.0, 40.0, 5.0],
+    ], dtype=np.float32)
+
+    # Row scope + per_signal=True backward compatibility
+    z_row = normalize_zscore(x, scope="row")
+    z_per_sig_true = normalize_zscore(x, per_signal=True)
+    assert np.allclose(z_row, z_per_sig_true)
+    assert np.allclose(np.mean(z_row, axis=1), 0.0, atol=1e-6)
+    assert np.allclose(np.std(z_row, axis=1), 1.0, atol=1e-6)
+
+    # Column scope (and axis=0 / scope="axis0")
+    z_col = normalize_zscore(x, scope="column")
+    assert np.allclose(z_col, normalize_zscore(x, scope=0))
+    assert np.allclose(z_col, normalize_zscore(x, scope="axis0"))
+    assert np.all(np.isfinite(z_col))
+    assert np.allclose(np.mean(z_col[:, :2], axis=0), 0.0, atol=1e-6)
+    assert np.allclose(np.std(z_col[:, :2], axis=0), 1.0, atol=1e-6)
+    # Constant column yields 0s (no NaN/Inf)
+    assert np.allclose(z_col[:, 2], 0.0)
+
+    # Global scope + per_signal=False backward compatibility
+    z_global = normalize_zscore(x, scope="global")
+    z_per_sig_false = normalize_zscore(x, per_signal=False)
+    assert np.allclose(z_global, z_per_sig_false)
+    assert np.isclose(np.mean(z_global), 0.0, atol=1e-6)
+    assert np.isclose(np.std(z_global), 1.0, atol=1e-6)
+
+    # Constant row safety
+    const_row = np.array([[3.0, 3.0, 3.0], [1.0, 2.0, 3.0]], dtype=np.float32)
+    z_const = normalize_zscore(const_row, scope="row")
+    assert np.all(np.isfinite(z_const))
+    assert np.allclose(z_const[0], 0.0)
+
+
+def test_normalize_minmax_scopes_and_custom_range():
+    # Column 2 is constant (max - min == 0)
+    x = np.array([
+        [0.0, 10.0, 7.0],
+        [5.0, 30.0, 7.0],
+        [10.0, 50.0, 7.0],
+    ], dtype=np.float32)
+
+    # Row scope
+    mm_row = normalize_minmax(x, feature_range=(0.0, 1.0), scope="row")
+    assert np.allclose(mm_row, normalize_minmax(x, feature_range=(0.0, 1.0), per_signal=True))
+    assert np.allclose(np.min(mm_row, axis=1), 0.0)
+    assert np.allclose(np.max(mm_row, axis=1), 1.0)
+
+    # Column scope with custom feature_range=(-1, 1)
+    mm_col = normalize_minmax(x, feature_range=(-1.0, 1.0), scope="column")
+    assert np.all(np.isfinite(mm_col))
+    assert np.allclose(mm_col[:, 0], [-1.0, 0.0, 1.0])
+    assert np.allclose(mm_col[:, 1], [-1.0, 0.0, 1.0])
+    # Constant column safely maps to feature_range lower bound (-1.0) without NaN/Inf
+    assert np.allclose(mm_col[:, 2], -1.0)
+
+    # Global scope + per_signal=False backward compatibility
+    mm_global = normalize_minmax(x, feature_range=(-1.0, 1.0), scope="global")
+    mm_false = normalize_minmax(x, feature_range=(-1.0, 1.0), per_signal=False)
+    assert np.allclose(mm_global, mm_false)
+    assert np.isclose(np.min(mm_global), -1.0)
+    assert np.isclose(np.max(mm_global), 1.0)
+
+
+def test_normalize_l1_and_l2_scopes_aliases_and_zero_safety():
+    x = np.array([
+        [3.0, -4.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1.0, 2.0, 0.0],
+    ], dtype=np.float32)
+
+    # L1 row, column, global
+    l1_row = normalize_l1(x, scope="row")
+    assert np.all(np.isfinite(l1_row))
+    assert np.isclose(np.sum(np.abs(l1_row[0])), 1.0, atol=1e-6)
+    assert np.allclose(l1_row[1], 0.0)  # zero-row safety
+    assert np.isclose(np.sum(np.abs(l1_row[2])), 1.0, atol=1e-6)
+
+    l1_col = normalize_l1(x, scope="column")
+    assert np.all(np.isfinite(l1_col))
+    assert np.allclose(np.sum(np.abs(l1_col[:, :2]), axis=0), 1.0, atol=1e-6)
+    assert np.allclose(l1_col[:, 2], 0.0)  # zero-column safety
+
+    l1_global = normalize_l1(x, scope="global")
+    assert np.allclose(l1_global, normalize_l1(x, per_signal=False))
+    assert np.isclose(np.sum(np.abs(l1_global)), 1.0, atol=1e-6)
+
+    # L2 row, column, global
+    l2_row = normalize_l2(x, scope="row")
+    assert np.all(np.isfinite(l2_row))
+    assert np.isclose(np.linalg.norm(l2_row[0]), 1.0, atol=1e-6)
+    assert np.allclose(l2_row[0], [0.6, -0.8, 0.0], atol=1e-6)
+    assert np.allclose(l2_row[1], 0.0)  # zero-row safety
+    assert np.isclose(np.linalg.norm(l2_row[2]), 1.0, atol=1e-6)
+
+    l2_col = normalize_l2(x, scope="column")
+    assert np.all(np.isfinite(l2_col))
+    assert np.allclose(np.linalg.norm(l2_col[:, :2], axis=0), 1.0, atol=1e-6)
+    assert np.allclose(l2_col[:, 2], 0.0)  # zero-column safety
+
+    l2_global = normalize_l2(x, scope="global")
+    assert np.allclose(l2_global, normalize_l2(x, per_signal=False))
+    assert np.isclose(np.linalg.norm(l2_global), 1.0, atol=1e-6)
+
+    # Pipeline aliases and axis parameter variants
+    for alias in ("normalize_l1", "l1", "l1_norm", "l1_normalize"):
+        assert np.allclose(
+            run_pipeline(x, [{"name": alias, "params": {"scope": "column"}}]),
+            l1_col,
+        )
+        assert np.allclose(
+            run_pipeline(x, [{"name": alias, "params": {"axis": 0}}]),
+            l1_col,
+        )
+
+    for alias in ("normalize_l2", "l2", "l2_norm", "l2_normalize"):
+        assert np.allclose(
+            run_pipeline(x, [{"name": alias, "params": {"axis": "column"}}]),
+            l2_col,
+        )
+        assert np.allclose(
+            run_pipeline(x, [{"name": alias, "params": {"axis": 0}}]),
+            l2_col,
+        )
+
+
+def test_scale_min_and_scale_max_column_scope():
+    x = np.array([
+        [0.0, -4.0, 2.0],
+        [-2.0, 8.0, 6.0],
+        [4.0, 0.0, 4.0],
+    ], dtype=np.float32)
+
+    # scale_min with scope="column"
+    s_abs_min = scale_min(x, mode="divide_abs_min", scope="column")
+    # col mins: -2, -4, 2 -> |min|: 2, 4, 2
+    assert np.allclose(s_abs_min[:, 0], [0.0, -1.0, 2.0])
+    assert np.allclose(s_abs_min[:, 1], [-1.0, 2.0, 0.0])
+    assert np.allclose(s_abs_min[:, 2], [1.0, 3.0, 2.0])
+
+    s_div_min = scale_min(x, mode="divide_min", scope="column")
+    # col mins: -2, -4, 2
+    assert np.allclose(s_div_min[:, 0], [0.0, 1.0, -2.0])
+    assert np.allclose(s_div_min[:, 1], [1.0, -2.0, 0.0])
+    assert np.allclose(s_div_min[:, 2], [1.0, 3.0, 2.0])
+
+    s_sub_min = scale_min(x, mode="subtract_min", scope="column")
+    assert np.allclose(s_sub_min[:, 0], [2.0, 0.0, 6.0])
+    assert np.allclose(s_sub_min[:, 1], [0.0, 12.0, 4.0])
+    assert np.allclose(s_sub_min[:, 2], [0.0, 4.0, 2.0])
+
+    # scale_max with scope="column"
+    s_div_max = scale_max(x, mode="divide_max", scope="column")
+    # col maxs: 4, 8, 6
+    assert np.allclose(s_div_max[:, 0], [0.0, -0.5, 1.0])
+    assert np.allclose(s_div_max[:, 1], [-0.5, 1.0, 0.0])
+    assert np.allclose(s_div_max[:, 2], [2.0 / 6.0, 1.0, 4.0 / 6.0])
+
+    x_neg_peak = np.array([
+        [0.0, -10.0],
+        [5.0, 4.0],
+    ], dtype=np.float32)
+    s_max_abs = scale_max(x_neg_peak, mode="divide_max_abs", scope="column")
+    # col max(|x|): 5, 10
+    assert np.allclose(s_max_abs[:, 0], [0.0, 1.0])
+    assert np.allclose(s_max_abs[:, 1], [-1.0, 0.4])
+
+    # Pipeline execution with scope="column"
+    assert np.allclose(
+        run_pipeline(x, [{"name": "scale_min", "params": {"mode": "divide_abs_min", "scope": "column"}}]),
+        s_abs_min,
+    )
+    assert np.allclose(
+        run_pipeline(x, [{"name": "scale_max", "params": {"mode": "divide_max", "scope": "column"}}]),
+        s_div_max,
+    )
+
+
+def test_transpose_row_norm_transpose_matches_column_norm():
+    rng = np.random.default_rng(123)
+    x = rng.normal(loc=10.0, scale=3.5, size=(7, 5)).astype(np.float32)
+
+    t_zscore_t = run_pipeline(x, [
+        {"name": "transpose", "params": {}},
+        {"name": "normalize_zscore", "params": {"scope": "row"}},
+        {"name": "transpose", "params": {}},
+    ])
+    col_zscore = normalize_zscore(x, scope="column")
+    assert np.allclose(t_zscore_t, col_zscore, atol=1e-6)
+
+    t_minmax_t = run_pipeline(x, [
+        {"name": "transpose", "params": {}},
+        {"name": "normalize_minmax", "params": {"min": -1.0, "max": 1.0, "scope": "row"}},
+        {"name": "transpose", "params": {}},
+    ])
+    col_minmax = normalize_minmax(x, feature_range=(-1.0, 1.0), scope="column")
+    assert np.allclose(t_minmax_t, col_minmax, atol=1e-6)
+
+    t_l2_t = run_pipeline(x, [
+        {"name": "transpose", "params": {}},
+        {"name": "normalize_l2", "params": {"scope": "row"}},
+        {"name": "transpose", "params": {}},
+    ])
+    col_l2 = normalize_l2(x, scope="column")
+    assert np.allclose(t_l2_t, col_l2, atol=1e-6)
+
+
+def test_invalid_scope_raises_value_error():
+    x = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
+
+    for fn in (normalize_zscore, normalize_minmax, normalize_l1, normalize_l2, scale_min, scale_max):
+        with pytest.raises(ValueError):
+            fn(x, scope="invalid_scope")
+        with pytest.raises(ValueError):
+            fn(x, scope=2)
+
+
+def test_api_process_preview_column_scope_and_transpose(tmp_path):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.database import ensure_default_project
+    from app.services.data_manager import DataManager
+
+    client = TestClient(app)
+    proj_id = ensure_default_project()["id"]
+
+    # 1. 5x4 dataset where rows 3 and 4 strongly shift column statistics vs first 3 rows
+    full_mat = np.array([
+        [1.0, 10.0, 100.0, 0.0],
+        [2.0, 20.0, 200.0, 0.0],
+        [3.0, 30.0, 300.0, 0.0],
+        [100.0, -50.0, 400.0, 10.0],
+        [200.0, -100.0, 500.0, 20.0],
+    ], dtype=np.float32)
+    csv_5x4 = tmp_path / "col_scope_5x4.csv"
+    pd.DataFrame(full_mat, columns=["f0", "f1", "f2", "f3"]).to_csv(csv_5x4, index=False)
+    ds_5x4 = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Col Scope 5x4",
+        source_path=csv_5x4,
+        has_header=True,
+    )
+
+    resp = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_5x4["id"],
+        "pipeline": [{"name": "normalize_zscore", "params": {"scope": "column"}}],
+    })
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["original_shape"] == [5, 4]
+    assert body["processed_shape"] == [5, 4]
+    assert body["preview_count"] == 3
+
+    expected_full = normalize_zscore(full_mat, scope="column")
+    first_3_only = normalize_zscore(full_mat[:3], scope="column")
+    for i in range(3):
+        proc_y = np.array(body["results"][i]["processed"]["y"], dtype=np.float32)
+        assert np.allclose(proc_y, expected_full[i], atol=1e-5)
+        assert not np.allclose(proc_y, first_3_only[i], atol=1e-2)
+
+    # 2. (5, 2) matrix with transpose -> fewer than 3 rows after transpose; must not raise IndexError
+    mat_5x2 = np.array([
+        [1.0, 2.0],
+        [3.0, 4.0],
+        [5.0, 6.0],
+        [7.0, 8.0],
+        [9.0, 10.0],
+    ], dtype=np.float32)
+    csv_5x2 = tmp_path / "narrow_5x2.csv"
+    pd.DataFrame(mat_5x2, columns=["c0", "c1"]).to_csv(csv_5x2, index=False)
+    ds_5x2 = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Narrow 5x2",
+        source_path=csv_5x2,
+        has_header=True,
+    )
+
+    resp_t = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_5x2["id"],
+        "pipeline": [{"name": "transpose", "params": {}}],
+    })
+    assert resp_t.status_code == 200
+    body_t = resp_t.json()
+    assert body_t["original_shape"] == [5, 2]
+    assert body_t["processed_shape"] == [2, 5]
+    assert body_t["preview_count"] == 2
+    assert np.allclose(body_t["results"][0]["processed"]["y"], mat_5x2.T[0])
+    assert np.allclose(body_t["results"][1]["processed"]["y"], mat_5x2.T[1])
+
+
+def test_api_apply_and_save_odd_transpose_drops_misaligned_labels(tmp_path):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.database import ensure_default_project
+    from app.services.data_manager import DataManager
+
+    client = TestClient(app)
+    proj_id = ensure_default_project()["id"]
+
+    # Square 4x4 dataset with labels, sample IDs, and extra column
+    mat_4x4 = np.arange(16, dtype=np.float32).reshape(4, 4)
+    df = pd.DataFrame({
+        "id": ["10", "20", "30", "40"],
+        "Source": ["A", "B", "C", "D"],
+        "f0": mat_4x4[:, 0],
+        "f1": mat_4x4[:, 1],
+        "f2": mat_4x4[:, 2],
+        "f3": mat_4x4[:, 3],
+        "label": [0, 1, 2, 3],
+    })
+    csv_4x4 = tmp_path / "square_4x4_labeled.csv"
+    df.to_csv(csv_4x4, index=False)
+    ds_4x4 = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Square 4x4 Labeled",
+        source_path=csv_4x4,
+        has_header=True,
+        label_col="label",
+    )
+
+    # Odd transpose on square (4, 4) matrix: shape stays (4, 4), but rows are now features, not samples
+    resp_odd = client.post("/api/signals/apply_and_save", json={
+        "dataset_id": ds_4x4["id"],
+        "pipeline": [{"name": "transpose", "params": {}}],
+        "save_as_new_dataset": True,
+        "new_dataset_name": "Square 4x4 Transposed",
+    })
+    assert resp_odd.status_code == 200
+    odd_res = resp_odd.json()
+    assert odd_res["row_count"] == 4
+    assert odd_res["col_count"] == 4
+
+    odd_rec = DataManager.get_dataset(odd_res["new_dataset_id"])
+    assert odd_rec is not None
+    with np.load(odd_rec["file_path"], allow_pickle=False) as npz:
+        assert np.allclose(npz["data"], mat_4x4.T)
+        assert "labels" not in npz
+        assert "sample_ids" not in npz
+        assert "extra_columns_json" not in npz
+
+    loaded_data, loaded_labels, _ = DataManager.load_dataset_arrays(odd_res["new_dataset_id"])
+    assert np.allclose(loaded_data, mat_4x4.T)
+    assert loaded_labels is None
+
+    # Even transpose on same dataset restores sample-axis identity -> labels & metadata preserved
+    resp_even = client.post("/api/signals/apply_and_save", json={
+        "dataset_id": ds_4x4["id"],
+        "pipeline": [
+            {"name": "transpose", "params": {}},
+            {"name": "normalize_zscore", "params": {"scope": "row"}},
+            {"name": "transpose", "params": {}},
+        ],
+        "save_as_new_dataset": True,
+        "new_dataset_name": "Square 4x4 Column ZScore Restored",
+    })
+    assert resp_even.status_code == 200
+    even_id = resp_even.json()["new_dataset_id"]
+    even_data, even_labels, _ = DataManager.load_dataset_arrays(even_id)
+    assert np.allclose(even_data, normalize_zscore(mat_4x4, scope="column"), atol=1e-5)
+    assert even_labels is not None
+    assert np.array_equal(even_labels, np.array([0, 1, 2, 3]))
+    assert DataManager.load_sample_ids(even_id) == ["10", "20", "30", "40"]

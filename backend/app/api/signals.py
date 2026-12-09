@@ -93,6 +93,24 @@ def get_waveforms(payload: SignalWaveformRequest):
     }
 
 
+def _pipeline_needs_full_dataset(steps: List[Dict[str, Any]]) -> bool:
+    """Returns True if any step depends on cross-row statistics or changes the row axis (e.g. transpose, column/global scope)."""
+    for step in steps:
+        name = str(step.get("name", "")).strip().lower()
+        params = step.get("params", {}) or {}
+        if name in ("transpose", "transpose_signals", "t"):
+            return True
+        scope = params.get("scope", params.get("axis"))
+        if scope is not None:
+            raw_scope = str(scope).strip().lower()
+            if raw_scope in ("column", "columns", "col", "cols", "per_column", "per_col", "feature", "features", "per_feature", "axis0", "0", "global", "all", "dataset", "matrix", "none"):
+                return True
+        per_sig = params.get("per_signal")
+        if per_sig is False or (isinstance(per_sig, str) and per_sig.strip().lower() in ("false", "0", "no", "off")):
+            return True
+    return False
+
+
 @router.post("/process_preview")
 def process_preview(payload: SignalProcessRequest):
     """
@@ -111,6 +129,8 @@ def process_preview(payload: SignalProcessRequest):
             "dataset_id": payload.dataset_id,
             "preview_count": 0,
             "pipeline_steps_applied": 0,
+            "original_shape": [0, 0],
+            "processed_shape": [0, 0],
             "results": []
         }
 
@@ -119,18 +139,29 @@ def process_preview(payload: SignalProcessRequest):
     orig_signals = np.nan_to_num(data[preview_indices], copy=True, nan=0.0, posinf=0.0, neginf=0.0)
 
     steps = [s.model_dump() for s in payload.pipeline]
+    needs_full = _pipeline_needs_full_dataset(steps)
     try:
-        proc_signals = run_pipeline(orig_signals, steps)
+        if needs_full:
+            full_clean = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+            proc_full = run_pipeline(full_clean, steps)
+            if proc_full.ndim == 1:
+                proc_full = proc_full.reshape(1, -1)
+            processed_shape = [int(proc_full.shape[0]), int(proc_full.shape[1])]
+            proc_signals = proc_full[:len(preview_indices)]
+        else:
+            proc_signals = run_pipeline(orig_signals, steps)
+            if proc_signals.ndim == 1:
+                proc_signals = proc_signals.reshape(1, -1)
+            processed_shape = [int(data.shape[0]), int(proc_signals.shape[1])]
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Pipeline error: {str(e)}")
-
-    if proc_signals.ndim == 1:
-        proc_signals = proc_signals.reshape(1, -1)
 
     proc_signals = np.nan_to_num(proc_signals, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
     results = []
-    for i, idx in enumerate(preview_indices):
+    preview_count = min(len(preview_indices), proc_signals.shape[0])
+    for i in range(preview_count):
+        idx = preview_indices[i]
         orig_row = orig_signals[i]
         proc_row = proc_signals[i]
         orig_y = [float(v) if np.isfinite(v) else 0.0 for v in orig_row.tolist()]
@@ -158,6 +189,8 @@ def process_preview(payload: SignalProcessRequest):
         "dataset_id": payload.dataset_id,
         "preview_count": len(results),
         "pipeline_steps_applied": len(steps),
+        "original_shape": [int(data.shape[0]), int(data.shape[1])],
+        "processed_shape": processed_shape,
         "results": results
     }
 
@@ -214,58 +247,67 @@ def apply_and_save_pipeline(payload: SignalProcessRequest):
     dest_path = DATASETS_DIR / project_id / f"{new_id}.npz"
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
+    row_identity_invalidated = (
+        kept_indices is not None
+        and len(kept_indices) == 0
+        and processed_data.shape[0] > 0
+    )
     has_valid_indices = (
         kept_indices is not None
+        and not row_identity_invalidated
         and len(kept_indices) == processed_data.shape[0]
         and (len(kept_indices) == 0 or int(np.max(kept_indices)) < orig_rows)
     )
 
     save_dict = {"data": processed_data}
-    if labels is not None:
+    if labels is not None and not row_identity_invalidated:
         if has_valid_indices and len(labels) == orig_rows:
             save_dict["labels"] = labels[kept_indices]
         elif len(labels) == processed_data.shape[0]:
             save_dict["labels"] = labels
 
     sids = None
-    try:
-        full_sids = DataManager.load_sample_ids(payload.dataset_id, expected_count=orig_rows)
-        if full_sids and has_valid_indices and len(full_sids) == orig_rows:
-            sids = [full_sids[int(idx)] for idx in kept_indices]
-        elif full_sids and len(full_sids) == processed_data.shape[0]:
-            sids = full_sids
-        if sids:
-            save_dict["sample_ids"] = np.array(sids, dtype=str)
-    except Exception:
-        pass
+    if not row_identity_invalidated:
+        try:
+            full_sids = DataManager.load_sample_ids(payload.dataset_id, expected_count=orig_rows)
+            if full_sids and has_valid_indices and len(full_sids) == orig_rows:
+                sids = [full_sids[int(idx)] for idx in kept_indices]
+            elif full_sids and len(full_sids) == processed_data.shape[0]:
+                sids = full_sids
+            if sids:
+                save_dict["sample_ids"] = np.array(sids, dtype=str)
+        except Exception:
+            pass
 
     export_only_cols: List[str] = []
-    try:
-        export_only_cols = DataManager.get_export_only_columns(payload.dataset_id)
-    except Exception:
-        export_only_cols = []
+    if not row_identity_invalidated:
+        try:
+            export_only_cols = DataManager.get_export_only_columns(payload.dataset_id)
+        except Exception:
+            export_only_cols = []
 
     extra_cols = {}
-    try:
-        full_extra = DataManager.load_extra_columns(payload.dataset_id, expected_count=orig_rows) or {}
-        if export_only_cols:
-            missing_eo = [c for c in export_only_cols if c not in full_extra]
-            if missing_eo:
-                _, eo_extra = DataManager.resolve_export_columns(
-                    payload.dataset_id,
-                    requested_extra_cols=missing_eo,
-                    expected_count=orig_rows,
-                )
-                for col, vals in eo_extra.items():
-                    if col not in full_extra:
-                        full_extra[col] = vals
-        extra_cols = _slice_extra_columns(
-            full_extra, kept_indices, orig_rows, processed_data.shape[0], has_valid_indices
-        )
-        if extra_cols:
-            save_dict["extra_columns_json"] = np.array(json.dumps(extra_cols))
-    except Exception:
-        pass
+    if not row_identity_invalidated:
+        try:
+            full_extra = DataManager.load_extra_columns(payload.dataset_id, expected_count=orig_rows) or {}
+            if export_only_cols:
+                missing_eo = [c for c in export_only_cols if c not in full_extra]
+                if missing_eo:
+                    _, eo_extra = DataManager.resolve_export_columns(
+                        payload.dataset_id,
+                        requested_extra_cols=missing_eo,
+                        expected_count=orig_rows,
+                    )
+                    for col, vals in eo_extra.items():
+                        if col not in full_extra:
+                            full_extra[col] = vals
+            extra_cols = _slice_extra_columns(
+                full_extra, kept_indices, orig_rows, processed_data.shape[0], has_valid_indices
+            )
+            if extra_cols:
+                save_dict["extra_columns_json"] = np.array(json.dumps(extra_cols))
+        except Exception:
+            pass
 
     if export_only_cols:
         save_dict["export_only_columns_json"] = np.array(json.dumps(export_only_cols))
@@ -331,38 +373,50 @@ def export_signal_dataset(payload: SignalExportRequest):
         data = to_fixed_length(data, payload.target_length)
 
     num_rows = data.shape[0]
+    row_identity_invalidated = (
+        kept_indices is not None
+        and len(kept_indices) == 0
+        and num_rows > 0
+    )
     has_valid_indices = (
         kept_indices is not None
+        and not row_identity_invalidated
         and len(kept_indices) == num_rows
         and (len(kept_indices) == 0 or int(np.max(kept_indices)) < orig_rows)
     )
 
     if labels is not None:
-        if has_valid_indices and len(labels) == orig_rows:
+        if row_identity_invalidated:
+            labels = None
+        elif has_valid_indices and len(labels) == orig_rows:
             labels = labels[kept_indices]
         elif len(labels) != num_rows:
             labels = None
 
     sample_ids = None
     if payload.include_id:
-        try:
-            full_sids = DataManager.load_sample_ids(payload.dataset_id, expected_count=orig_rows)
-            if full_sids and has_valid_indices and len(full_sids) == orig_rows:
-                sample_ids = [full_sids[int(idx)] for idx in kept_indices]
-            elif full_sids and len(full_sids) == num_rows:
-                sample_ids = full_sids
-            else:
-                sample_ids = [str(i) for i in range(num_rows)]
-        except Exception:
+        if row_identity_invalidated:
             sample_ids = [str(i) for i in range(num_rows)]
+        else:
+            try:
+                full_sids = DataManager.load_sample_ids(payload.dataset_id, expected_count=orig_rows)
+                if full_sids and has_valid_indices and len(full_sids) == orig_rows:
+                    sample_ids = [full_sids[int(idx)] for idx in kept_indices]
+                elif full_sids and len(full_sids) == num_rows:
+                    sample_ids = full_sids
+                else:
+                    sample_ids = [str(i) for i in range(num_rows)]
+            except Exception:
+                sample_ids = [str(i) for i in range(num_rows)]
 
     export_only_cols: List[str] = []
-    try:
-        export_only_cols = DataManager.get_export_only_columns(payload.dataset_id)
-    except Exception:
-        export_only_cols = []
+    if not row_identity_invalidated:
+        try:
+            export_only_cols = DataManager.get_export_only_columns(payload.dataset_id)
+        except Exception:
+            export_only_cols = []
     req_extra_cols = [str(c).strip() for c in (payload.extra_columns or []) if str(c).strip()]
-    merged_extra_cols = list(dict.fromkeys(export_only_cols + req_extra_cols))
+    merged_extra_cols = [] if row_identity_invalidated else list(dict.fromkeys(export_only_cols + req_extra_cols))
 
     extra_cols_dict = None
     if merged_extra_cols:

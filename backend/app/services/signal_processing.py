@@ -215,49 +215,146 @@ def slice_signals(
     return arr[:, start:stop:stride]
 
 
+def _resolve_scope(scope: Optional[Union[str, int]] = None, per_signal: bool = True) -> str:
+    """
+    Resolves normalization/scaling scope into one of:
+    - 'row': per-waveform / per-sample along axis=1
+    - 'column': per-feature / per-column along axis=0
+    - 'global': entire 2D matrix as a single distribution
+    When `scope` is None or empty, falls back to legacy `per_signal` boolean.
+    """
+    if scope is not None:
+        if isinstance(scope, int) and not isinstance(scope, bool):
+            if scope == 0:
+                return "column"
+            if scope == 1:
+                return "row"
+            raise ValueError(f"Unsupported normalization scope/axis: {scope}")
+        raw = str(scope).strip().lower()
+        if raw:
+            if raw in ("row", "rows", "per_row", "signal", "per_signal", "waveform", "per_waveform", "sample", "samples", "per_sample", "axis1", "1"):
+                return "row"
+            if raw in ("column", "columns", "col", "cols", "per_column", "per_col", "feature", "features", "per_feature", "axis0", "0"):
+                return "column"
+            if raw in ("global", "all", "dataset", "matrix", "none"):
+                return "global"
+            raise ValueError(f"Unsupported normalization scope: {scope}")
+    return "row" if per_signal else "global"
+
+
+def transpose_signals(signals: np.ndarray) -> np.ndarray:
+    """Transposes a 2D signal/feature matrix from shape (N, D) to (D, N)."""
+    arr = ensure_2d_array(signals)
+    return np.ascontiguousarray(arr.T, dtype=np.float32)
+
+
 def normalize_minmax(
     signals: np.ndarray,
     feature_range: Tuple[float, float] = (0.0, 1.0),
-    per_signal: bool = True
+    per_signal: bool = True,
+    scope: Optional[Union[str, int]] = None
 ) -> np.ndarray:
-    """Applies min-max scaling to feature_range."""
+    """Applies min-max scaling to feature_range along row (axis=1), column (axis=0), or global."""
     arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
     low, high = feature_range
     span = high - low
+    resolved = _resolve_scope(scope=scope, per_signal=per_signal)
 
-    if per_signal:
+    if resolved == "row":
         mins = np.min(arr, axis=1, keepdims=True)
         maxs = np.max(arr, axis=1, keepdims=True)
         diff = maxs - mins
         diff[diff == 0] = 1.0
-        return low + (arr - mins) / diff * span
+        return (low + (arr - mins) / diff * span).astype(np.float32)
+    elif resolved == "column":
+        mins = np.min(arr, axis=0, keepdims=True)
+        maxs = np.max(arr, axis=0, keepdims=True)
+        diff = maxs - mins
+        diff[diff == 0] = 1.0
+        return (low + (arr - mins) / diff * span).astype(np.float32)
     else:
         min_val = np.min(arr)
         max_val = np.max(arr)
         diff = max_val - min_val
         if diff == 0:
             diff = 1.0
-        return low + (arr - min_val) / diff * span
+        return (low + (arr - min_val) / diff * span).astype(np.float32)
 
 
 def normalize_zscore(
     signals: np.ndarray,
     eps: float = 1e-8,
-    per_signal: bool = True
+    per_signal: bool = True,
+    scope: Optional[Union[str, int]] = None
 ) -> np.ndarray:
-    """Applies Z-score standardization (mean=0, std=1)."""
+    """Applies Z-score standardization (mean=0, std=1) along row (axis=1), column (axis=0), or global."""
     arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
-    if per_signal:
+    resolved = _resolve_scope(scope=scope, per_signal=per_signal)
+
+    if resolved == "row":
         means = np.mean(arr, axis=1, keepdims=True)
         stds = np.std(arr, axis=1, keepdims=True)
         stds[stds < eps] = 1.0
-        return (arr - means) / stds
+        return ((arr - means) / stds).astype(np.float32)
+    elif resolved == "column":
+        means = np.mean(arr, axis=0, keepdims=True)
+        stds = np.std(arr, axis=0, keepdims=True)
+        stds[stds < eps] = 1.0
+        return ((arr - means) / stds).astype(np.float32)
     else:
         mean_val = np.mean(arr)
         std_val = np.std(arr)
         if std_val < eps:
             std_val = 1.0
-        return (arr - mean_val) / std_val
+        return ((arr - mean_val) / std_val).astype(np.float32)
+
+
+def normalize_l1(
+    signals: np.ndarray,
+    eps: float = 1e-8,
+    per_signal: bool = True,
+    scope: Optional[Union[str, int]] = None
+) -> np.ndarray:
+    """Applies L1 normalization (unit Manhattan norm) along row (axis=1), column (axis=0), or global."""
+    arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+    resolved = _resolve_scope(scope=scope, per_signal=per_signal)
+
+    if resolved == "row":
+        norms = np.sum(np.abs(arr), axis=1, keepdims=True)
+        denom = np.where(norms < eps, 1.0, norms)
+        return (arr / denom).astype(np.float32)
+    elif resolved == "column":
+        norms = np.sum(np.abs(arr), axis=0, keepdims=True)
+        denom = np.where(norms < eps, 1.0, norms)
+        return (arr / denom).astype(np.float32)
+    else:
+        norm_val = float(np.sum(np.abs(arr)))
+        denom = norm_val if norm_val >= eps else 1.0
+        return (arr / denom).astype(np.float32)
+
+
+def normalize_l2(
+    signals: np.ndarray,
+    eps: float = 1e-8,
+    per_signal: bool = True,
+    scope: Optional[Union[str, int]] = None
+) -> np.ndarray:
+    """Applies L2 normalization (unit Euclidean norm) along row (axis=1), column (axis=0), or global."""
+    arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+    resolved = _resolve_scope(scope=scope, per_signal=per_signal)
+
+    if resolved == "row":
+        norms = np.sqrt(np.sum(arr ** 2, axis=1, keepdims=True))
+        denom = np.where(norms < eps, 1.0, norms)
+        return (arr / denom).astype(np.float32)
+    elif resolved == "column":
+        norms = np.sqrt(np.sum(arr ** 2, axis=0, keepdims=True))
+        denom = np.where(norms < eps, 1.0, norms)
+        return (arr / denom).astype(np.float32)
+    else:
+        norm_val = float(np.sqrt(np.sum(arr ** 2)))
+        denom = norm_val if norm_val >= eps else 1.0
+        return (arr / denom).astype(np.float32)
 
 
 def subtract_median(
@@ -690,18 +787,22 @@ def scale_min(
     signals: np.ndarray,
     mode: str = "divide_abs_min",
     per_signal: bool = True,
-    eps: float = 1e-8
+    eps: float = 1e-8,
+    scope: Optional[Union[str, int]] = None
 ) -> np.ndarray:
     """
-    Scales signals using their minimum value:
+    Scales signals using their minimum value along row (axis=1), column (axis=0), or global:
     - 'divide_abs_min' (default): x' = x / |min(x)| (preserves 0 baseline, scales negative peak to -1).
     - 'divide_min': x' = x / min(x) (preserves 0 baseline, scales negative minimum to +1).
     - 'subtract_min': x' = x - min(x) (shifts minimum value to 0).
     """
     arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
     m = (mode or "divide_abs_min").lower()
-    if per_signal:
-        mins = np.min(arr, axis=1, keepdims=True)
+    resolved = _resolve_scope(scope=scope, per_signal=per_signal)
+
+    if resolved in ("row", "column"):
+        axis = 1 if resolved == "row" else 0
+        mins = np.min(arr, axis=axis, keepdims=True)
         if m == "subtract_min":
             return (arr - mins).astype(np.float32)
         elif m == "divide_min":
@@ -726,20 +827,24 @@ def scale_max(
     signals: np.ndarray,
     mode: str = "divide_max",
     per_signal: bool = True,
-    eps: float = 1e-8
+    eps: float = 1e-8,
+    scope: Optional[Union[str, int]] = None
 ) -> np.ndarray:
     """
-    Scales signals using their maximum value while preserving 0 baseline:
+    Scales signals using their maximum value along row (axis=1), column (axis=0), or global while preserving 0 baseline:
     - 'divide_max' (default): x' = x / max(x) (scales positive maximum to +1.0).
     - 'divide_max_abs': x' = x / max(|x|) (scales largest magnitude to +/-1.0).
     """
     arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
     m = (mode or "divide_max").lower()
-    if per_signal:
+    resolved = _resolve_scope(scope=scope, per_signal=per_signal)
+
+    if resolved in ("row", "column"):
+        axis = 1 if resolved == "row" else 0
         if m in ("divide_max_abs", "max_abs", "maxabs"):
-            maxs = np.max(np.abs(arr), axis=1, keepdims=True)
+            maxs = np.max(np.abs(arr), axis=axis, keepdims=True)
         else:
-            maxs = np.max(arr, axis=1, keepdims=True)
+            maxs = np.max(arr, axis=axis, keepdims=True)
         denom = np.where(np.abs(maxs) < eps, 1.0, maxs)
         return (arr / denom).astype(np.float32)
     else:
@@ -802,6 +907,14 @@ def handle_missing(
     return np.nan_to_num(arr, nan=fill_value)
 
 
+def _parse_bool_param(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes", "on")
+    return bool(val)
+
+
 def run_pipeline_with_indices(
     signals: np.ndarray,
     steps: List[Dict[str, Any]]
@@ -809,15 +922,37 @@ def run_pipeline_with_indices(
     """
     Sequentially applies a list of transformation steps to the signals array
     and returns both the transformed array and the 1D array of original row indices kept.
+    If the matrix ends up transposed or sample-axis identity is invalidated while transposed,
+    returns an empty kept_indices array.
     """
     arr = ensure_2d_array(signals)
     kept_indices = np.arange(arr.shape[0], dtype=int)
+    is_transposed = False
+    indices_valid = True
+
+    length_changing_steps = {
+        "first_n",
+        "last_n",
+        "pad",
+        "truncate",
+        "to_fixed_length",
+        "fixed_length",
+        "peak_asymmetric_window",
+        "peak_window",
+        "slice",
+    }
 
     for step in steps:
         name = step.get("name", "").lower()
-        params = step.get("params", {})
+        params = step.get("params", {}) or {}
 
-        if name == "first_n":
+        if is_transposed and name in length_changing_steps:
+            indices_valid = False
+
+        if name in ("transpose", "transpose_signals", "t"):
+            arr = transpose_signals(arr)
+            is_transposed = not is_transposed
+        elif name == "first_n":
             n = int(params.get("n", arr.shape[1]))
             arr = first_n(arr, n)
         elif name == "last_n":
@@ -860,12 +995,24 @@ def run_pipeline_with_indices(
             arr = slice_signals(arr, start=start, stop=stop, stride=stride)
         elif name in ("normalize_minmax", "minmax"):
             frange = (float(params.get("min", 0.0)), float(params.get("max", 1.0)))
-            per_sig = bool(params.get("per_signal", True))
-            arr = normalize_minmax(arr, feature_range=frange, per_signal=per_sig)
+            per_sig = _parse_bool_param(params.get("per_signal", True), True)
+            scope = params.get("scope", params.get("axis"))
+            arr = normalize_minmax(arr, feature_range=frange, per_signal=per_sig, scope=scope)
         elif name in ("normalize_zscore", "zscore"):
-            per_sig_raw = params.get("per_signal", True)
-            per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
-            arr = normalize_zscore(arr, per_signal=per_sig)
+            per_sig = _parse_bool_param(params.get("per_signal", True), True)
+            scope = params.get("scope", params.get("axis"))
+            eps = float(params.get("eps", 1e-8))
+            arr = normalize_zscore(arr, eps=eps, per_signal=per_sig, scope=scope)
+        elif name in ("normalize_l1", "l1", "l1_norm", "l1_normalize"):
+            per_sig = _parse_bool_param(params.get("per_signal", True), True)
+            scope = params.get("scope", params.get("axis"))
+            eps = float(params.get("eps", 1e-8))
+            arr = normalize_l1(arr, eps=eps, per_signal=per_sig, scope=scope)
+        elif name in ("normalize_l2", "l2", "l2_norm", "l2_normalize"):
+            per_sig = _parse_bool_param(params.get("per_signal", True), True)
+            scope = params.get("scope", params.get("axis"))
+            eps = float(params.get("eps", 1e-8))
+            arr = normalize_l2(arr, eps=eps, per_signal=per_sig, scope=scope)
         elif name in ("subtract_median", "baseline_median", "median_baseline"):
             per_sig_raw = params.get("per_signal", True)
             per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
@@ -919,14 +1066,16 @@ def run_pipeline_with_indices(
             arr = reverse_signals(arr, mode=mode)
         elif name in ("scale_min", "min_scaler"):
             mode = str(params.get("mode", "divide_abs_min"))
-            per_sig_raw = params.get("per_signal", True)
-            per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
-            arr = scale_min(arr, mode=mode, per_signal=per_sig)
+            per_sig = _parse_bool_param(params.get("per_signal", True), True)
+            scope = params.get("scope", params.get("axis"))
+            eps = float(params.get("eps", 1e-8))
+            arr = scale_min(arr, mode=mode, per_signal=per_sig, eps=eps, scope=scope)
         elif name in ("scale_max", "max_scaler"):
             mode = str(params.get("mode", "divide_max"))
-            per_sig_raw = params.get("per_signal", True)
-            per_sig = per_sig_raw.lower() in ("true", "1", "yes") if isinstance(per_sig_raw, str) else bool(per_sig_raw)
-            arr = scale_max(arr, mode=mode, per_signal=per_sig)
+            per_sig = _parse_bool_param(params.get("per_signal", True), True)
+            scope = params.get("scope", params.get("axis"))
+            eps = float(params.get("eps", 1e-8))
+            arr = scale_max(arr, mode=mode, per_signal=per_sig, eps=eps, scope=scope)
         elif name == "handle_missing":
             strat = params.get("strategy", "interpolate")
             fval = float(params.get("fill_value", 0.0))
@@ -936,13 +1085,17 @@ def run_pipeline_with_indices(
                 valid_rows = ~np.isnan(tmp).any(axis=1)
                 if valid_rows.any():
                     arr = tmp[valid_rows]
-                    kept_indices = kept_indices[valid_rows]
+                    if not is_transposed:
+                        kept_indices = kept_indices[valid_rows]
                 else:
                     arr = np.zeros((1, tmp.shape[1]), dtype=np.float32)
-                    kept_indices = np.array([], dtype=int)
+                    if not is_transposed:
+                        kept_indices = np.array([], dtype=int)
             else:
                 arr = handle_missing(arr, strategy=strat, fill_value=fval)
 
+    if is_transposed or not indices_valid:
+        return arr, np.array([], dtype=int)
     return arr, kept_indices
 
 

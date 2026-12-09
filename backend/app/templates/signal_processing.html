@@ -55,6 +55,9 @@
                     <option value="scale_max">Max Scaler (x / max or x / |max|)</option>
                     <option value="normalize_zscore">Z-Score Normalization</option>
                     <option value="normalize_minmax">Min-Max Scaling</option>
+                    <option value="normalize_l1">L1 Normalization (Unit L1 Norm)</option>
+                    <option value="normalize_l2">L2 Normalization (Unit L2 Norm)</option>
+                    <option value="transpose">Transpose Matrix (Swap Rows &amp; Columns)</option>
                     <option value="handle_missing">Missing Value Handler</option>
                 </select>
                 <button type="button" class="btn btn-secondary btn-sm" id="add-step-btn">
@@ -107,7 +110,7 @@
 <script>
     let pipelineSteps = [
         { name: "to_fixed_length", params: { target_length: 512, pad_mode: "constant", pad_value: 0.0, truncate_pos: "end" } },
-        { name: "normalize_zscore", params: { per_signal: true } }
+        { name: "normalize_zscore", params: { scope: "row", per_signal: true } }
     ];
 
     let comparisonChart = null;
@@ -146,8 +149,43 @@
         scale_max: "Max Scaler",
         normalize_zscore: "Z-Score Normalization",
         normalize_minmax: "Min-Max Scaling",
+        normalize_l1: "L1 Normalization (Unit L1 Norm)",
+        normalize_l2: "L2 Normalization (Unit L2 Norm)",
+        transpose: "Transpose Matrix (Swap Rows & Columns)",
         handle_missing: "Missing Value Handler"
     };
+
+    function resolveStepScope(p) {
+        if (p && p.scope) return String(p.scope).toLowerCase();
+        if (p && p.axis !== undefined && p.axis !== null && String(p.axis).trim() !== "") {
+            const ax = String(p.axis).trim().toLowerCase();
+            if (ax === "0" || ax === "col" || ax === "column" || ax === "feature") return "column";
+            if (ax === "1" || ax === "row" || ax === "signal") return "row";
+            if (ax === "global" || ax === "all" || ax === "none") return "global";
+        }
+        return (p && p.per_signal === false) ? "global" : "row";
+    }
+
+    function updateStepScope(idx, scopeVal) {
+        if (!pipelineSteps[idx]) return;
+        if (!pipelineSteps[idx].params) pipelineSteps[idx].params = {};
+        pipelineSteps[idx].params.scope = scopeVal;
+        pipelineSteps[idx].params.per_signal = (scopeVal === "row");
+        renderPipelineList();
+    }
+
+    function renderScopeSelect(idx, scopeVal) {
+        return `
+            <div class="row">
+                <span class="text-xs text-muted">Scope:</span>
+                <select class="form-control form-control-sm text-xs" onchange="updateStepScope(${idx}, this.value)">
+                    <option value="row" ${scopeVal === "row" ? "selected" : ""}>Per-waveform / Row (axis=1)</option>
+                    <option value="column" ${scopeVal === "column" ? "selected" : ""}>Per-column / Feature (axis=0)</option>
+                    <option value="global" ${scopeVal === "global" ? "selected" : ""}>Global dataset</option>
+                </select>
+            </div>
+        `;
+    }
 
     function renderStepParams(step, idx) {
         const p = step.params || {};
@@ -164,9 +202,12 @@
                 </div>
             `;
         }
+        if (step.name === "transpose" || step.name === "transpose_signals") {
+            return `<div class="text-xs text-muted mt-1">Swaps rows and columns: (N, D) &rarr; (D, N)</div>`;
+        }
         if (step.name === "scale_min" || step.name === "min_scaler") {
             const mode = p.mode || "divide_abs_min";
-            const perSig = p.per_signal !== false;
+            const scopeVal = resolveStepScope(p);
             return `
                 <div class="stack-xs mt-1">
                     <div class="row">
@@ -177,19 +218,13 @@
                             <option value="subtract_min" ${mode === "subtract_min" ? "selected" : ""}>x - min(x) (shift min to 0)</option>
                         </select>
                     </div>
-                    <div class="row">
-                        <span class="text-xs text-muted">Scope:</span>
-                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'per_signal', this.value === 'true')">
-                            <option value="true" ${perSig ? "selected" : ""}>Per-waveform</option>
-                            <option value="false" ${!perSig ? "selected" : ""}>Global dataset</option>
-                        </select>
-                    </div>
+                    ${renderScopeSelect(idx, scopeVal)}
                 </div>
             `;
         }
         if (step.name === "scale_max" || step.name === "max_scaler") {
             const mode = p.mode || "divide_max";
-            const perSig = p.per_signal !== false;
+            const scopeVal = resolveStepScope(p);
             return `
                 <div class="stack-xs mt-1">
                     <div class="row">
@@ -199,17 +234,31 @@
                             <option value="divide_max_abs" ${mode === "divide_max_abs" ? "selected" : ""}>x / max(|x|) (MaxAbsScaler [-1, +1])</option>
                         </select>
                     </div>
-                    <div class="row">
-                        <span class="text-xs text-muted">Scope:</span>
-                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'per_signal', this.value === 'true')">
-                            <option value="true" ${perSig ? "selected" : ""}>Per-waveform</option>
-                            <option value="false" ${!perSig ? "selected" : ""}>Global dataset</option>
-                        </select>
-                    </div>
+                    ${renderScopeSelect(idx, scopeVal)}
                 </div>
             `;
         }
-        if (step.name === "subtract_median" || step.name === "subtract_mean" || step.name === "normalize_zscore") {
+        if (step.name === "normalize_zscore" || step.name === "zscore" || step.name === "normalize_l1" || step.name === "l1" || step.name === "normalize_l2" || step.name === "l2") {
+            const scopeVal = resolveStepScope(p);
+            return `<div class="stack-xs mt-1">${renderScopeSelect(idx, scopeVal)}</div>`;
+        }
+        if (step.name === "normalize_minmax" || step.name === "minmax") {
+            const minVal = p.min ?? 0.0;
+            const maxVal = p.max ?? 1.0;
+            const scopeVal = resolveStepScope(p);
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Min:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${minVal}" step="0.1" onchange="updateStepParam(${idx}, 'min', Number(this.value))">
+                        <span class="text-xs text-muted">Max:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${maxVal}" step="0.1" onchange="updateStepParam(${idx}, 'max', Number(this.value))">
+                    </div>
+                    ${renderScopeSelect(idx, scopeVal)}
+                </div>
+            `;
+        }
+        if (step.name === "subtract_median" || step.name === "subtract_mean") {
             const perSig = p.per_signal !== false;
             return `
                 <div class="row mt-1">
@@ -408,10 +457,13 @@
         else if (type === "subtract_linear_baseline") defaultParams = { mode: "edge", n_edge: 50, stat: "median" };
         else if (type === "subtract_polynomial_baseline") defaultParams = { degree: 2, exclude_peak_sigma: 2.0 };
         else if (type === "subtract_rolling_baseline") defaultParams = { window_size: 101, method: "median" };
-        else if (type === "scale_min") defaultParams = { mode: "divide_abs_min", per_signal: true };
-        else if (type === "scale_max") defaultParams = { mode: "divide_max", per_signal: true };
-        else if (type === "normalize_zscore") defaultParams = { per_signal: true };
-        else if (type === "normalize_minmax") defaultParams = { min: 0.0, max: 1.0, per_signal: true };
+        else if (type === "scale_min") defaultParams = { mode: "divide_abs_min", scope: "row", per_signal: true };
+        else if (type === "scale_max") defaultParams = { mode: "divide_max", scope: "row", per_signal: true };
+        else if (type === "normalize_zscore") defaultParams = { scope: "row", per_signal: true };
+        else if (type === "normalize_minmax") defaultParams = { min: 0.0, max: 1.0, scope: "row", per_signal: true };
+        else if (type === "normalize_l1") defaultParams = { scope: "row", per_signal: true };
+        else if (type === "normalize_l2") defaultParams = { scope: "row", per_signal: true };
+        else if (type === "transpose") defaultParams = {};
         else if (type === "handle_missing") defaultParams = { strategy: "interpolate", fill_value: 0.0 };
         else if (type === "align_starts" || type === "align_ends") defaultParams = { threshold_ratio: 0.1 };
 
@@ -445,7 +497,11 @@
                 comparisonChart.addSeries({ name: `Processed (len ${r.processed.length})`, data: r.processed.y, color: p.accent, lineWidth: 2 }, false);
                 comparisonChart.redraw();
             }
-            SignalML.toast("Pipeline preview updated", "success");
+            if (Array.isArray(data.original_shape) && Array.isArray(data.processed_shape) && data.original_shape[0] !== data.processed_shape[0]) {
+                SignalML.toast(`Pipeline preview updated (${data.original_shape[0]} x ${data.original_shape[1]} -> ${data.processed_shape[0]} x ${data.processed_shape[1]})`, "success");
+            } else {
+                SignalML.toast("Pipeline preview updated", "success");
+            }
         } catch (e) {
             SignalML.toast(`Error: ${e.message}`, "error");
         }
