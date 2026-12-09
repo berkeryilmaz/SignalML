@@ -1067,7 +1067,8 @@
                     lineWidth: 1,
                     enableMouseTracking: false,
                     showInLegend: false,
-                    zIndex: 1
+                    zIndex: 1,
+                    custom: { academicRole: "faded_sample" }
                 });
             });
         }
@@ -1085,7 +1086,8 @@
                 lineWidth: 1,
                 opacity: 0.6,
                 enableMouseTracking: false,
-                zIndex: 5
+                zIndex: 5,
+                custom: { academicRole: "std_upper" }
             });
             seriesList.push({
                 name: "-1σ Lower Bound",
@@ -1096,7 +1098,8 @@
                 lineWidth: 1,
                 opacity: 0.6,
                 enableMouseTracking: false,
-                zIndex: 5
+                zIndex: 5,
+                custom: { academicRole: "std_lower" }
             });
         }
 
@@ -1107,9 +1110,11 @@
             type: "line",
             data: meanPoints,
             color: clusterColor,
+            dashStyle: "Solid",
             lineWidth: 2.5,
             zIndex: 100,
-            marker: { enabled: false }
+            marker: { enabled: false },
+            custom: { academicRole: "mean" }
         });
 
         clusterGroupChart = Highcharts.chart("cluster-group-chart", {

@@ -51,6 +51,110 @@
         border-color: var(--border-strong);
         color: var(--text-primary);
     }
+    .ca-chip.ca-chip-exclude {
+        background: rgba(229, 72, 77, 0.12);
+        border-color: rgba(229, 72, 77, 0.38);
+        color: var(--danger, #e5484d);
+    }
+    .ca-chip.ca-chip-sort {
+        background: var(--accent-subtle);
+        border-color: var(--info-border);
+        color: var(--accent-text);
+    }
+    .ca-quick-cluster-bar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 8px 12px;
+        margin-bottom: var(--space-4);
+        background: var(--surface-2);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+    }
+    .ca-cluster-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border-strong);
+        background: var(--surface-1);
+        color: var(--text-primary);
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 16px;
+        cursor: pointer;
+        user-select: none;
+        transition: opacity var(--dur) var(--ease), background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+    }
+    .ca-cluster-pill:hover {
+        background: var(--surface-3);
+    }
+    .ca-cluster-pill.is-excluded {
+        opacity: 0.45;
+        background: var(--surface-2);
+        border-color: var(--border-subtle);
+        color: var(--text-muted);
+    }
+    .ca-cluster-pill.is-excluded .ca-cluster-pill-label {
+        text-decoration: line-through;
+    }
+    .ca-cluster-pill.is-global-excluded {
+        opacity: 0.32;
+        cursor: not-allowed;
+        border-style: dashed;
+    }
+    .ca-cluster-pill.ca-cluster-pill-sm {
+        padding: 2px 7px;
+        font-size: 11px;
+    }
+    .ca-cluster-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+    }
+    .ca-cluster-count {
+        font-size: 11px;
+        color: var(--text-muted);
+        font-family: "JetBrains Mono", monospace;
+    }
+    .ca-sort-bar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 6px 10px;
+        margin-bottom: var(--space-2);
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+    }
+    .ca-pivot-chart-controls {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 8px 10px;
+        margin-bottom: var(--space-3);
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+    }
+    .ca-pivot-chart-ctrl-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .ca-chart-cluster-filter {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
+        padding-top: 6px;
+        border-top: 1px dashed var(--border-subtle);
+    }
     .ca-chip-btn {
         display: inline-flex;
         align-items: center;
@@ -136,10 +240,31 @@
         background: var(--surface-3);
     }
     .ca-sort-ind {
-        display: inline-block;
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
         margin-left: 4px;
         font-size: 10px;
-        opacity: 0.7;
+        opacity: 0.65;
+        vertical-align: middle;
+    }
+    .ca-sort-ind.is-active {
+        opacity: 1;
+        color: var(--accent-text);
+    }
+    .ca-sort-priority {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 14px;
+        height: 14px;
+        padding: 0 3px;
+        border-radius: 999px;
+        background: var(--accent);
+        color: #ffffff;
+        font-size: 9px;
+        font-weight: 700;
+        line-height: 1;
     }
     .ca-pivot-table tfoot td {
         font-weight: 600;
@@ -292,6 +417,9 @@
     <!-- Metadata Summary Strip -->
     <div class="ca-meta-strip" id="ca-meta-strip"></div>
 
+    <!-- Global Quick Cluster Filter Bar -->
+    <div class="ca-quick-cluster-bar" id="ca-quick-cluster-bar" style="display: none;"></div>
+
     <!-- SECTION 1: PIVOT TABLE BUILDER -->
     <div class="card mb-6">
         <div class="ca-section-bar">
@@ -377,16 +505,21 @@
         <div id="ca-filter-panel" class="ca-filter-panel" style="display: none;">
             <div class="row gap-3 flex-wrap items-end mb-2">
                 <div class="form-group mb-0" style="min-width: 220px;">
-                    <label class="form-label" for="ca-filter-col-select">Filter Column</label>
+                    <label class="form-label" for="ca-filter-col-select">Filter Column (incl. Sample ID)</label>
                     <select id="ca-filter-col-select" class="form-control form-control-sm"></select>
                 </div>
-                <div class="row gap-2">
+                <div class="form-group mb-0" style="min-width: 200px; flex: 1 1 200px; max-width: 320px;">
+                    <label class="form-label" for="ca-filter-search-input">Search Values</label>
+                    <input type="text" id="ca-filter-search-input" class="form-control form-control-sm" placeholder="Search sample ID, category, value..." autocomplete="off" />
+                </div>
+                <div class="row gap-2 flex-wrap">
                     <button type="button" id="ca-filter-select-all-btn" class="btn btn-ghost btn-xs">Select All</button>
                     <button type="button" id="ca-filter-clear-col-btn" class="btn btn-ghost btn-xs">Uncheck All</button>
                     <button type="button" id="ca-filter-apply-btn" class="btn btn-primary btn-sm">Apply Filter</button>
                     <button type="button" id="ca-filter-remove-col-btn" class="btn btn-secondary btn-sm">Remove Column Filter</button>
                 </div>
             </div>
+            <div id="ca-filter-search-hint" class="text-xs text-muted mb-1" style="display: none;"></div>
             <div id="ca-filter-values-list" class="ca-filter-values"></div>
         </div>
 
@@ -394,8 +527,10 @@
         <div class="mt-4">
             <div class="row-between mb-2 flex-wrap gap-2">
                 <div id="ca-pivot-status" class="text-xs text-secondary"></div>
-                <div class="text-xs text-muted">Click any column header to sort · Missing values grouped explicitly as <code>(Missing)</code></div>
+                <div class="text-xs text-muted">Click headers to build multi-column sort (1st, 2nd, 3rd…) · Missing values grouped explicitly as <code>(Missing)</code></div>
             </div>
+            <!-- Active Multi-Column Sort Order Bar -->
+            <div id="ca-pivot-sort-bar" class="ca-sort-bar" style="display: none;"></div>
             <div class="table-wrap" style="max-height: 460px; overflow: auto;">
                 <table class="data-table ca-pivot-table" id="ca-pivot-table">
                     <thead id="ca-pivot-thead"></thead>
@@ -423,6 +558,8 @@
                 </select>
             </div>
         </div>
+        <!-- Built-in Multi-Sort & Quick Cluster/Filter Toolbar -->
+        <div id="ca-pivot-chart-controls" class="ca-pivot-chart-controls"></div>
         <div id="ca-pivot-chart-container" class="ca-pivot-chart-canvas"></div>
     </div>
 

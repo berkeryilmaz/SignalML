@@ -754,3 +754,191 @@ def test_custom_chart_multi_group_series_js_syntax_and_logic():
     assert "MULTI_GROUP_OK" in res.stdout
 
 
+def test_pivot_exclude_filters_unit_and_api(tmp_path):
+    """
+    Unit and API tests for optional `exclude_filters` in pivot table computation:
+    - Excluding specific clusters (including noise cluster '-1' and integer values)
+    - Excluding specific samples via 'sample_id' and metadata columns ('isotope', 'operator', MISSING_LABEL)
+    - Combining `filters` and `exclude_filters` together
+    - Unknown column in `exclude_filters` raising ValueError / returning HTTP 400
+    - Excluding all rows returning clean empty result (total_rows == 0, rows == [])
+    - Backwards compatibility when `exclude_filters` is omitted, None, or empty
+    """
+    client = TestClient(app)
+    proj_id = _create_project("ExcludeFiltersPivotProj")
+    ds = _register_rich_dataset(proj_id, tmp_path)
+    ds_id = ds["id"]
+
+    # Deterministic clustering with noise (-1), cluster 0, and cluster 1:
+    # S_100: cluster=-1, mode=BKG, isotope=Cs137, operator=Alice,     voltage=6000,  temp_c=20
+    # S_101: cluster=0,  mode=BKG, isotope=Am241, operator=Alice,     voltage=5000,  temp_c=22
+    # S_102: cluster=0,  mode=SIG, isotope=Co60,  operator=Bob,       voltage=8000,  temp_c=30
+    # S_103: cluster=1,  mode=SIG, isotope=Eu152, operator=(Missing), voltage=7500,  temp_c=40
+    # S_104: cluster=1,  mode=BKG, isotope=Na22,  operator=Bob,       voltage=10000, temp_c=None
+    # S_105: cluster=1,  mode=SIG, isotope=Co60,  operator=Carol,     voltage=9000,  temp_c=50
+    cl_id = f"cl-excl-{uuid.uuid4().hex[:8]}"
+    cl_npz = tmp_path / f"{cl_id}.npz"
+    np.savez_compressed(
+        str(cl_npz),
+        cluster_labels=np.array([-1, 0, 0, 1, 1, 1], dtype=int),
+        sample_ids=np.array(["S_100", "S_101", "S_102", "S_103", "S_104", "S_105"], dtype=str),
+        confidence=np.array([0.50, 0.80, 0.70, 0.95, 0.85, 0.75], dtype=np.float64),
+        uncertainty=np.array([0.50, 0.20, 0.30, 0.05, 0.15, 0.25], dtype=np.float64),
+        pca_2d=np.zeros((6, 2), dtype=np.float32),
+        pca_3d=np.zeros((6, 3), dtype=np.float32),
+        ground_truth=np.array([0, 0, 0, 1, 1, 1], dtype=int),
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO clusterings (id, project_id, source_type, source_id, algorithm, params_json, result_path, pca_path, metrics_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (cl_id, proj_id, "dataset", ds_id, "dbscan", "{}", str(cl_npz), str(cl_npz), "{}", now),
+        )
+        conn.commit()
+
+    # 1. Backwards compatibility: omitted / None / empty exclude_filters
+    p_none = AnalysisService.compute_pivot_table(cl_id, row_cols=["cluster_label"])
+    assert p_none["total_rows"] == 6
+    assert p_none["total_unfiltered_rows"] == 6
+    assert p_none["filters"] == {}
+    assert p_none["exclude_filters"] == {}
+
+    p_empty_dict = AnalysisService.compute_pivot_table(
+        cl_id, row_cols=["cluster_label"], exclude_filters={"cluster_label": []}
+    )
+    assert p_empty_dict["total_rows"] == 6
+    assert p_empty_dict["exclude_filters"] == {}
+
+    # 2. Exclude specific clusters: noise (-1) and cluster "1"
+    p_excl_noise = AnalysisService.compute_pivot_table(
+        cl_id,
+        row_cols=["cluster_label"],
+        exclude_filters={"cluster_label": [-1]},
+    )
+    assert p_excl_noise["total_unfiltered_rows"] == 6
+    assert p_excl_noise["total_rows"] == 5
+    assert p_excl_noise["exclude_filters"] == {"cluster_label": ["-1"]}
+    assert [r["row_keys"]["cluster_label"] for r in p_excl_noise["rows"]] == ["0", "1"]
+
+    p_excl_c1 = AnalysisService.compute_pivot_table(
+        cl_id,
+        row_cols=["cluster_label"],
+        exclude_filters={"cluster_label": ["1"]},
+    )
+    assert p_excl_c1["total_rows"] == 3
+    assert [r["row_keys"]["cluster_label"] for r in p_excl_c1["rows"]] == ["-1", "0"]
+
+    # 3. Exclude specific measurements via sample_id and metadata columns (isotope, operator, MISSING_LABEL)
+    p_excl_meta = AnalysisService.compute_pivot_table(
+        cl_id,
+        row_cols=["cluster_label"],
+        exclude_filters={
+            "sample_id": ["S_101"],
+            "isotope": ["Co60"],
+            "operator": [MISSING_LABEL],
+        },
+    )
+    # Excluded: S_101 (sample_id), S_102 & S_105 (Co60), S_103 (MISSING_LABEL)
+    # Remaining: S_100 (cluster -1) and S_104 (cluster 1)
+    assert p_excl_meta["total_unfiltered_rows"] == 6
+    assert p_excl_meta["total_rows"] == 2
+    assert p_excl_meta["exclude_filters"] == {
+        "sample_id": ["S_101"],
+        "isotope": ["Co60"],
+        "operator": [MISSING_LABEL],
+    }
+    assert [(r["row_keys"]["cluster_label"], r["count"]) for r in p_excl_meta["rows"]] == [
+        ("-1", 1),
+        ("1", 1),
+    ]
+
+    # 4. Combine filters (include) and exclude_filters together
+    # Include mode=SIG -> S_102 (c=0, Co60, Bob), S_103 (c=1, Eu152, Missing), S_105 (c=1, Co60, Carol)
+    # Exclude operator=MISSING_LABEL and sample_id=S_105 -> only S_102 remains (cluster 0, voltage=8000)
+    p_combo = AnalysisService.compute_pivot_table(
+        cl_id,
+        row_cols=["cluster_label"],
+        value_col="voltage",
+        agg="mean",
+        filters={"mode": ["SIG"]},
+        exclude_filters={"operator": [None], "sample_id": ["S_105"]},
+    )
+    assert p_combo["total_unfiltered_rows"] == 6
+    assert p_combo["total_rows"] == 1
+    assert p_combo["filters"] == {"mode": ["SIG"]}
+    assert p_combo["exclude_filters"] == {"operator": [MISSING_LABEL], "sample_id": ["S_105"]}
+    assert len(p_combo["rows"]) == 1
+    assert p_combo["rows"][0]["row_keys"] == {"cluster_label": "0"}
+    assert p_combo["rows"][0]["value"] == pytest.approx(8000.0)
+
+    # 5. Unknown column in exclude_filters raises ValueError (unit) and returns HTTP 400 (API)
+    with pytest.raises(ValueError, match="Unknown exclude filter column: 'nonexistent_col'"):
+        AnalysisService.compute_pivot_table(
+            cl_id,
+            row_cols=["cluster_label"],
+            exclude_filters={"nonexistent_col": ["foo"]},
+        )
+
+    r_bad_excl = client.post(
+        f"/api/analysis/clustering/{cl_id}/pivot",
+        json={
+            "row_cols": ["cluster_label"],
+            "exclude_filters": {"nonexistent_col": ["foo"]},
+        },
+    )
+    assert r_bad_excl.status_code == 400
+    assert "Unknown exclude filter column" in r_bad_excl.json()["detail"]
+
+    # 6. Excluding all rows returns clean empty pivot (1D and 2D crosstab)
+    p_all_excl_1d = AnalysisService.compute_pivot_table(
+        cl_id,
+        row_cols=["cluster_label"],
+        agg="count",
+        exclude_filters={"mode": ["BKG", "SIG"]},
+    )
+    assert p_all_excl_1d["total_unfiltered_rows"] == 6
+    assert p_all_excl_1d["total_rows"] == 0
+    assert p_all_excl_1d["rows"] == []
+    assert p_all_excl_1d["grand_total"]["count"] == 0
+
+    p_all_excl_2d = AnalysisService.compute_pivot_table(
+        cl_id,
+        row_cols=["cluster_label"],
+        col_col="mode",
+        agg="pct_row",
+        exclude_filters={"cluster_label": ["-1", "0", "1"]},
+    )
+    assert p_all_excl_2d["total_rows"] == 0
+    assert p_all_excl_2d["rows"] == []
+    assert p_all_excl_2d["col_keys"] == []
+    assert p_all_excl_2d["grand_total"]["count"] == 0
+
+    # 7. API POST endpoint with filters + exclude_filters
+    r_api = client.post(
+        f"/api/analysis/clustering/{cl_id}/pivot",
+        json={
+            "row_cols": ["cluster_label"],
+            "col_col": "mode",
+            "agg": "count",
+            "filters": {"cluster_label": ["0", "1"]},
+            "exclude_filters": {"operator": ["Bob", MISSING_LABEL]},
+        },
+    )
+    assert r_api.status_code == 200
+    body = r_api.json()
+    # Cluster 0 & 1 without Bob (S_102, S_104) or Missing (S_103) -> S_101 (c=0, BKG) & S_105 (c=1, SIG)
+    assert body["total_unfiltered_rows"] == 6
+    assert body["total_rows"] == 2
+    assert body["filters"] == {"cluster_label": ["0", "1"]}
+    assert body["exclude_filters"] == {"operator": ["Bob", MISSING_LABEL]}
+    assert body["rows"][0]["row_keys"] == {"cluster_label": "0"}
+    assert body["rows"][0]["cells"] == {"BKG": 1, "SIG": 0}
+    assert body["rows"][1]["row_keys"] == {"cluster_label": "1"}
+    assert body["rows"][1]["cells"] == {"BKG": 0, "SIG": 1}
+    assert body["grand_total"]["count"] == 2
+
+
+

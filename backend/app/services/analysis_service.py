@@ -892,6 +892,7 @@ class AnalysisService:
         value_col: Optional[str] = None,
         agg: str = "count",
         filters: Optional[Dict[str, List[Any]]] = None,
+        exclude_filters: Optional[Dict[str, List[Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Computes a multi-column pivot / cross-tab table over the sample_id-aligned
@@ -961,12 +962,29 @@ class AnalysisService:
                 if allowed_clean:
                     normalized_filters[f_col_s] = allowed_clean
 
-        if normalized_filters:
+        normalized_exclude_filters: Dict[str, List[str]] = {}
+        if exclude_filters:
+            for f_col, excluded_vals in exclude_filters.items():
+                f_col_s = str(f_col).strip()
+                if f_col_s not in available_cols:
+                    raise ValueError(f"Unknown exclude filter column: '{f_col_s}'")
+                if excluded_vals is None:
+                    continue
+                if isinstance(excluded_vals, (list, tuple, set)):
+                    excluded_clean = [_format_group_key(v) for v in excluded_vals]
+                else:
+                    excluded_clean = [_format_group_key(excluded_vals)]
+                if excluded_clean:
+                    normalized_exclude_filters[f_col_s] = excluded_clean
+
+        if normalized_filters or normalized_exclude_filters:
             filter_sets = {k: set(v) for k, v in normalized_filters.items()}
+            exclude_sets = {k: set(v) for k, v in normalized_exclude_filters.items()}
             filtered_rows = [
                 r
                 for r in all_rows
                 if all(_format_group_key(r.get(fc)) in fset for fc, fset in filter_sets.items())
+                and all(_format_group_key(r.get(ec)) not in eset for ec, eset in exclude_sets.items())
             ]
         else:
             filtered_rows = list(all_rows)
@@ -1172,6 +1190,7 @@ class AnalysisService:
                 "value_col": clean_value_col,
                 "agg": agg_norm,
                 "filters": normalized_filters,
+                "exclude_filters": normalized_exclude_filters,
                 "is_crosstab": clean_col_col is not None,
                 "total_unfiltered_rows": total_unfiltered,
                 "total_rows": grand_n,
