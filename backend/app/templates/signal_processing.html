@@ -74,6 +74,7 @@
                     </optgroup>
                     <optgroup label="Data Cleaning">
                         <option value="handle_missing">Missing Value Handler</option>
+                        <option value="round_precision">Precision / Rounding (Decimal Places)</option>
                     </optgroup>
                 </select>
                 <button type="button" class="btn btn-secondary btn-sm" id="add-step-btn">
@@ -172,7 +173,8 @@
         normalize_l1: "L1 Normalization (Unit L1 Norm)",
         normalize_l2: "L2 Normalization (Unit L2 Norm)",
         transpose: "Transpose Matrix (Swap Rows & Columns)",
-        handle_missing: "Missing Value Handler"
+        handle_missing: "Missing Value Handler",
+        round_precision: "Precision / Rounding (Decimal Places)"
     };
 
     function resolveStepScope(p) {
@@ -352,6 +354,26 @@
                             oninput="updateStepParamSilent(${idx}, 'fill_value', parseFloatInput(this.value, 0.0))"
                             onchange="updateStepParam(${idx}, 'fill_value', parseFloatInput(this.value, 0.0))">
                     </div>
+                </div>
+            `;
+        }
+        if (step.name === "round_precision" || step.name === "precision" || step.name === "round") {
+            const decimals = p.decimals ?? 4;
+            const mode = p.mode || "round";
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">${mode === "significant" ? "Sig Figs:" : "Decimals:"}</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${decimals}" min="${mode === "significant" ? 1 : -6}" max="10" step="1"
+                        oninput="updateStepParamSilent(${idx}, 'decimals', parseIntInput(this.value, 4, ${mode === "significant" ? 1 : -6}, 10))"
+                        onchange="updateStepParam(${idx}, 'decimals', parseIntInput(this.value, 4, ${mode === "significant" ? 1 : -6}, 10))">
+                    <span class="text-xs text-muted">Mode:</span>
+                    <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                        <option value="round" ${mode === "round" ? "selected" : ""}>Nearest (Round)</option>
+                        <option value="floor" ${mode === "floor" ? "selected" : ""}>Floor</option>
+                        <option value="ceil" ${mode === "ceil" ? "selected" : ""}>Ceil</option>
+                        <option value="trunc" ${mode === "trunc" ? "selected" : ""}>Truncate</option>
+                        <option value="significant" ${mode === "significant" ? "selected" : ""}>Significant Figures</option>
+                    </select>
                 </div>
             `;
         }
@@ -762,6 +784,7 @@
         else if (type === "normalize_l2") defaultParams = { scope: "row", per_signal: true };
         else if (type === "transpose") defaultParams = {};
         else if (type === "handle_missing") defaultParams = { strategy: "interpolate", fill_value: 0.0 };
+        else if (type === "round_precision") defaultParams = { decimals: 4, mode: "round" };
         else if (type === "align_starts" || type === "align_ends") defaultParams = { threshold_ratio: 0.1 };
 
         pipelineSteps.push({ name: type, params: defaultParams });

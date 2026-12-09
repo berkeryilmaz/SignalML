@@ -593,5 +593,15 @@ SIGNAL_PIPELINE_OPERATIONS: Dict[str, Any] = {
                 "fill_value": {"type": "float", "default": 0.0},
             },
         },
+        {
+            "name": "round_precision",
+            "aliases": ["precision", "round", "round_decimals", "quantize_precision"],
+            "category": "cleaning",
+            "description": "Round or quantize signal values to a specified number of decimal places or significant figures.",
+            "params": {
+                "decimals": {"type": "int", "default": 4},
+                "mode": {"type": "str", "default": "round", "enum": ["round", "floor", "ceil", "trunc", "significant"]},
+            },
+        },
     ],
 }

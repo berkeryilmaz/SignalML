@@ -1093,3 +1093,30 @@ def test_moving_average_median_and_gaussian_filters_service_and_pipeline():
     for alias in ("gaussian_filter", "gaussian_smooth"):
         out = run_pipeline(noisy, [{"name": alias, "params": {"sigma": 2.0, "truncate": 4.0}}])
         assert np.allclose(out, gs, atol=1e-5)
+
+
+def test_round_precision_service_and_pipeline():
+    from app.services.signal_processing import round_precision
+
+    x = np.array([[1.23456, -2.7891, 0.0, 1234.56]], dtype=np.float32)
+
+    r2 = round_precision(x, decimals=2, mode="round")
+    assert r2.dtype == np.float32
+    assert np.allclose(r2, [[1.23, -2.79, 0.0, 1234.56]], atol=1e-4)
+
+    fl1 = round_precision(x, decimals=1, mode="floor")
+    assert np.allclose(fl1, [[1.2, -2.8, 0.0, 1234.5]], atol=1e-4)
+
+    ce1 = round_precision(x, decimals=1, mode="ceil")
+    assert np.allclose(ce1, [[1.3, -2.7, 0.0, 1234.6]], atol=1e-4)
+
+    tr1 = round_precision(x, decimals=1, mode="trunc")
+    assert np.allclose(tr1, [[1.2, -2.7, 0.0, 1234.5]], atol=1e-4)
+
+    sig3 = round_precision(x, decimals=3, mode="significant")
+    assert np.allclose(sig3, [[1.23, -2.79, 0.0, 1230.0]], atol=1e-3)
+
+    # Pipeline aliases work identically
+    for alias in ("round_precision", "precision", "round", "round_decimals"):
+        out = run_pipeline(x, [{"name": alias, "params": {"decimals": 2, "mode": "round"}}])
+        assert np.allclose(out, r2, atol=1e-5)

@@ -246,7 +246,7 @@ def test_mcp_end_to_end_pipeline():
         ops = await _call_tool(mcp, "list_signal_pipeline_operations")
         assert len(ops["operations"]) >= 20
         op_names = {op["name"] for op in ops["operations"]}
-        for expected_op in ("savgol_filter", "moving_average", "moving_median", "gaussian_filter"):
+        for expected_op in ("savgol_filter", "moving_average", "moving_median", "gaussian_filter", "round_precision"):
             assert expected_op in op_names, f"Missing {expected_op} in MCP signal pipeline catalog"
 
         wf_data = await _call_tool(

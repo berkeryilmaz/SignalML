@@ -889,6 +889,51 @@ def gaussian_smooth_filter(
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
+def round_precision(
+    signals: np.ndarray,
+    decimals: int = 4,
+    mode: str = "round",
+) -> np.ndarray:
+    """
+    Rounds/quantizes signal values to the specified decimal precision or significant figures.
+    Modes:
+    - 'round' (default): nearest decimal place (np.round)
+    - 'floor': round down to decimal place
+    - 'ceil': round up to decimal place
+    - 'trunc': truncate toward zero at decimal place
+    - 'significant': round to max(1, decimals) significant digits
+    """
+    arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float64)
+    dec = max(-6, min(10, int(decimals)))
+    m = str(mode or "round").strip().lower()
+
+    if m in ("significant", "sigfigs", "sig"):
+        sig_n = max(1, min(10, int(decimals)))
+        out = np.zeros_like(arr, dtype=np.float64)
+        nz = arr != 0.0
+        if np.any(nz):
+            vals = arr[nz]
+            mag = np.floor(np.log10(np.abs(vals)))
+            scale = np.power(10.0, (sig_n - 1) - mag)
+            out[nz] = np.round(vals * scale) / scale
+        return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+    if m == "round":
+        out = np.round(arr, decimals=dec)
+    else:
+        scale = 10.0 ** dec
+        if m == "floor":
+            out = np.floor(arr * scale) / scale
+        elif m == "ceil":
+            out = np.ceil(arr * scale) / scale
+        elif m in ("trunc", "truncate"):
+            out = np.trunc(arr * scale) / scale
+        else:
+            out = np.round(arr, decimals=dec)
+
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
 def reverse_signals(
     signals: np.ndarray,
     mode: str = "polarity"
@@ -1206,6 +1251,10 @@ def run_pipeline_with_indices(
             trunc_val = float(params.get("truncate", 4.0))
             gs_mode = str(params.get("mode", "nearest"))
             arr = gaussian_smooth_filter(arr, sigma=sig_val, truncate=trunc_val, mode=gs_mode)
+        elif name in ("round_precision", "precision", "round", "round_decimals", "quantize_precision"):
+            dec_val = int(params.get("decimals", 4))
+            rp_mode = str(params.get("mode", "round"))
+            arr = round_precision(arr, decimals=dec_val, mode=rp_mode)
         elif name in ("reverse", "reverse_signal", "reverse_signals", "invert"):
             mode = str(params.get("mode", "polarity"))
             arr = reverse_signals(arr, mode=mode)
