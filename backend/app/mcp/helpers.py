@@ -534,6 +534,18 @@ SIGNAL_PIPELINE_OPERATIONS: Dict[str, Any] = {
             },
         },
         {
+            "name": "savgol_filter",
+            "aliases": ["savgol", "savitzky_golay", "savgol_smooth"],
+            "category": "filtering",
+            "description": "Apply 1D Savitzky-Golay polynomial smoothing or derivative filter per waveform.",
+            "params": {
+                "window_length": {"type": "int", "default": 11},
+                "polyorder": {"type": "int", "default": 3},
+                "deriv": {"type": "int", "default": 0},
+                "mode": {"type": "str", "default": "interp", "enum": ["interp", "mirror", "nearest", "constant", "wrap"]},
+            },
+        },
+        {
             "name": "reverse",
             "aliases": ["reverse_signal", "reverse_signals", "invert"],
             "category": "baseline_polarity",

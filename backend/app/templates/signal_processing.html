@@ -51,6 +51,7 @@
                     <option value="subtract_linear_baseline">Linear Baseline Detrend (Edge Ramp / OLS)</option>
                     <option value="subtract_polynomial_baseline">Polynomial Baseline Fit (Peak-Excluded Poly)</option>
                     <option value="subtract_rolling_baseline">Rolling Window Baseline Removal (Moving Median/Mean)</option>
+                    <option value="savgol_filter">Savitzky-Golay Filter (Smooth / Denoise)</option>
                     <option value="scale_min">Min Scaler (x / |min| or x - min)</option>
                     <option value="scale_max">Max Scaler (x / max or x / |max|)</option>
                     <option value="normalize_zscore">Z-Score Normalization</option>
@@ -145,6 +146,7 @@
         subtract_linear_baseline: "Linear Baseline Detrend (Edge Ramp / OLS)",
         subtract_polynomial_baseline: "Polynomial Baseline Fit (Peak-Excluded)",
         subtract_rolling_baseline: "Rolling Window Baseline Removal",
+        savgol_filter: "Savitzky-Golay Filter (Smooth / Denoise)",
         scale_min: "Min Scaler",
         scale_max: "Max Scaler",
         normalize_zscore: "Z-Score Normalization",
@@ -515,6 +517,44 @@
                 </div>
             `;
         }
+        if (step.name === "savgol_filter" || step.name === "savgol" || step.name === "savitzky_golay") {
+            const winLen = p.window_length ?? 11;
+            const polyOrder = p.polyorder ?? 3;
+            const deriv = p.deriv ?? 0;
+            const mode = p.mode || "interp";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Window:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${winLen}" min="3" step="2"
+                            oninput="updateStepParamSilent(${idx}, 'window_length', parseIntInput(this.value, 11, 3))"
+                            onchange="updateStepParam(${idx}, 'window_length', parseIntInput(this.value, 11, 3))"
+                            title="Odd window length (>= 3)">
+                        <span class="text-xs text-muted">Poly Order:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${polyOrder}" min="1" max="7" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'polyorder', parseIntInput(this.value, 3, 1, 7))"
+                            onchange="updateStepParam(${idx}, 'polyorder', parseIntInput(this.value, 3, 1, 7))"
+                            title="Polynomial order (< window length)">
+                    </div>
+                    <div class="row">
+                        <span class="text-xs text-muted">Deriv:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'deriv', Number(this.value))">
+                            <option value="0" ${Number(deriv) === 0 ? "selected" : ""}>0 (Smooth)</option>
+                            <option value="1" ${Number(deriv) === 1 ? "selected" : ""}>1 (1st Derivative)</option>
+                            <option value="2" ${Number(deriv) === 2 ? "selected" : ""}>2 (2nd Derivative)</option>
+                        </select>
+                        <span class="text-xs text-muted">Edge:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                            <option value="interp" ${mode === "interp" ? "selected" : ""}>Interp</option>
+                            <option value="mirror" ${mode === "mirror" ? "selected" : ""}>Mirror</option>
+                            <option value="nearest" ${mode === "nearest" ? "selected" : ""}>Nearest</option>
+                            <option value="constant" ${mode === "constant" ? "selected" : ""}>Constant</option>
+                            <option value="wrap" ${mode === "wrap" ? "selected" : ""}>Wrap</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+        }
         if (step.name === "subtract_mode") {
             const perSig = p.per_signal !== false;
             const bins = p.bins ?? 100;
@@ -637,6 +677,7 @@
         else if (type === "subtract_linear_baseline") defaultParams = { mode: "edge", n_edge: 50, stat: "median" };
         else if (type === "subtract_polynomial_baseline") defaultParams = { degree: 2, exclude_peak_sigma: 2.0 };
         else if (type === "subtract_rolling_baseline") defaultParams = { window_size: 101, method: "median" };
+        else if (type === "savgol_filter") defaultParams = { window_length: 11, polyorder: 3, deriv: 0, mode: "interp" };
         else if (type === "scale_min") defaultParams = { mode: "divide_abs_min", scope: "row", per_signal: true };
         else if (type === "scale_max") defaultParams = { mode: "divide_max", scope: "row", per_signal: true };
         else if (type === "normalize_zscore") defaultParams = { scope: "row", per_signal: true };

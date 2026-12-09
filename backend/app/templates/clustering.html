@@ -262,7 +262,7 @@
             <span class="text-subhead">Cluster Waveform Inspector (Group Overlay)</span>
             <span id="active-cluster-badge" class="badge badge-accent">Cluster 0</span>
         </div>
-        <div class="row gap-3">
+        <div class="row gap-3 flex-wrap align-items-center">
             <label class="check text-sm text-secondary">
                 <input type="checkbox" id="toggle-std-band" checked onchange="toggleStdRange(this.checked)">
                 <span>Show &plusmn;1&sigma; Std Dev Envelope</span>
@@ -271,6 +271,27 @@
                 <input type="checkbox" id="toggle-faded-lines" checked onchange="toggleFadedLines(this.checked)">
                 <span>Show Faded Individual Signals</span>
             </label>
+            <div class="row gap-2 align-items-center">
+                <label class="text-xs text-muted" for="cluster-smooth-method">Smooth:</label>
+                <select id="cluster-smooth-method" class="form-control form-control-sm text-xs w-auto" onchange="onClusterSmoothChange()">
+                    <option value="none">Off (Raw)</option>
+                    <option value="savgol">Savitzky-Golay</option>
+                    <option value="moving_avg">Moving Average</option>
+                    <option value="gaussian">Gaussian</option>
+                </select>
+                <div id="cluster-smooth-params" class="row gap-2 align-items-center" style="display: none;">
+                    <label class="text-xs text-muted" for="cluster-smooth-window">Win:</label>
+                    <input type="number" id="cluster-smooth-window" class="form-control form-control-sm mono text-xs" style="width: 64px;" value="11" min="3" max="201" step="2" oninput="onClusterSmoothChange()" onchange="onClusterSmoothChange()" title="Smoothing window length (odd integer >= 3)">
+                    <span id="cluster-smooth-poly-wrap" class="row gap-1 align-items-center">
+                        <label class="text-xs text-muted" for="cluster-smooth-polyorder">Order:</label>
+                        <input type="number" id="cluster-smooth-polyorder" class="form-control form-control-sm mono text-xs" style="width: 54px;" value="3" min="1" max="7" step="1" oninput="onClusterSmoothChange()" onchange="onClusterSmoothChange()" title="Savitzky-Golay polynomial order (< window)">
+                    </span>
+                    <label class="check text-xs text-secondary" title="Overlay faint unsmoothed mean behind the smoothed curve">
+                        <input type="checkbox" id="cluster-smooth-show-raw" onchange="onClusterSmoothChange()">
+                        <span>Raw Ghost</span>
+                    </label>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -1035,6 +1056,141 @@
         }
     }
 
+    function computeSavGolCoeffs(windowLength, polyOrder) {
+        const half = Math.floor(windowLength / 2);
+        const m = polyOrder + 1;
+        // Solve normal equations (A^T A) c = e_0 for center-point evaluation (t = 0)
+        const ata = Array.from({ length: m }, () => new Array(m).fill(0));
+        for (let k = -half; k <= half; k++) {
+            const powers = new Array(m);
+            powers[0] = 1;
+            for (let p = 1; p < m; p++) powers[p] = powers[p - 1] * k;
+            for (let r = 0; r < m; r++) {
+                for (let c = 0; c < m; c++) {
+                    ata[r][c] += powers[r] * powers[c];
+                }
+            }
+        }
+        // Invert (A^T A) via Gauss-Jordan elimination (tiny m x m matrix, m <= 8)
+        const aug = ata.map((row, i) => {
+            const idRow = new Array(m).fill(0);
+            idRow[i] = 1;
+            return row.concat(idRow);
+        });
+        for (let col = 0; col < m; col++) {
+            let pivot = col;
+            for (let r = col + 1; r < m; r++) {
+                if (Math.abs(aug[r][col]) > Math.abs(aug[pivot][col])) pivot = r;
+            }
+            if (pivot !== col) {
+                const tmp = aug[col];
+                aug[col] = aug[pivot];
+                aug[pivot] = tmp;
+            }
+            const diag = aug[col][col];
+            if (Math.abs(diag) < 1e-12) return null;
+            for (let j = 0; j < 2 * m; j++) aug[col][j] /= diag;
+            for (let r = 0; r < m; r++) {
+                if (r === col) continue;
+                const factor = aug[r][col];
+                for (let j = 0; j < 2 * m; j++) aug[r][j] -= factor * aug[col][j];
+            }
+        }
+        // First row of (A^T A)^-1 multiplied by A^T gives the smoothing kernel weights
+        const invRow0 = aug[0].slice(m);
+        const coeffs = new Array(windowLength);
+        for (let idx = 0; idx < windowLength; idx++) {
+            const k = idx - half;
+            let w = 0;
+            let pk = 1;
+            for (let p = 0; p < m; p++) {
+                w += invRow0[p] * pk;
+                pk *= k;
+            }
+            coeffs[idx] = w;
+        }
+        return coeffs;
+    }
+
+    function smoothArray1D(arr, method, windowLength, polyOrder) {
+        if (!Array.isArray(arr) || arr.length < 3 || !method || method === "none") {
+            return arr;
+        }
+        const n = arr.length;
+        let win = Math.max(3, Math.floor(Number(windowLength) || 11));
+        if (win % 2 === 0) win += 1;
+        const maxOdd = n % 2 === 1 ? n : n - 1;
+        if (maxOdd < 3) return arr;
+        win = Math.min(win, maxOdd);
+        const half = Math.floor(win / 2);
+
+        let kernel = null;
+        if (method === "savgol") {
+            const ord = Math.max(1, Math.min(Math.floor(Number(polyOrder) || 3), win - 1, 7));
+            kernel = computeSavGolCoeffs(win, ord);
+        } else if (method === "gaussian") {
+            const sigma = Math.max(0.5, win / 4.0);
+            kernel = new Array(win);
+            let sum = 0;
+            for (let i = 0; i < win; i++) {
+                const d = i - half;
+                const val = Math.exp(-0.5 * (d / sigma) * (d / sigma));
+                kernel[i] = val;
+                sum += val;
+            }
+            for (let i = 0; i < win; i++) kernel[i] /= sum;
+        }
+        if (!kernel) {
+            kernel = new Array(win).fill(1.0 / win);
+        }
+
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) {
+            let acc = 0;
+            for (let j = -half; j <= half; j++) {
+                let srcIdx = i + j;
+                // Mirror/reflect boundary indexing to prevent endpoint distortion
+                if (srcIdx < 0) srcIdx = -srcIdx;
+                if (srcIdx >= n) srcIdx = 2 * n - 2 - srcIdx;
+                srcIdx = Math.max(0, Math.min(n - 1, srcIdx));
+                acc += Number(arr[srcIdx]) * kernel[j + half];
+            }
+            out[i] = Number.isFinite(acc) ? acc : Number(arr[i]);
+        }
+        return out;
+    }
+
+    function getClusterSmoothConfig() {
+        const methodEl = document.getElementById("cluster-smooth-method");
+        const winEl = document.getElementById("cluster-smooth-window");
+        const polyEl = document.getElementById("cluster-smooth-polyorder");
+        const rawEl = document.getElementById("cluster-smooth-show-raw");
+        const method = methodEl ? methodEl.value : "none";
+        let win = Math.max(3, Math.floor(Number(winEl ? winEl.value : 11) || 11));
+        if (win % 2 === 0) win += 1;
+        const poly = Math.max(1, Math.min(Math.floor(Number(polyEl ? polyEl.value : 3) || 3), win - 1, 7));
+        return {
+            method,
+            windowLength: win,
+            polyOrder: poly,
+            showRawGhost: Boolean(rawEl && rawEl.checked)
+        };
+    }
+
+    function onClusterSmoothChange() {
+        const methodEl = document.getElementById("cluster-smooth-method");
+        const paramsWrap = document.getElementById("cluster-smooth-params");
+        const polyWrap = document.getElementById("cluster-smooth-poly-wrap");
+        const method = methodEl ? methodEl.value : "none";
+        if (paramsWrap) paramsWrap.style.display = method === "none" ? "none" : "flex";
+        if (polyWrap) polyWrap.style.display = method === "savgol" ? "flex" : "none";
+        if (cachedGroupData && activeClusterLabel !== null) {
+            const cColor = pcaVis ? pcaVis.getClusterColor(activeClusterLabel) : "#0090ff";
+            renderClusterWaveformChart(cachedGroupData, cColor);
+        }
+    }
+    window.onClusterSmoothChange = onClusterSmoothChange;
+
     function renderClusterWaveformChart(data, clusterColor) {
         const stats = data.stats || {};
         document.getElementById("cluster-group-stats").innerHTML = `
@@ -1053,6 +1209,23 @@
         const seriesList = [];
         const showFaded = document.getElementById("toggle-faded-lines").checked;
         const showStd = document.getElementById("toggle-std-band").checked;
+        const smoothCfg = getClusterSmoothConfig();
+        const isSmoothed = smoothCfg.method !== "none";
+
+        const rawMean = Array.isArray(data.mean) ? data.mean : [];
+        const displayMean = isSmoothed
+            ? smoothArray1D(rawMean, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+            : rawMean;
+
+        let displayUpper = data.upper_std;
+        let displayLower = data.lower_std;
+        if (isSmoothed && Array.isArray(data.upper_std) && Array.isArray(data.lower_std)) {
+            const rawStd = data.upper_std.map((u, idx) => Math.max(0, 0.5 * (Number(u) - Number(data.lower_std[idx]))));
+            const smoothStd = smoothArray1D(rawStd, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+                .map((v) => Math.max(0, v));
+            displayUpper = displayMean.map((m, idx) => m + smoothStd[idx]);
+            displayLower = displayMean.map((m, idx) => m - smoothStd[idx]);
+        }
 
         // 1. Faded / transparent individual waveforms
         if (showFaded && data.waveforms && data.waveforms.length > 0) {
@@ -1074,13 +1247,13 @@
         }
 
         // 2. Standard deviation confidence band (±1σ)
-        if (showStd && data.upper_std && data.lower_std) {
+        if (showStd && displayUpper && displayLower) {
             const p = typeof SignalML !== "undefined" ? SignalML.getThemePalette() : null;
             const boundColor = p ? p.textMuted : "#777b84";
             seriesList.push({
                 name: "+1σ Upper Bound",
                 type: "line",
-                data: data.x.map((xv, idx) => [xv, data.upper_std[idx]]),
+                data: data.x.map((xv, idx) => [xv, displayUpper[idx]]),
                 color: boundColor,
                 dashStyle: "Dash",
                 lineWidth: 1,
@@ -1092,7 +1265,7 @@
             seriesList.push({
                 name: "-1σ Lower Bound",
                 type: "line",
-                data: data.x.map((xv, idx) => [xv, data.lower_std[idx]]),
+                data: data.x.map((xv, idx) => [xv, displayLower[idx]]),
                 color: boundColor,
                 dashStyle: "Dash",
                 lineWidth: 1,
@@ -1103,10 +1276,33 @@
             });
         }
 
+        // Optional faint raw mean ghost when smoothing is enabled
+        if (isSmoothed && smoothCfg.showRawGhost) {
+            seriesList.push({
+                name: "Raw Mean (Unsmoothed)",
+                type: "line",
+                data: data.x.map((xVal, idx) => [xVal, rawMean[idx]]),
+                color: clusterColor,
+                opacity: 0.35,
+                lineWidth: 1,
+                enableMouseTracking: false,
+                zIndex: 50,
+                marker: { enabled: false },
+                custom: { academicRole: "faded_sample" }
+            });
+        }
+
         // 3. Prominent Group Average
-        const meanPoints = data.x.map((xVal, idx) => [xVal, data.mean[idx]]);
+        const smoothTag = isSmoothed
+            ? (smoothCfg.method === "savgol"
+                ? ` · SavGol w=${smoothCfg.windowLength}, p=${smoothCfg.polyOrder}`
+                : (smoothCfg.method === "gaussian"
+                    ? ` · Gaussian w=${smoothCfg.windowLength}`
+                    : ` · MA w=${smoothCfg.windowLength}`))
+            : "";
+        const meanPoints = data.x.map((xVal, idx) => [xVal, displayMean[idx]]);
         seriesList.push({
-            name: `Group Mean (N=${data.sample_count})`,
+            name: `Group Mean (N=${data.sample_count}${smoothTag})`,
             type: "line",
             data: meanPoints,
             color: clusterColor,
