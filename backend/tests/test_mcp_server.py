@@ -245,6 +245,9 @@ def test_mcp_end_to_end_pipeline():
         # 3. Signal Processing
         ops = await _call_tool(mcp, "list_signal_pipeline_operations")
         assert len(ops["operations"]) >= 20
+        op_names = {op["name"] for op in ops["operations"]}
+        for expected_op in ("savgol_filter", "moving_average", "moving_median", "gaussian_filter"):
+            assert expected_op in op_names, f"Missing {expected_op} in MCP signal pipeline catalog"
 
         wf_data = await _call_tool(
             mcp, "get_signal_waveforms", {"dataset_id": ds_id, "sample_indices": [0, 1], "max_points": 16}
@@ -470,6 +473,21 @@ def test_mcp_end_to_end_pipeline():
             {"clustering_id": clust_id, "row_cols": ["cluster_label"], "agg": "count"},
         )
         assert pivot["grand_total"]["count"] == 24
+
+        first_cluster = pivot["rows"][0]["row_keys"]["cluster_label"]
+        first_cluster_count = pivot["rows"][0]["count"]
+        pivot_excl = await _call_tool(
+            mcp,
+            "compute_clustering_pivot",
+            {
+                "clustering_id": clust_id,
+                "row_cols": ["cluster_label"],
+                "agg": "count",
+                "exclude_filters": {"cluster_label": [first_cluster]},
+            },
+        )
+        assert pivot_excl["grand_total"]["count"] == 24 - first_cluster_count
+        assert all(r["row_keys"]["cluster_label"] != first_cluster for r in pivot_excl["rows"])
 
         # 8. Visual Workflows
         catalog = await _call_tool(mcp, "get_workflow_node_catalog")

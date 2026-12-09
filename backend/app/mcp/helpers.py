@@ -546,6 +546,37 @@ SIGNAL_PIPELINE_OPERATIONS: Dict[str, Any] = {
             },
         },
         {
+            "name": "moving_average",
+            "aliases": ["moving_mean", "moving_avg", "smooth_moving_average", "smooth_mean"],
+            "category": "filtering",
+            "description": "Apply 1D moving average (boxcar mean) smoothing filter per waveform.",
+            "params": {
+                "window_size": {"type": "int", "default": 11},
+                "mode": {"type": "str", "default": "nearest", "enum": ["nearest", "reflect", "mirror", "constant", "wrap"]},
+            },
+        },
+        {
+            "name": "moving_median",
+            "aliases": ["median_filter", "smooth_moving_median", "smooth_median"],
+            "category": "filtering",
+            "description": "Apply 1D moving median smoothing filter per waveform (robust to spikes and impulse noise).",
+            "params": {
+                "window_size": {"type": "int", "default": 11},
+                "mode": {"type": "str", "default": "nearest", "enum": ["nearest", "reflect", "mirror", "constant", "wrap"]},
+            },
+        },
+        {
+            "name": "gaussian_filter",
+            "aliases": ["gaussian_smooth", "smooth_gaussian"],
+            "category": "filtering",
+            "description": "Apply 1D Gaussian smoothing filter per waveform.",
+            "params": {
+                "sigma": {"type": "float", "default": 2.0},
+                "truncate": {"type": "float", "default": 4.0},
+                "mode": {"type": "str", "default": "nearest", "enum": ["nearest", "reflect", "mirror", "constant", "wrap"]},
+            },
+        },
+        {
             "name": "reverse",
             "aliases": ["reverse_signal", "reverse_signals", "invert"],
             "category": "baseline_polarity",
