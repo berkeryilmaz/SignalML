@@ -1052,3 +1052,44 @@ console.log(JSON.stringify({ sg, ma, gs }));
     raw_diff_std = float(np.std(np.diff(signal)))
     assert float(np.std(np.diff(out["ma"]))) < raw_diff_std * 0.5
     assert float(np.std(np.diff(out["gs"]))) < raw_diff_std * 0.5
+
+
+def test_moving_average_median_and_gaussian_filters_service_and_pipeline():
+    from app.services.signal_processing import (
+        moving_average_filter,
+        moving_median_filter,
+        gaussian_smooth_filter,
+    )
+
+    t = np.linspace(0.0, 2.0 * np.pi, 120, dtype=np.float32)
+    clean = np.sin(t).astype(np.float32)
+    rng = np.random.default_rng(99)
+    noisy = (clean[None, :] + rng.normal(0.0, 0.12, size=(2, 120))).astype(np.float32)
+    raw_rmse = float(np.sqrt(np.mean((noisy - clean[None, :]) ** 2)))
+
+    # Moving average reduces noise and works via pipeline aliases
+    ma = moving_average_filter(noisy, window_size=9, mode="nearest")
+    assert ma.shape == noisy.shape and ma.dtype == np.float32
+    assert float(np.sqrt(np.mean((ma - clean[None, :]) ** 2))) < raw_rmse * 0.6
+    for alias in ("moving_average", "moving_mean", "moving_avg"):
+        out = run_pipeline(noisy, [{"name": alias, "params": {"window_size": 9, "mode": "nearest"}}])
+        assert np.allclose(out, ma, atol=1e-5)
+
+    # Moving median eliminates single-sample impulse spikes
+    spiky = np.zeros((1, 50), dtype=np.float32)
+    spiky[0, 25] = 100.0
+    mm = moving_median_filter(spiky, window_size=5, mode="nearest")
+    assert mm.shape == spiky.shape and mm.dtype == np.float32
+    assert float(np.max(np.abs(mm))) == 0.0
+    for alias in ("moving_median", "median_filter"):
+        out = run_pipeline(spiky, [{"name": alias, "params": {"window_size": 5}}])
+        assert np.allclose(out, mm, atol=1e-5)
+
+    # Gaussian smoothing reduces noise and handles sigma <= 0 safely
+    gs = gaussian_smooth_filter(noisy, sigma=2.0, truncate=4.0, mode="nearest")
+    assert gs.shape == noisy.shape and gs.dtype == np.float32
+    assert float(np.sqrt(np.mean((gs - clean[None, :]) ** 2))) < raw_rmse * 0.6
+    assert np.allclose(gaussian_smooth_filter(noisy, sigma=0.0), noisy)
+    for alias in ("gaussian_filter", "gaussian_smooth"):
+        out = run_pipeline(noisy, [{"name": alias, "params": {"sigma": 2.0, "truncate": 4.0}}])
+        assert np.allclose(out, gs, atol=1e-5)

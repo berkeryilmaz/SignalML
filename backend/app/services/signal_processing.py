@@ -2,7 +2,7 @@ import io
 from typing import List, Dict, Any, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
-from scipy.ndimage import uniform_filter1d, binary_dilation, median_filter, grey_opening
+from scipy.ndimage import uniform_filter1d, binary_dilation, median_filter, grey_opening, gaussian_filter1d
 from scipy.signal import detrend as scipy_detrend, savgol_filter as scipy_savgol_filter
 
 
@@ -811,6 +811,84 @@ def savgol_filter(
     return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
+def moving_average_filter(
+    signals: np.ndarray,
+    window_size: int = 11,
+    mode: str = "nearest",
+) -> np.ndarray:
+    """Applies a 1D moving average (boxcar mean) smoothing filter along axis=1."""
+    arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+    seq_len = arr.shape[1]
+    if seq_len < 2:
+        return arr.astype(np.float32)
+
+    win = max(1, min(int(window_size), seq_len))
+    if win <= 1:
+        return arr.astype(np.float32)
+
+    valid_modes = {"nearest", "reflect", "mirror", "constant", "wrap"}
+    m = str(mode or "nearest").strip().lower()
+    if m not in valid_modes:
+        m = "nearest"
+
+    out = uniform_filter1d(arr.astype(np.float64), size=win, axis=1, mode=m)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
+def moving_median_filter(
+    signals: np.ndarray,
+    window_size: int = 11,
+    mode: str = "nearest",
+) -> np.ndarray:
+    """Applies a 1D moving median smoothing filter along axis=1 (robust to spikes/impulses)."""
+    arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+    seq_len = arr.shape[1]
+    if seq_len < 3:
+        return arr.astype(np.float32)
+
+    win = max(3, int(window_size))
+    if win % 2 == 0:
+        win += 1
+    max_odd = seq_len if seq_len % 2 == 1 else seq_len - 1
+    if max_odd < 3:
+        return arr.astype(np.float32)
+    win = min(win, max_odd)
+
+    valid_modes = {"nearest", "reflect", "mirror", "constant", "wrap"}
+    m = str(mode or "nearest").strip().lower()
+    if m not in valid_modes:
+        m = "nearest"
+
+    out = median_filter(arr.astype(np.float64), size=(1, win), mode=m)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
+def gaussian_smooth_filter(
+    signals: np.ndarray,
+    sigma: float = 2.0,
+    truncate: float = 4.0,
+    mode: str = "nearest",
+) -> np.ndarray:
+    """Applies a 1D Gaussian smoothing filter along axis=1."""
+    arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+    seq_len = arr.shape[1]
+    sig = float(sigma)
+    if seq_len < 2 or not np.isfinite(sig) or sig <= 0.0:
+        return arr.astype(np.float32)
+
+    trunc = float(truncate)
+    if not np.isfinite(trunc) or trunc <= 0.0:
+        trunc = 4.0
+
+    valid_modes = {"nearest", "reflect", "mirror", "constant", "wrap"}
+    m = str(mode or "nearest").strip().lower()
+    if m not in valid_modes:
+        m = "nearest"
+
+    out = gaussian_filter1d(arr.astype(np.float64), sigma=sig, axis=1, mode=m, truncate=trunc)
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
 def reverse_signals(
     signals: np.ndarray,
     mode: str = "polarity"
@@ -1115,6 +1193,19 @@ def run_pipeline_with_indices(
             deriv_val = int(params.get("deriv", 0))
             sg_mode = str(params.get("mode", "interp"))
             arr = savgol_filter(arr, window_length=win_len, polyorder=poly_ord, deriv=deriv_val, mode=sg_mode)
+        elif name in ("moving_average", "moving_mean", "moving_avg", "smooth_moving_average", "smooth_mean"):
+            win_sz = int(params.get("window_size", 11))
+            ma_mode = str(params.get("mode", "nearest"))
+            arr = moving_average_filter(arr, window_size=win_sz, mode=ma_mode)
+        elif name in ("moving_median", "median_filter", "smooth_moving_median", "smooth_median"):
+            win_sz = int(params.get("window_size", 11))
+            mm_mode = str(params.get("mode", "nearest"))
+            arr = moving_median_filter(arr, window_size=win_sz, mode=mm_mode)
+        elif name in ("gaussian_filter", "gaussian_smooth", "smooth_gaussian"):
+            sig_val = float(params.get("sigma", 2.0))
+            trunc_val = float(params.get("truncate", 4.0))
+            gs_mode = str(params.get("mode", "nearest"))
+            arr = gaussian_smooth_filter(arr, sigma=sig_val, truncate=trunc_val, mode=gs_mode)
         elif name in ("reverse", "reverse_signal", "reverse_signals", "invert"):
             mode = str(params.get("mode", "polarity"))
             arr = reverse_signals(arr, mode=mode)

@@ -52,6 +52,9 @@
                     <option value="subtract_polynomial_baseline">Polynomial Baseline Fit (Peak-Excluded Poly)</option>
                     <option value="subtract_rolling_baseline">Rolling Window Baseline Removal (Moving Median/Mean)</option>
                     <option value="savgol_filter">Savitzky-Golay Filter (Smooth / Denoise)</option>
+                    <option value="moving_average">Moving Average Filter (Smooth Mean)</option>
+                    <option value="moving_median">Moving Median Filter (Spike / Noise Removal)</option>
+                    <option value="gaussian_filter">Gaussian Filter (Smooth / Denoise)</option>
                     <option value="scale_min">Min Scaler (x / |min| or x - min)</option>
                     <option value="scale_max">Max Scaler (x / max or x / |max|)</option>
                     <option value="normalize_zscore">Z-Score Normalization</option>
@@ -147,6 +150,9 @@
         subtract_polynomial_baseline: "Polynomial Baseline Fit (Peak-Excluded)",
         subtract_rolling_baseline: "Rolling Window Baseline Removal",
         savgol_filter: "Savitzky-Golay Filter (Smooth / Denoise)",
+        moving_average: "Moving Average Filter (Smooth Mean)",
+        moving_median: "Moving Median Filter (Spike / Noise Removal)",
+        gaussian_filter: "Gaussian Filter (Smooth / Denoise)",
         scale_min: "Min Scaler",
         scale_max: "Max Scaler",
         normalize_zscore: "Z-Score Normalization",
@@ -555,6 +561,61 @@
                 </div>
             `;
         }
+        if (step.name === "moving_average" || step.name === "moving_mean" || step.name === "moving_avg" || step.name === "moving_median" || step.name === "median_filter") {
+            const isMedian = step.name === "moving_median" || step.name === "median_filter";
+            const winSize = p.window_size ?? 11;
+            const mode = p.mode || "nearest";
+            const minWin = isMedian ? 3 : 1;
+            const stepWin = isMedian ? 2 : 1;
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">Window:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${winSize}" min="${minWin}" step="${stepWin}"
+                        oninput="updateStepParamSilent(${idx}, 'window_size', parseIntInput(this.value, 11, ${minWin}))"
+                        onchange="updateStepParam(${idx}, 'window_size', parseIntInput(this.value, 11, ${minWin}))"
+                        title="${isMedian ? "Odd window size (>= 3)" : "Window size (>= 1)"}">
+                    <span class="text-xs text-muted">Edge:</span>
+                    <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                        <option value="nearest" ${mode === "nearest" ? "selected" : ""}>Nearest</option>
+                        <option value="reflect" ${mode === "reflect" ? "selected" : ""}>Reflect</option>
+                        <option value="mirror" ${mode === "mirror" ? "selected" : ""}>Mirror</option>
+                        <option value="constant" ${mode === "constant" ? "selected" : ""}>Constant</option>
+                        <option value="wrap" ${mode === "wrap" ? "selected" : ""}>Wrap</option>
+                    </select>
+                </div>
+            `;
+        }
+        if (step.name === "gaussian_filter" || step.name === "gaussian_smooth") {
+            const sigma = p.sigma ?? 2.0;
+            const truncate = p.truncate ?? 4.0;
+            const mode = p.mode || "nearest";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Sigma:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${sigma}" min="0.1" step="0.5"
+                            oninput="updateStepParamSilent(${idx}, 'sigma', parseFloatInput(this.value, 2.0, 0.1))"
+                            onchange="updateStepParam(${idx}, 'sigma', parseFloatInput(this.value, 2.0, 0.1))"
+                            title="Gaussian kernel standard deviation">
+                        <span class="text-xs text-muted">Truncate:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${truncate}" min="1.0" step="0.5"
+                            oninput="updateStepParamSilent(${idx}, 'truncate', parseFloatInput(this.value, 4.0, 1.0))"
+                            onchange="updateStepParam(${idx}, 'truncate', parseFloatInput(this.value, 4.0, 1.0))"
+                            title="Truncate filter at this many standard deviations">
+                    </div>
+                    <div class="row">
+                        <span class="text-xs text-muted">Edge:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                            <option value="nearest" ${mode === "nearest" ? "selected" : ""}>Nearest</option>
+                            <option value="reflect" ${mode === "reflect" ? "selected" : ""}>Reflect</option>
+                            <option value="mirror" ${mode === "mirror" ? "selected" : ""}>Mirror</option>
+                            <option value="constant" ${mode === "constant" ? "selected" : ""}>Constant</option>
+                            <option value="wrap" ${mode === "wrap" ? "selected" : ""}>Wrap</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+        }
         if (step.name === "subtract_mode") {
             const perSig = p.per_signal !== false;
             const bins = p.bins ?? 100;
@@ -678,6 +739,9 @@
         else if (type === "subtract_polynomial_baseline") defaultParams = { degree: 2, exclude_peak_sigma: 2.0 };
         else if (type === "subtract_rolling_baseline") defaultParams = { window_size: 101, method: "median" };
         else if (type === "savgol_filter") defaultParams = { window_length: 11, polyorder: 3, deriv: 0, mode: "interp" };
+        else if (type === "moving_average") defaultParams = { window_size: 11, mode: "nearest" };
+        else if (type === "moving_median") defaultParams = { window_size: 11, mode: "nearest" };
+        else if (type === "gaussian_filter") defaultParams = { sigma: 2.0, truncate: 4.0, mode: "nearest" };
         else if (type === "scale_min") defaultParams = { mode: "divide_abs_min", scope: "row", per_signal: true };
         else if (type === "scale_max") defaultParams = { mode: "divide_max", scope: "row", per_signal: true };
         else if (type === "normalize_zscore") defaultParams = { scope: "row", per_signal: true };
