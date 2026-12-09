@@ -733,15 +733,87 @@
         renderPipelineList();
     }
 
+    let draggedStepIdx = null;
+
+    function moveStep(idx, delta) {
+        const target = idx + delta;
+        if (idx < 0 || idx >= pipelineSteps.length || target < 0 || target >= pipelineSteps.length) return;
+        const tmp = pipelineSteps[idx];
+        pipelineSteps[idx] = pipelineSteps[target];
+        pipelineSteps[target] = tmp;
+        renderPipelineList();
+    }
+
+    function reorderStep(fromIdx, toIdx) {
+        if (fromIdx === null || fromIdx === undefined || toIdx === null || toIdx === undefined) return;
+        if (fromIdx === toIdx || fromIdx < 0 || fromIdx >= pipelineSteps.length || toIdx < 0 || toIdx >= pipelineSteps.length) return;
+        const [moved] = pipelineSteps.splice(fromIdx, 1);
+        pipelineSteps.splice(toIdx, 0, moved);
+        renderPipelineList();
+    }
+
+    function onStepDragStart(e, idx) {
+        if (e.target && typeof e.target.closest === "function" && e.target.closest("input, select, textarea, button")) {
+            e.preventDefault();
+            return;
+        }
+        draggedStepIdx = idx;
+        if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", String(idx));
+        }
+        if (e.currentTarget) e.currentTarget.style.opacity = "0.55";
+    }
+
+    function onStepDragOver(e) {
+        if (draggedStepIdx === null) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        if (e.currentTarget) e.currentTarget.style.outline = "1px dashed var(--accent)";
+    }
+
+    function onStepDragLeave(e) {
+        if (e.currentTarget) e.currentTarget.style.outline = "";
+    }
+
+    function onStepDrop(e, targetIdx) {
+        e.preventDefault();
+        if (e.currentTarget) e.currentTarget.style.outline = "";
+        const fromIdx = draggedStepIdx;
+        draggedStepIdx = null;
+        reorderStep(fromIdx, targetIdx);
+    }
+
+    function onStepDragEnd(e) {
+        draggedStepIdx = null;
+        if (e.currentTarget) {
+            e.currentTarget.style.opacity = "";
+            e.currentTarget.style.outline = "";
+        }
+    }
+
     function renderPipelineList() {
         const container = document.getElementById("pipeline-steps-list");
+        const total = pipelineSteps.length;
         container.innerHTML = pipelineSteps.map((step, idx) => `
-            <div class="tile p-2 text-sm">
+            <div class="tile p-2 text-sm" draggable="true"
+                ondragstart="onStepDragStart(event, ${idx})"
+                ondragover="onStepDragOver(event)"
+                ondragleave="onStepDragLeave(event)"
+                ondrop="onStepDrop(event, ${idx})"
+                ondragend="onStepDragEnd(event)">
                 <div class="row-between mb-1">
-                    <strong>${idx + 1}. ${STEP_LABELS[step.name] || step.name.toUpperCase()}</strong>
-                    <button type="button" class="btn btn-ghost btn-xs btn-icon text-danger" onclick="removeStep(${idx})" aria-label="Remove step">
-                        ${SignalML.icon('trash', 'icon-xs')}
-                    </button>
+                    <div class="row gap-1 align-items-center" style="cursor: grab;" title="Drag to reorder">
+                        <span class="text-muted mono text-xs" aria-hidden="true">&#8942;&#8942;</span>
+                        <strong>${idx + 1}. ${STEP_LABELS[step.name] || step.name.toUpperCase()}</strong>
+                    </div>
+                    <div class="row gap-1 align-items-center">
+                        <button type="button" class="btn btn-ghost btn-xs btn-icon" onclick="moveStep(${idx}, -1)" ${idx === 0 ? "disabled" : ""} title="Move step up" aria-label="Move step up">&uarr;</button>
+                        <button type="button" class="btn btn-ghost btn-xs btn-icon" onclick="moveStep(${idx}, 1)" ${idx === total - 1 ? "disabled" : ""} title="Move step down" aria-label="Move step down">&darr;</button>
+                        <button type="button" class="btn btn-ghost btn-xs btn-icon text-danger" onclick="removeStep(${idx})" title="Remove step" aria-label="Remove step">
+                            ${SignalML.icon('trash', 'icon-xs')}
+                        </button>
+                    </div>
                 </div>
                 ${renderStepParams(step, idx)}
             </div>

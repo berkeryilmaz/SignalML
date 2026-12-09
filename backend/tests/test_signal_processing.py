@@ -918,12 +918,20 @@ vm.runInContext(`
     updateStepParam(6, "fill_value", parseFloatInput("-1.5", 0.0));
 `, ctx);
 
-const mutated = vm.runInContext("pipelineSteps", ctx);
+const mutated = JSON.parse(JSON.stringify(vm.runInContext("pipelineSteps", ctx)));
 // Also verify clearing slice.stop produces null
 vm.runInContext('updateStepParam(5, "stop", parseNullableIntInput(""));', ctx);
 const clearedStop = vm.runInContext("pipelineSteps[5].params.stop", ctx);
 
-console.log(JSON.stringify({ missingControls, mutated, clearedStop }));
+// Verify step reordering (moveStep & reorderStep)
+vm.runInContext(`
+    moveStep(0, 1); // swaps index 0 (to_fixed_length) and 1 (first_n)
+    moveStep(0, -1); // out-of-bounds no-op
+    reorderStep(2, 0); // moves index 2 (align_starts) to index 0
+`, ctx);
+const reorderedNames = vm.runInContext("pipelineSteps.map(s => s.name)", ctx);
+
+console.log(JSON.stringify({ missingControls, mutated, clearedStop, reorderedNames }));
 """
 
     proc = subprocess.run(
@@ -947,6 +955,7 @@ console.log(JSON.stringify({ missingControls, mutated, clearedStop }));
     assert m[5]["params"]["stride"] == 2
     assert res["clearedStop"] is None
     assert m[6]["params"] == {"strategy": "fill_value", "fill_value": -1.5}
+    assert res["reorderedNames"][:3] == ["align_starts", "first_n", "to_fixed_length"]
 
 
 def test_savgol_filter_service_and_pipeline():
