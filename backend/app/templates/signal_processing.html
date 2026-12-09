@@ -32,37 +32,49 @@
             <label class="form-label" for="add-step-select">Add Transformation Step</label>
             <div class="row">
                 <select id="add-step-select" class="form-control">
-                    <option value="to_fixed_length">To Fixed Length N (Pad/Truncate)</option>
-                    <option value="first_n">Select First N Samples</option>
-                    <option value="last_n">Select Last N Samples</option>
-                    <option value="align_starts">Align Signal Onsets</option>
-                    <option value="align_ends">Align Signal Offsets</option>
-                    <option value="peak_asymmetric_window">Peak Window [Peak - M : Peak + K]</option>
-                    <option value="peak_window">Peak Symmetric Window</option>
-                    <option value="slice">Slice (Start, Stop, Stride)</option>
-                    <option value="reverse_signals">Reverse Filter (Invert Polarity / Time)</option>
-                    <option value="subtract_first_n_median">First N Median Baseline (x - median(x[:N]))</option>
-                    <option value="subtract_first_n_mean">First N Mean Baseline (x - mean(x[:N]))</option>
-                    <option value="subtract_last_n_median">Last N Tail Baseline (x - median/mean(x[-N:]))</option>
-                    <option value="subtract_mean">Mean (DC Offset) Baseline Subtraction (x - mean)</option>
-                    <option value="subtract_median">Median Baseline Subtraction (x - median)</option>
-                    <option value="subtract_mode">Mode Baseline Subtraction (Most Frequent Value)</option>
-                    <option value="subtract_gaussian_peak">Histogram Gaussian Peak Baseline (x - mu_peak)</option>
-                    <option value="subtract_linear_baseline">Linear Baseline Detrend (Edge Ramp / OLS)</option>
-                    <option value="subtract_polynomial_baseline">Polynomial Baseline Fit (Peak-Excluded Poly)</option>
-                    <option value="subtract_rolling_baseline">Rolling Window Baseline Removal (Moving Median/Mean)</option>
-                    <option value="savgol_filter">Savitzky-Golay Filter (Smooth / Denoise)</option>
-                    <option value="moving_average">Moving Average Filter (Smooth Mean)</option>
-                    <option value="moving_median">Moving Median Filter (Spike / Noise Removal)</option>
-                    <option value="gaussian_filter">Gaussian Filter (Smooth / Denoise)</option>
-                    <option value="scale_min">Min Scaler (x / |min| or x - min)</option>
-                    <option value="scale_max">Max Scaler (x / max or x / |max|)</option>
-                    <option value="normalize_zscore">Z-Score Normalization</option>
-                    <option value="normalize_minmax">Min-Max Scaling</option>
-                    <option value="normalize_l1">L1 Normalization (Unit L1 Norm)</option>
-                    <option value="normalize_l2">L2 Normalization (Unit L2 Norm)</option>
-                    <option value="transpose">Transpose Matrix (Swap Rows &amp; Columns)</option>
-                    <option value="handle_missing">Missing Value Handler</option>
+                    <optgroup label="Length, Windowing &amp; Slicing">
+                        <option value="to_fixed_length">To Fixed Length N (Pad/Truncate)</option>
+                        <option value="first_n">Select First N Samples</option>
+                        <option value="last_n">Select Last N Samples</option>
+                        <option value="peak_asymmetric_window">Peak Window [Peak - M : Peak + K]</option>
+                        <option value="peak_window">Peak Symmetric Window</option>
+                        <option value="slice">Slice (Start, Stop, Stride)</option>
+                    </optgroup>
+                    <optgroup label="Alignment &amp; Orientation">
+                        <option value="align_starts">Align Signal Onsets</option>
+                        <option value="align_ends">Align Signal Offsets</option>
+                        <option value="reverse_signals">Reverse Filter (Invert Polarity / Time)</option>
+                        <option value="transpose">Transpose Matrix (Swap Rows &amp; Columns)</option>
+                    </optgroup>
+                    <optgroup label="Baseline Correction">
+                        <option value="subtract_first_n_median">First N Median Baseline (x - median(x[:N]))</option>
+                        <option value="subtract_first_n_mean">First N Mean Baseline (x - mean(x[:N]))</option>
+                        <option value="subtract_last_n_median">Last N Tail Baseline (x - median/mean(x[-N:]))</option>
+                        <option value="subtract_mean">Mean (DC Offset) Baseline Subtraction (x - mean)</option>
+                        <option value="subtract_median">Median Baseline Subtraction (x - median)</option>
+                        <option value="subtract_mode">Mode Baseline Subtraction (Most Frequent Value)</option>
+                        <option value="subtract_gaussian_peak">Histogram Gaussian Peak Baseline (x - mu_peak)</option>
+                        <option value="subtract_linear_baseline">Linear Baseline Detrend (Edge Ramp / OLS)</option>
+                        <option value="subtract_polynomial_baseline">Polynomial Baseline Fit (Peak-Excluded Poly)</option>
+                        <option value="subtract_rolling_baseline">Rolling Window Baseline Removal (Moving Median/Mean)</option>
+                    </optgroup>
+                    <optgroup label="Smoothing &amp; Denoising">
+                        <option value="savgol_filter">Savitzky-Golay Filter (Smooth / Denoise)</option>
+                        <option value="moving_average">Moving Average Filter (Smooth Mean)</option>
+                        <option value="moving_median">Moving Median Filter (Spike / Noise Removal)</option>
+                        <option value="gaussian_filter">Gaussian Filter (Smooth / Denoise)</option>
+                    </optgroup>
+                    <optgroup label="Normalization &amp; Scaling">
+                        <option value="normalize_zscore">Z-Score Normalization</option>
+                        <option value="normalize_minmax">Min-Max Scaling</option>
+                        <option value="normalize_l1">L1 Normalization (Unit L1 Norm)</option>
+                        <option value="normalize_l2">L2 Normalization (Unit L2 Norm)</option>
+                        <option value="scale_min">Min Scaler (x / |min| or x - min)</option>
+                        <option value="scale_max">Max Scaler (x / max or x / |max|)</option>
+                    </optgroup>
+                    <optgroup label="Data Cleaning">
+                        <option value="handle_missing">Missing Value Handler</option>
+                    </optgroup>
                 </select>
                 <button type="button" class="btn btn-secondary btn-sm" id="add-step-btn">
                     {{ icon('plus') }} <span>Add</span>
