@@ -189,6 +189,152 @@
 
     function renderStepParams(step, idx) {
         const p = step.params || {};
+        if (step.name === "to_fixed_length" || step.name === "fixed_length") {
+            const targetLen = p.target_length ?? 512;
+            const padMode = p.pad_mode || "constant";
+            const padVal = p.pad_value ?? 0.0;
+            const truncPos = p.truncate_pos || "end";
+            const padValDisabled = padMode !== "constant" ? "disabled" : "";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Length N:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${targetLen}" min="1" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'target_length', parseIntInput(this.value, 1, 1))"
+                            onchange="updateStepParam(${idx}, 'target_length', parseIntInput(this.value, 512, 1))">
+                        <span class="text-xs text-muted">Truncate:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'truncate_pos', this.value)">
+                            <option value="end" ${truncPos === "end" ? "selected" : ""}>End (keep start)</option>
+                            <option value="start" ${truncPos === "start" ? "selected" : ""}>Start (keep end)</option>
+                            <option value="center" ${truncPos === "center" ? "selected" : ""}>Center</option>
+                        </select>
+                    </div>
+                    <div class="row">
+                        <span class="text-xs text-muted">Pad Mode:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'pad_mode', this.value)">
+                            <option value="constant" ${padMode === "constant" ? "selected" : ""}>Constant</option>
+                            <option value="edge" ${padMode === "edge" ? "selected" : ""}>Edge</option>
+                            <option value="reflect" ${padMode === "reflect" ? "selected" : ""}>Reflect</option>
+                        </select>
+                        <span class="text-xs text-muted">Pad Val:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${padVal}" step="0.1" ${padValDisabled}
+                            oninput="updateStepParamSilent(${idx}, 'pad_value', parseFloatInput(this.value, 0.0))"
+                            onchange="updateStepParam(${idx}, 'pad_value', parseFloatInput(this.value, 0.0))">
+                    </div>
+                </div>
+            `;
+        }
+        if (step.name === "first_n" || step.name === "last_n") {
+            const nVal = p.n ?? 256;
+            const lbl = step.name === "first_n" ? "First N:" : "Last N:";
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">${lbl}</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${nVal}" min="1" step="1"
+                        oninput="updateStepParamSilent(${idx}, 'n', parseIntInput(this.value, 1, 1))"
+                        onchange="updateStepParam(${idx}, 'n', parseIntInput(this.value, 256, 1))">
+                </div>
+            `;
+        }
+        if (step.name === "align_starts" || step.name === "align_ends") {
+            const ratio = p.threshold_ratio ?? 0.1;
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">Threshold Ratio:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${ratio}" min="0" max="1" step="0.05"
+                        oninput="updateStepParamSilent(${idx}, 'threshold_ratio', parseFloatInput(this.value, 0.1, 0, 1))"
+                        onchange="updateStepParam(${idx}, 'threshold_ratio', parseFloatInput(this.value, 0.1, 0, 1))">
+                </div>
+            `;
+        }
+        if (step.name === "peak_asymmetric_window") {
+            const leftM = p.left_m ?? 100;
+            const rightK = p.right_k ?? 200;
+            const mode = p.mode || "max_abs";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Left M:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${leftM}" min="0" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'left_m', parseIntInput(this.value, 0, 0))"
+                            onchange="updateStepParam(${idx}, 'left_m', parseIntInput(this.value, 100, 0))">
+                        <span class="text-xs text-muted">Right K:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${rightK}" min="0" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'right_k', parseIntInput(this.value, 0, 0))"
+                            onchange="updateStepParam(${idx}, 'right_k', parseIntInput(this.value, 200, 0))">
+                    </div>
+                    <div class="row">
+                        <span class="text-xs text-muted">Peak Mode:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                            <option value="max_abs" ${mode === "max_abs" ? "selected" : ""}>Max |x| (Absolute Peak)</option>
+                            <option value="max" ${mode === "max" ? "selected" : ""}>Max x (Positive Peak)</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+        }
+        if (step.name === "peak_window") {
+            const winSize = p.window_size ?? 256;
+            const mode = p.mode || "max_abs";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Window Size:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${winSize}" min="1" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'window_size', parseIntInput(this.value, 1, 1))"
+                            onchange="updateStepParam(${idx}, 'window_size', parseIntInput(this.value, 256, 1))">
+                        <span class="text-xs text-muted">Peak Mode:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                            <option value="max_abs" ${mode === "max_abs" ? "selected" : ""}>Max |x|</option>
+                            <option value="max" ${mode === "max" ? "selected" : ""}>Max x</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+        }
+        if (step.name === "slice") {
+            const startVal = p.start ?? 0;
+            const stopVal = (p.stop === null || p.stop === undefined) ? "" : p.stop;
+            const strideVal = p.stride ?? 1;
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">Start:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${startVal}" step="1"
+                        oninput="updateStepParamSilent(${idx}, 'start', parseIntInput(this.value, 0))"
+                        onchange="updateStepParam(${idx}, 'start', parseIntInput(this.value, 0))">
+                    <span class="text-xs text-muted">Stop:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${stopVal}" step="1" placeholder="End"
+                        oninput="updateStepParamSilent(${idx}, 'stop', parseNullableIntInput(this.value))"
+                        onchange="updateStepParam(${idx}, 'stop', parseNullableIntInput(this.value))">
+                    <span class="text-xs text-muted">Stride:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${strideVal}" min="1" step="1"
+                        oninput="updateStepParamSilent(${idx}, 'stride', parseIntInput(this.value, 1, 1))"
+                        onchange="updateStepParam(${idx}, 'stride', parseIntInput(this.value, 1, 1))">
+                </div>
+            `;
+        }
+        if (step.name === "handle_missing") {
+            const strategy = p.strategy || "interpolate";
+            const fillVal = p.fill_value ?? 0.0;
+            const fillDisabled = (strategy === "drop") ? "disabled" : "";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Strategy:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'strategy', this.value)">
+                            <option value="interpolate" ${strategy === "interpolate" ? "selected" : ""}>Linear Interpolate</option>
+                            <option value="fill_value" ${strategy === "fill_value" ? "selected" : ""}>Fill Constant Value</option>
+                            <option value="fill_mean" ${strategy === "fill_mean" ? "selected" : ""}>Fill Signal Mean</option>
+                            <option value="drop" ${strategy === "drop" ? "selected" : ""}>Drop Rows with Missing</option>
+                        </select>
+                        <span class="text-xs text-muted">Fill Val:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${fillVal}" step="0.1" ${fillDisabled}
+                            oninput="updateStepParamSilent(${idx}, 'fill_value', parseFloatInput(this.value, 0.0))"
+                            onchange="updateStepParam(${idx}, 'fill_value', parseFloatInput(this.value, 0.0))">
+                    </div>
+                </div>
+            `;
+        }
         if (step.name === "reverse_signals" || step.name === "reverse") {
             const mode = p.mode || "polarity";
             return `
@@ -411,8 +557,42 @@
         return `<div class="mono text-micro text-muted break-all">${JSON.stringify(p)}</div>`;
     }
 
+    function parseIntInput(raw, fallback, minVal, maxVal) {
+        if (raw === null || raw === undefined || String(raw).trim() === "") return fallback;
+        const n = parseInt(raw, 10);
+        if (!Number.isFinite(n)) return fallback;
+        let v = n;
+        if (minVal !== undefined && v < minVal) v = minVal;
+        if (maxVal !== undefined && v > maxVal) v = maxVal;
+        return v;
+    }
+
+    function parseNullableIntInput(raw) {
+        if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+        const n = parseInt(raw, 10);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function parseFloatInput(raw, fallback, minVal, maxVal) {
+        if (raw === null || raw === undefined || String(raw).trim() === "") return fallback;
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return fallback;
+        let v = n;
+        if (minVal !== undefined && v < minVal) v = minVal;
+        if (maxVal !== undefined && v > maxVal) v = maxVal;
+        return v;
+    }
+
+    function updateStepParamSilent(idx, key, val) {
+        if (!pipelineSteps[idx]) return;
+        if (typeof val === "number" && !Number.isFinite(val)) return;
+        if (!pipelineSteps[idx].params) pipelineSteps[idx].params = {};
+        pipelineSteps[idx].params[key] = val;
+    }
+
     function updateStepParam(idx, key, val) {
         if (!pipelineSteps[idx]) return;
+        if (typeof val === "number" && !Number.isFinite(val)) return;
         if (!pipelineSteps[idx].params) pipelineSteps[idx].params = {};
         pipelineSteps[idx].params[key] = val;
         renderPipelineList();

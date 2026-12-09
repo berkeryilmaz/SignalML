@@ -796,3 +796,154 @@ def test_api_apply_and_save_odd_transpose_drops_misaligned_labels(tmp_path):
     assert even_labels is not None
     assert np.array_equal(even_labels, np.array([0, 1, 2, 3]))
     assert DataManager.load_sample_ids(even_id) == ["10", "20", "30", "40"]
+
+
+def test_signal_processing_ui_all_steps_have_editable_params():
+    """
+    Verifies that every transformation step in #add-step-select of signal_processing.html
+    renders editable input/select controls (never falling through to static read-only JSON)
+    except parameterless 'transpose', and that parameter updates mutate pipelineSteps cleanly.
+    """
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    assert node is not None, "node binary is required for JS verification"
+
+    tpl_path = Path(__file__).resolve().parents[1] / "app" / "templates" / "signal_processing.html"
+    html = tpl_path.read_text(encoding="utf-8")
+
+    # Extract all option values inside #add-step-select
+    sel_match = re.search(r'<select id="add-step-select"[^>]*>(.*?)</select>', html, re.S)
+    assert sel_match is not None
+    step_values = re.findall(r'<option value="([^"]+)"', sel_match.group(1))
+    assert len(step_values) >= 20
+
+    # Extract inline <script> block
+    script_match = re.search(r'{%\s*block scripts\s*%}.*?<script>(.*?)</script>', html, re.S)
+    assert script_match is not None
+    inline_js = script_match.group(1)
+
+    harness = r"""
+const vm = require("vm");
+const inlineJs = process.argv[1];
+const stepValues = JSON.parse(process.argv[2]);
+
+const elements = {};
+function makeEl(id) {
+    if (!elements[id]) {
+        elements[id] = {
+            id,
+            value: "",
+            innerHTML: "",
+            checked: false,
+            classList: { add() {}, remove() {} },
+            onclick: null,
+            onchange: null
+        };
+    }
+    return elements[id];
+}
+
+const sandbox = {
+    document: {
+        getElementById: makeEl,
+        querySelectorAll: () => [],
+        addEventListener: () => {}
+    },
+    window: {},
+    SignalML: {
+        currentProjectId: "default",
+        icon: () => "",
+        toast: () => {},
+        safeJson: async (r) => r,
+        getThemePalette: () => ({ textMuted: "#888", accent: "#09f" })
+    },
+    Highcharts: { chart: () => ({ series: [], addSeries() {}, redraw() {} }) },
+    console
+};
+
+const ctx = vm.createContext(sandbox);
+vm.runInContext(inlineJs, ctx);
+
+// Clear initial steps and add every step from #add-step-select
+vm.runInContext("pipelineSteps = [];", ctx);
+const missingControls = [];
+
+for (const stepName of stepValues) {
+    makeEl("add-step-select").value = stepName;
+    makeEl("add-step-btn").onclick();
+    const idx = vm.runInContext("pipelineSteps.length - 1", ctx);
+    const rendered = vm.runInContext(`renderStepParams(pipelineSteps[${idx}], ${idx})`, ctx);
+    if (stepName === "transpose") {
+        if (!rendered.includes("Swaps rows and columns")) {
+            missingControls.push({ stepName, reason: "missing transpose hint" });
+        }
+        continue;
+    }
+    const hasControl = rendered.includes("<input") || rendered.includes("<select");
+    const isJsonFallback = rendered.includes("mono text-micro text-muted break-all");
+    if (!hasControl || isJsonFallback) {
+        missingControls.push({ stepName, rendered });
+    }
+}
+
+// Verify parameter mutation for previously uneditable steps
+vm.runInContext(`
+    pipelineSteps = [
+        { name: "to_fixed_length", params: { target_length: 512, pad_mode: "constant", pad_value: 0.0, truncate_pos: "end" } },
+        { name: "first_n", params: { n: 256 } },
+        { name: "align_starts", params: { threshold_ratio: 0.1 } },
+        { name: "peak_asymmetric_window", params: { left_m: 100, right_k: 200, mode: "max_abs" } },
+        { name: "peak_window", params: { window_size: 256, mode: "max_abs" } },
+        { name: "slice", params: { start: 0, stop: null, stride: 1 } },
+        { name: "handle_missing", params: { strategy: "interpolate", fill_value: 0.0 } }
+    ];
+    updateStepParam(0, "target_length", parseIntInput("1024", 512, 1));
+    updateStepParam(0, "pad_mode", "edge");
+    updateStepParam(0, "truncate_pos", "center");
+    updateStepParamSilent(1, "n", parseIntInput("128", 256, 1));
+    updateStepParam(2, "threshold_ratio", parseFloatInput("0.25", 0.1, 0, 1));
+    updateStepParam(3, "left_m", parseIntInput("50", 100, 0));
+    updateStepParam(3, "right_k", parseIntInput("150", 200, 0));
+    updateStepParam(3, "mode", "max");
+    updateStepParam(4, "window_size", parseIntInput("128", 256, 1));
+    updateStepParam(5, "start", parseIntInput("10", 0));
+    updateStepParam(5, "stop", parseNullableIntInput("200"));
+    updateStepParam(5, "stride", parseIntInput("2", 1, 1));
+    updateStepParam(6, "strategy", "fill_value");
+    updateStepParam(6, "fill_value", parseFloatInput("-1.5", 0.0));
+`, ctx);
+
+const mutated = vm.runInContext("pipelineSteps", ctx);
+// Also verify clearing slice.stop produces null
+vm.runInContext('updateStepParam(5, "stop", parseNullableIntInput(""));', ctx);
+const clearedStop = vm.runInContext("pipelineSteps[5].params.stop", ctx);
+
+console.log(JSON.stringify({ missingControls, mutated, clearedStop }));
+"""
+
+    proc = subprocess.run(
+        [node, "-e", harness, inline_js, json.dumps(step_values)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    res = json.loads(proc.stdout.strip())
+    assert res["missingControls"] == [], f"Steps missing editable controls: {res['missingControls']}"
+    m = res["mutated"]
+    assert m[0]["params"]["target_length"] == 1024
+    assert m[0]["params"]["pad_mode"] == "edge"
+    assert m[0]["params"]["truncate_pos"] == "center"
+    assert m[1]["params"]["n"] == 128
+    assert m[2]["params"]["threshold_ratio"] == pytest.approx(0.25)
+    assert m[3]["params"] == {"left_m": 50, "right_k": 150, "mode": "max"}
+    assert m[4]["params"]["window_size"] == 128
+    assert m[5]["params"]["start"] == 10
+    assert m[5]["params"]["stride"] == 2
+    assert res["clearedStop"] is None
+    assert m[6]["params"] == {"strategy": "fill_value", "fill_value": -1.5}
