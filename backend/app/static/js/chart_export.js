@@ -326,6 +326,100 @@
         });
     }
 
+    function resolveAcademicRole(so, s) {
+        var role = (so && so.custom && so.custom.academicRole) ||
+            (s && s.options && s.options.custom && s.options.custom.academicRole) || null;
+        if (role) return role;
+        var nm = String((so && so.name) || (s && s.name) || "");
+        if (/Group Mean/i.test(nm)) return "mean";
+        if (/\+1\u03c3/.test(nm)) return "std_upper";
+        if (/-1\u03c3/.test(nm)) return "std_lower";
+        return null;
+    }
+
+    function extractXYPairs(data) {
+        var out = [];
+        for (var i = 0; i < data.length; i++) {
+            var p = data[i];
+            if (Array.isArray(p) && p.length >= 2) {
+                out.push([Number(p[0]), Number(p[1])]);
+            } else if (p && typeof p === "object") {
+                out.push([Number(p.x != null ? p.x : i), Number(p.y)]);
+            } else if (typeof p === "number") {
+                out.push([i, p]);
+            }
+        }
+        return out;
+    }
+
+    var stdBandClipSeq = 0;
+
+    function injectStdBandsIntoSvg(clone, svgEl, bands) {
+        if (!clone || !svgEl || !bands || !bands.length) return;
+        var xAxis = clone.xAxis && clone.xAxis[0];
+        var yAxis = clone.yAxis && clone.yAxis[0];
+        if (!xAxis || !yAxis || typeof xAxis.toPixels !== "function" || typeof yAxis.toPixels !== "function") return;
+
+        var seriesGroup = svgEl.querySelector(".highcharts-series-group") || svgEl;
+        var defs = svgEl.querySelector("defs");
+        if (!defs) {
+            defs = document.createElementNS(SVG_NS, "defs");
+            svgEl.insertBefore(defs, svgEl.firstChild || null);
+        }
+
+        var clipId = "cex-std-clip-" + (++stdBandClipSeq);
+        var clipPath = document.createElementNS(SVG_NS, "clipPath");
+        clipPath.setAttribute("id", clipId);
+        var clipRect = document.createElementNS(SVG_NS, "rect");
+        clipRect.setAttribute("x", num(clone.plotLeft || 0));
+        clipRect.setAttribute("y", num(clone.plotTop || 0));
+        clipRect.setAttribute("width", num(clone.plotWidth || 0));
+        clipRect.setAttribute("height", num(clone.plotHeight || 0));
+        clipPath.appendChild(clipRect);
+        defs.appendChild(clipPath);
+
+        for (var b = 0; b < bands.length; b++) {
+            var band = bands[b];
+            var upperPts = [];
+            var rawUpper = band.upper || [];
+            for (var i = 0; i < rawUpper.length; i++) {
+                var up = rawUpper[i];
+                if (!up || !isFinite(up[0]) || !isFinite(up[1])) continue;
+                var ux = xAxis.toPixels(up[0], false);
+                var uy = yAxis.toPixels(up[1], false);
+                if (isFinite(ux) && isFinite(uy)) upperPts.push([ux, uy]);
+            }
+            var lowerPts = [];
+            var rawLower = band.lower || [];
+            for (var j = 0; j < rawLower.length; j++) {
+                var lp = rawLower[j];
+                if (!lp || !isFinite(lp[0]) || !isFinite(lp[1])) continue;
+                var lx = xAxis.toPixels(lp[0], false);
+                var ly = yAxis.toPixels(lp[1], false);
+                if (isFinite(lx) && isFinite(ly)) lowerPts.push([lx, ly]);
+            }
+            if (!upperPts.length || !lowerPts.length) continue;
+
+            var cmds = [];
+            for (var u = 0; u < upperPts.length; u++) {
+                cmds.push((u === 0 ? "M " : "L ") + num(upperPts[u][0]) + " " + num(upperPts[u][1]));
+            }
+            for (var l = lowerPts.length - 1; l >= 0; l--) {
+                cmds.push("L " + num(lowerPts[l][0]) + " " + num(lowerPts[l][1]));
+            }
+            cmds.push("Z");
+
+            var pathEl = document.createElementNS(SVG_NS, "path");
+            pathEl.setAttribute("class", "cex-std-band");
+            pathEl.setAttribute("d", cmds.join(" "));
+            pathEl.setAttribute("fill", band.fill || "#808080");
+            pathEl.setAttribute("fill-opacity", String(band.fillOpacity != null ? band.fillOpacity : 0.22));
+            pathEl.setAttribute("stroke", "none");
+            pathEl.setAttribute("clip-path", "url(#" + clipId + ")");
+            seriesGroup.insertBefore(pathEl, seriesGroup.firstChild || null);
+        }
+    }
+
     function buildCloneOptions(chart, o, widthPx, heightPx) {
         var H = Highcharts;
         var u = chart.userOptions || {};
@@ -434,7 +528,22 @@
             return s && s.visible !== false && !(s.options && s.options.isInternal) &&
                 !(s.options && /navigator/i.test(String(s.options.id || "")));
         });
-        base.series = liveSeries.map(function (s, i) {
+
+        var hasStdUpper = false, hasStdLower = false, originalMeanColor = null;
+        liveSeries.forEach(function (s) {
+            var uo = s.userOptions || {};
+            var r = resolveAcademicRole(uo, s);
+            if (r === "std_upper") hasStdUpper = true;
+            else if (r === "std_lower") hasStdLower = true;
+            else if (r === "mean" && !originalMeanColor) {
+                originalMeanColor = uo.color || s.color || null;
+            }
+        });
+        var hasStdPair = hasStdUpper && hasStdLower;
+        var stdUpperData = null, stdLowerData = null;
+        var paletteIdx = 0;
+
+        base.series = liveSeries.map(function (s) {
             var so = H.merge({}, s.userOptions || {});
             delete so.events;
             delete so.index;
@@ -442,11 +551,60 @@
             so.type = s.type;
             so.visible = true;
             so.animation = false;
-            var data = (s.options.data && s.options.data.length)
+            var data = (s.options && s.options.data && s.options.data.length)
                 ? Array.prototype.slice.call(s.options.data) : zipSeriesData(s);
+            var role = resolveAcademicRole(so, s);
+
+            if (role === "faded_sample") {
+                if (pal) {
+                    data = stripPointColors(data);
+                    ["negativeColor", "fillColor", "lineColor", "borderColor"].forEach(function (k) { delete so[k]; });
+                    delete so.zones;
+                }
+                so.data = data;
+                so.dashStyle = "Solid";
+                so.lineWidth = 0.7;
+                so.opacity = 0.14;
+                so.marker = { enabled: false };
+                so.showInLegend = false;
+                so.zIndex = 1;
+                so.color = gray ? "#999999" : (pal ? pal[0] : so.color);
+                return so;
+            }
+
+            if (hasStdPair && (role === "std_upper" || role === "std_lower")) {
+                var pairs = extractXYPairs(data);
+                if (role === "std_upper") stdUpperData = pairs;
+                else stdLowerData = pairs;
+                so.data = data;
+                so.lineWidth = 0;
+                so.opacity = 0;
+                so.marker = { enabled: false };
+                so.showInLegend = false;
+                so.enableMouseTracking = false;
+                return so;
+            }
+
+            if (role === "mean") {
+                if (pal) {
+                    data = stripPointColors(data);
+                    ["negativeColor", "fillColor", "lineColor", "borderColor"].forEach(function (k) { delete so[k]; });
+                    delete so.zones;
+                }
+                so.data = data;
+                so.dashStyle = "Solid";
+                so.marker = { enabled: false };
+                so.lineWidth = Math.max(Number(so.lineWidth) || 2, 2);
+                so.color = gray ? "#000000" : (pal ? pal[0] : so.color);
+                so.zIndex = 100;
+                paletteIdx++;
+                return so;
+            }
+
+            var idx = paletteIdx++;
             if (pal) {
                 data = stripPointColors(data);
-                so.color = pal[i % pal.length];
+                so.color = pal[idx % pal.length];
                 ["negativeColor", "fillColor", "lineColor", "borderColor"].forEach(function (k) { delete so[k]; });
                 delete so.zones;
                 if (so.marker) { delete so.marker.fillColor; delete so.marker.lineColor; }
@@ -455,16 +613,38 @@
             so.data = data;
             if (LINE_TYPES[s.type]) {
                 if (so.lineWidth == null) so.lineWidth = 1.5;
-                if (gray) so.dashStyle = GRAY_DASHES[i % GRAY_DASHES.length];
+                if (gray) so.dashStyle = GRAY_DASHES[idx % GRAY_DASHES.length];
             }
             if (gray && (so.type === "scatter" || so.type === "line" || so.type === "spline")) {
-                so.marker = H.merge(so.marker || {}, { symbol: GRAY_MARKERS[i % GRAY_MARKERS.length] });
+                so.marker = H.merge(so.marker || {}, { symbol: GRAY_MARKERS[idx % GRAY_MARKERS.length] });
             }
             if (s.type === "scatter") {
                 so.marker = H.merge(so.marker || {}, { radius: Math.min((so.marker && so.marker.radius) || 4, 3) });
             }
             return so;
         });
+
+        if (hasStdPair && stdUpperData && stdLowerData) {
+            var bandColor = gray ? "#808080" : (pal ? pal[0] : (originalMeanColor || "#0072B2"));
+            base.series.push({
+                type: "area",
+                name: "\u00b11\u03c3",
+                data: [],
+                color: bandColor,
+                fillOpacity: gray ? 0.28 : 0.25,
+                lineWidth: 0,
+                marker: { enabled: false },
+                showInLegend: true,
+                enableMouseTracking: false
+            });
+            base._academicStdBands = [{
+                upper: stdUpperData,
+                lower: stdLowerData,
+                fill: bandColor,
+                fillOpacity: gray ? 0.24 : 0.22
+            }];
+        }
+
         return base;
     }
 
@@ -499,9 +679,15 @@
                 document.body.appendChild(holder);
                 var clone = null;
                 try {
-                    clone = Highcharts.chart(holder, buildCloneOptions(chart, o, dim.widthPx, dim.heightPx));
+                    var cloneOpts = buildCloneOptions(chart, o, dim.widthPx, dim.heightPx);
+                    var stdBands = cloneOpts._academicStdBands || null;
+                    delete cloneOpts._academicStdBands;
+                    clone = Highcharts.chart(holder, cloneOpts);
                     var svgEl = chartSvgElement(clone);
                     if (!svgEl) throw new Error("Offscreen render failed");
+                    if (stdBands && stdBands.length) {
+                        injectStdBandsIntoSvg(clone, svgEl, stdBands);
+                    }
                     return serializeSvg(svgEl, {
                         widthPx: dim.widthPx, heightPx: dim.heightPx, background: "#FFFFFF",
                         widthAttr: dim.widthAttr, heightAttr: dim.heightAttr
@@ -1202,6 +1388,8 @@
         serializeSvg: serializeSvg,
         svgToPngBlob: svgToPngBlob,
         render3DSvg: render3DSvg,
+        buildCloneOptions: buildCloneOptions,
+        injectStdBandsIntoSvg: injectStdBandsIntoSvg,
         PRESETS: PRESETS,
         PALETTES: PALETTES,
         FONT_STACKS: FONT_STACKS

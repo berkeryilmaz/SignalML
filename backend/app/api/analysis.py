@@ -19,6 +19,7 @@ class PivotRequest(BaseModel):
     value_col: Optional[str] = None
     agg: str = Field(default="count")
     filters: Optional[Dict[str, List[Any]]] = None
+    exclude_filters: Optional[Dict[str, List[Any]]] = None
 
 
 @router.get("/clusterings/{project_id}", response_class=SafeJSONResponse)
@@ -131,6 +132,7 @@ def compute_clustering_pivot(clustering_id: str, payload: PivotRequest):
             value_col=payload.value_col,
             agg=payload.agg,
             filters=payload.filters,
+            exclude_filters=payload.exclude_filters,
         )
     except HTTPException:
         raise

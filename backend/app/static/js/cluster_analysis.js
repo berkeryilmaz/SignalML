@@ -31,18 +31,20 @@
         colCol: "",
         agg: "count",
         valueCol: "",
-        filters: {}, // { colName: [val1, val2, ...] }
+        filters: {}, // { colName: [val1, val2, ...] } (inclusion)
+        excludeFilters: {}, // { colName: [val1, val2, ...] } (exclusion)
         pivotData: null,
-        sortCol: null,
-        sortDir: "asc",
+        sortRules: [], // [{ col: string, dir: "asc" | "desc", toggled?: boolean }]
         pivotChartMode: "grouped",
         pivotChartInstance: null,
         // Dynamic Custom Charts
         customCharts: [],
         customChartInstances: {}, // { cardId: Highcharts.Chart }
         nextChartSeq: 1,
-        // Pending filter builder UI selection
-        filterDraftSelected: new Set()
+        // Pending filter builder UI selection & distinct cache
+        filterDraftSelected: new Set(),
+        filterSearchQuery: "",
+        distinctValuesCache: {}
     };
 
     /* ------------------------------------------------------------------------
@@ -235,14 +237,119 @@
     }
 
     function getFilteredRows() {
-        const filterEntries = Object.entries(state.filters).filter(
+        const includeEntries = Object.entries(state.filters).filter(
             ([, vals]) => Array.isArray(vals) && vals.length > 0
         );
-        if (filterEntries.length === 0) return state.rows;
-        const filterSets = filterEntries.map(([col, vals]) => [col, new Set(vals.map(formatGroupKey))]);
-        return state.rows.filter((r) =>
-            filterSets.every(([col, vSet]) => vSet.has(formatGroupKey(r[col])))
+        const excludeEntries = Object.entries(state.excludeFilters).filter(
+            ([, vals]) => Array.isArray(vals) && vals.length > 0
         );
+        if (includeEntries.length === 0 && excludeEntries.length === 0) return state.rows;
+        const includeSets = includeEntries.map(([col, vals]) => [col, new Set(vals.map(formatGroupKey))]);
+        const excludeSets = excludeEntries.map(([col, vals]) => [col, new Set(vals.map(formatGroupKey))]);
+        return state.rows.filter((r) => {
+            for (let i = 0; i < includeSets.length; i++) {
+                const [col, vSet] = includeSets[i];
+                if (!vSet.has(formatGroupKey(r[col]))) return false;
+            }
+            for (let i = 0; i < excludeSets.length; i++) {
+                const [col, vSet] = excludeSets[i];
+                if (vSet.has(formatGroupKey(r[col]))) return false;
+            }
+            return true;
+        });
+    }
+
+    function getColumnDistinctValues(colName) {
+        if (!colName) return [];
+        if (state.distinctValuesCache[colName]) {
+            return state.distinctValuesCache[colName];
+        }
+        const colInfo = state.colMap[colName];
+        const schemaDistinct = colInfo && Array.isArray(colInfo.distinct_values)
+            ? colInfo.distinct_values.map(formatGroupKey)
+            : [];
+        const uniqueCount = colInfo && typeof colInfo.unique_count === "number" ? colInfo.unique_count : 0;
+
+        let values;
+        if (colName === "sample_id" || uniqueCount > schemaDistinct.length || schemaDistinct.length === 0) {
+            const seen = new Set();
+            for (let i = 0; i < state.rows.length; i++) {
+                seen.add(formatGroupKey(state.rows[i][colName]));
+            }
+            values = Array.from(seen).sort(naturalCompare);
+        } else {
+            const seen = new Set(schemaDistinct);
+            values = Array.from(seen).sort(naturalCompare);
+        }
+        state.distinctValuesCache[colName] = values;
+        return values;
+    }
+
+    function getAllClusterEntries() {
+        if (!state.colMap["cluster_label"] || state.rows.length === 0) return [];
+        const counts = new Map();
+        for (let i = 0; i < state.rows.length; i++) {
+            const k = formatGroupKey(state.rows[i].cluster_label);
+            counts.set(k, (counts.get(k) || 0) + 1);
+        }
+        const keys = Array.from(counts.keys()).sort(naturalCompare);
+        return keys.map((key, idx) => ({
+            key,
+            label: displayCategoryValue("cluster_label", key),
+            count: counts.get(key) || 0,
+            color: CHART_PALETTE[idx % CHART_PALETTE.length]
+        }));
+    }
+
+    function getGloballyExcludedClusterSet() {
+        const excluded = new Set();
+        const exclArr = state.excludeFilters["cluster_label"];
+        if (Array.isArray(exclArr) && exclArr.length > 0) {
+            exclArr.forEach((v) => excluded.add(formatGroupKey(v)));
+        }
+        const inclArr = state.filters["cluster_label"];
+        if (Array.isArray(inclArr) && inclArr.length > 0) {
+            const inclSet = new Set(inclArr.map(formatGroupKey));
+            getAllClusterEntries().forEach((c) => {
+                if (!inclSet.has(c.key)) excluded.add(c.key);
+            });
+        }
+        return excluded;
+    }
+
+    async function onGlobalFiltersChanged() {
+        renderQuickClusterBar();
+        renderActiveFilterChips();
+        const selCol = document.getElementById("ca-filter-col-select")?.value;
+        if (selCol) {
+            renderFilterValueCheckboxes(selCol, false);
+        }
+        renderMetaStrip();
+        await refreshPivotTable();
+        renderAllCustomCharts();
+    }
+
+    async function toggleGlobalCluster(clusterKey) {
+        const key = formatGroupKey(clusterKey);
+        const excluded = getGloballyExcludedClusterSet();
+        if (excluded.has(key)) {
+            excluded.delete(key);
+        } else {
+            excluded.add(key);
+        }
+        delete state.filters["cluster_label"];
+        if (excluded.size === 0) {
+            delete state.excludeFilters["cluster_label"];
+        } else {
+            state.excludeFilters["cluster_label"] = Array.from(excluded).sort(naturalCompare);
+        }
+        await onGlobalFiltersChanged();
+    }
+
+    async function resetGlobalClusterFilter() {
+        delete state.filters["cluster_label"];
+        delete state.excludeFilters["cluster_label"];
+        await onGlobalFiltersChanged();
     }
 
     function escapeLatex(str) {
@@ -365,12 +472,14 @@
         if (!clusteringId) return;
         state.currentRunId = clusteringId;
         state.filters = {};
+        state.excludeFilters = {};
+        state.distinctValuesCache = {};
+        state.filterSearchQuery = "";
         state.rowCols = ["cluster_label"];
         state.colCol = "";
         state.agg = "count";
         state.valueCol = "";
-        state.sortCol = null;
-        state.sortDir = "asc";
+        state.sortRules = [];
 
         try {
             const [schemaRes, rowsRes] = await Promise.all([
@@ -386,6 +495,7 @@
             });
 
             renderMetaStrip();
+            renderQuickClusterBar();
             populatePivotControls();
             renderActiveFilterChips();
             await refreshPivotTable();
@@ -421,6 +531,45 @@
         el.innerHTML = html;
     }
 
+    function buildQuickClusterPillsHtml(compact = false) {
+        const clusters = getAllClusterEntries();
+        if (clusters.length === 0) return "";
+        const excluded = getGloballyExcludedClusterSet();
+        const sizeCls = compact ? " ca-cluster-pill-sm" : "";
+        const pills = clusters.map((c) => {
+            const isExcl = excluded.has(c.key);
+            return `
+                <button type="button" class="ca-cluster-pill${sizeCls}${isExcl ? " is-excluded" : ""}" data-quick-cluster="${SignalML.escapeHtml(c.key)}" aria-pressed="${isExcl ? "false" : "true"}" title="${isExcl ? "Click to show" : "Click to hide"} ${SignalML.escapeHtml(c.label)}">
+                    <span class="ca-cluster-dot" style="background:${c.color};"></span>
+                    <span class="ca-cluster-pill-label">${SignalML.escapeHtml(c.label)}</span>
+                    <span class="ca-cluster-count">${c.count.toLocaleString("en-US")}</span>
+                </button>
+            `;
+        }).join("");
+        const showAllBtn = excluded.size > 0
+            ? `<button type="button" class="btn btn-ghost btn-xs" data-quick-cluster-all="1" title="Show all clusters">All</button>`
+            : `<button type="button" class="btn btn-ghost btn-xs" data-quick-cluster-all="1" disabled style="opacity:0.45;" title="All clusters visible">All</button>`;
+        return `${pills}${showAllBtn}`;
+    }
+
+    function renderQuickClusterBar() {
+        const bar = document.getElementById("ca-quick-cluster-bar");
+        if (!bar) return;
+        const clusters = getAllClusterEntries();
+        if (clusters.length === 0) {
+            bar.style.display = "none";
+            bar.innerHTML = "";
+            return;
+        }
+        const excluded = getGloballyExcludedClusterSet();
+        const visibleCount = clusters.length - excluded.size;
+        bar.style.display = "flex";
+        bar.innerHTML = `
+            <span class="text-xs text-muted fw-500" style="margin-right: 2px;">Quick Cluster Filter (${visibleCount}/${clusters.length}):</span>
+            ${buildQuickClusterPillsHtml(false)}
+        `;
+    }
+
     /* ------------------------------------------------------------------------
      * Pivot Controls & Column Selectors
      * ------------------------------------------------------------------------ */
@@ -428,6 +577,11 @@
     function getGroupableColumns() {
         if (!state.schema) return [];
         return (state.schema.columns || []).filter((c) => c.kind !== "id");
+    }
+
+    function getFilterableColumns() {
+        if (!state.schema) return [];
+        return (state.schema.columns || []).slice();
     }
 
     function getNumericColumns() {
@@ -438,6 +592,8 @@
     function buildGroupedColumnOptions(columns, includeBlankLabel = null, selectedVal = "") {
         const groupLabels = {
             clustering: "Clustering Results",
+            id: "Identifiers",
+            identifier: "Identifiers",
             export_only: "Export-Only / Split Metadata",
             metadata: "Dataset Columns",
             tabular: "Tabular Features",
@@ -445,11 +601,14 @@
             projection: "Projection Coordinates"
         };
         const groups = {};
-        const groupOrder = ["clustering", "export_only", "metadata", "tabular", "signal_stats", "projection"];
+        const groupOrder = ["clustering", "id", "identifier", "export_only", "metadata", "tabular", "signal_stats", "projection"];
         columns.forEach((c) => {
-            const g = c.group || "metadata";
+            const g = c.group || (c.kind === "id" ? "id" : "metadata");
             if (!groups[g]) groups[g] = [];
             groups[g].push(c);
+        });
+        Object.keys(groups).forEach((gKey) => {
+            if (!groupOrder.includes(gKey)) groupOrder.push(gKey);
         });
 
         let html = "";
@@ -471,6 +630,7 @@
 
     function populatePivotControls() {
         const groupable = getGroupableColumns();
+        const filterable = getFilterableColumns();
         const numeric = getNumericColumns();
 
         // Pivot Column (Cross-Tab)
@@ -494,11 +654,18 @@
         document.getElementById("ca-agg-select").value = state.agg;
         syncValueColEnabled();
 
-        // Filter column selector
+        // Filter column selector (all columns including sample_id)
         const filterColSel = document.getElementById("ca-filter-col-select");
-        filterColSel.innerHTML = buildGroupedColumnOptions(groupable, null, groupable[0] ? groupable[0].name : "");
-        if (groupable.length > 0) {
-            renderFilterValueCheckboxes(groupable[0].name);
+        const prevFilterCol = filterColSel.value;
+        const chosenFilterCol = filterable.some((c) => c.name === prevFilterCol)
+            ? prevFilterCol
+            : (filterable[0] ? filterable[0].name : "");
+        filterColSel.innerHTML = buildGroupedColumnOptions(filterable, null, chosenFilterCol);
+        const searchInput = document.getElementById("ca-filter-search-input");
+        if (searchInput) searchInput.value = "";
+        state.filterSearchQuery = "";
+        if (chosenFilterCol) {
+            renderFilterValueCheckboxes(chosenFilterCol, false);
         }
 
         renderRowColChips();
@@ -542,23 +709,75 @@
      * Column Value Filter Controls
      * ------------------------------------------------------------------------ */
 
-    function renderFilterValueCheckboxes(colName) {
+    function getMatchingFilterValues(colName) {
+        const distinct = getColumnDistinctValues(colName);
+        const q = (state.filterSearchQuery || "").trim().toLowerCase();
+        if (!q) return { all: distinct, matched: distinct };
+        const matched = distinct.filter((val) => {
+            const rawLower = String(val).toLowerCase();
+            const dispLower = displayCategoryValue(colName, val).toLowerCase();
+            return rawLower.includes(q) || dispLower.includes(q);
+        });
+        return { all: distinct, matched };
+    }
+
+    function renderFilterValueCheckboxes(colName, keepDraft = false) {
         const list = document.getElementById("ca-filter-values-list");
+        const hintEl = document.getElementById("ca-filter-search-hint");
         const colInfo = state.colMap[colName];
         if (!colInfo) {
             list.innerHTML = `<span class="text-xs text-muted">No values available</span>`;
+            if (hintEl) hintEl.style.display = "none";
             return;
         }
-        const distinct = Array.isArray(colInfo.distinct_values) ? colInfo.distinct_values : [];
-        const existing = state.filters[colName];
-        state.filterDraftSelected = new Set(existing && existing.length > 0 ? existing : distinct);
+        const { all: distinct, matched } = getMatchingFilterValues(colName);
+
+        if (!keepDraft) {
+            const existingIncl = state.filters[colName];
+            const existingExcl = state.excludeFilters[colName];
+            if (Array.isArray(existingIncl) && existingIncl.length > 0) {
+                state.filterDraftSelected = new Set(existingIncl.map(formatGroupKey));
+            } else if (Array.isArray(existingExcl) && existingExcl.length > 0) {
+                const exclSet = new Set(existingExcl.map(formatGroupKey));
+                state.filterDraftSelected = new Set(distinct.filter((v) => !exclSet.has(v)));
+            } else {
+                state.filterDraftSelected = new Set(distinct);
+            }
+        }
 
         if (distinct.length === 0) {
             list.innerHTML = `<span class="text-xs text-muted">No values in column</span>`;
+            if (hintEl) hintEl.style.display = "none";
             return;
         }
 
-        list.innerHTML = distinct
+        const MAX_RENDERED = 200;
+        const visible = matched.slice(0, MAX_RENDERED);
+        const q = (state.filterSearchQuery || "").trim();
+
+        if (hintEl) {
+            if (q || matched.length > MAX_RENDERED) {
+                const parts = [];
+                if (matched.length > MAX_RENDERED) {
+                    parts.push(`Showing first ${MAX_RENDERED} of ${matched.length.toLocaleString("en-US")} matching values`);
+                } else {
+                    parts.push(`Showing ${matched.length.toLocaleString("en-US")} of ${distinct.length.toLocaleString("en-US")} values`);
+                }
+                if (q) parts.push(`matching "${q}"`);
+                parts.push(`(${state.filterDraftSelected.size.toLocaleString("en-US")} / ${distinct.length.toLocaleString("en-US")} selected)`);
+                hintEl.textContent = parts.join(" · ");
+                hintEl.style.display = "block";
+            } else {
+                hintEl.style.display = "none";
+            }
+        }
+
+        if (visible.length === 0) {
+            list.innerHTML = `<span class="text-xs text-muted">No values match "${SignalML.escapeHtml(q)}"</span>`;
+            return;
+        }
+
+        list.innerHTML = visible
             .map((val) => {
                 const checked = state.filterDraftSelected.has(val);
                 const disp = displayCategoryValue(colName, val);
@@ -584,11 +803,21 @@
         });
     }
 
+    function getActiveFilterEntries() {
+        const includes = Object.entries(state.filters)
+            .filter(([, v]) => Array.isArray(v) && v.length > 0)
+            .map(([col, vals]) => ({ type: "include", col, vals }));
+        const excludes = Object.entries(state.excludeFilters)
+            .filter(([, v]) => Array.isArray(v) && v.length > 0)
+            .map(([col, vals]) => ({ type: "exclude", col, vals }));
+        return [...includes, ...excludes];
+    }
+
     function renderActiveFilterChips() {
         const bar = document.getElementById("ca-active-filters-bar");
         const chipsEl = document.getElementById("ca-active-filters-chips");
         const badge = document.getElementById("ca-filter-count-badge");
-        const entries = Object.entries(state.filters).filter(([, v]) => Array.isArray(v) && v.length > 0);
+        const entries = getActiveFilterEntries();
 
         if (entries.length === 0) {
             bar.style.display = "none";
@@ -602,13 +831,15 @@
         bar.style.display = "flex";
 
         chipsEl.innerHTML = entries
-            .map(([col, vals]) => {
+            .map(({ type, col, vals }) => {
                 const preview = vals.slice(0, 3).map((v) => displayCategoryValue(col, v)).join(", ");
                 const more = vals.length > 3 ? ` +${vals.length - 3}` : "";
+                const prefix = type === "exclude" ? "Exclude " : "";
+                const cls = type === "exclude" ? "ca-chip ca-chip-exclude" : "ca-chip ca-chip-filter";
                 return `
-                    <span class="ca-chip ca-chip-filter">
-                        <span><strong>${SignalML.escapeHtml(getColLabel(col))}</strong>: ${SignalML.escapeHtml(preview + more)}</span>
-                        <button type="button" class="ca-chip-btn" data-remove-filter="${SignalML.escapeHtml(col)}" title="Remove filter">&times;</button>
+                    <span class="${cls}">
+                        <span><strong>${SignalML.escapeHtml(prefix + getColLabel(col))}</strong>: ${SignalML.escapeHtml(preview + more)}</span>
+                        <button type="button" class="ca-chip-btn" data-filter-type="${type}" data-remove-filter="${SignalML.escapeHtml(col)}" title="Remove filter">&times;</button>
                     </span>
                 `;
             })
@@ -617,13 +848,13 @@
         chipsEl.querySelectorAll("[data-remove-filter]").forEach((btn) => {
             btn.addEventListener("click", async () => {
                 const col = btn.getAttribute("data-remove-filter");
-                delete state.filters[col];
-                renderActiveFilterChips();
-                const selCol = document.getElementById("ca-filter-col-select").value;
-                if (selCol === col) renderFilterValueCheckboxes(col);
-                renderMetaStrip();
-                await refreshPivotTable();
-                renderAllCustomCharts();
+                const fType = btn.getAttribute("data-filter-type");
+                if (fType === "exclude") {
+                    delete state.excludeFilters[col];
+                } else {
+                    delete state.filters[col];
+                }
+                await onGlobalFiltersChanged();
             });
         });
     }
@@ -635,12 +866,16 @@
     async function refreshPivotTable() {
         if (!state.currentRunId) return;
 
+        const hasFilters = Object.keys(state.filters).length > 0;
+        const hasExcludeFilters = Object.keys(state.excludeFilters).length > 0;
+
         const payload = {
             row_cols: state.rowCols,
             col_col: state.colCol || null,
             value_col: NUMERIC_AGGS.has(state.agg) ? (state.valueCol || null) : null,
             agg: state.agg,
-            filters: Object.keys(state.filters).length > 0 ? state.filters : null
+            filters: hasFilters ? state.filters : null,
+            exclude_filters: hasExcludeFilters ? state.excludeFilters : null
         };
 
         try {
@@ -653,6 +888,7 @@
                 }
             );
             state.pivotData = pivot;
+            pruneInvalidSortRules(pivot);
             renderPivotTable();
             renderPivotSummaryChart();
         } catch (err) {
@@ -660,58 +896,194 @@
         }
     }
 
+    function getPivotColumnDescriptors(pivot) {
+        if (!pivot) return [];
+        const rowCols = pivot.row_cols || ["cluster_label"];
+        const agg = pivot.agg || "count";
+        const isCrosstab = Boolean(pivot.is_crosstab);
+        const columns = [];
+
+        rowCols.forEach((rc) => {
+            columns.push({ id: `row:${rc}`, label: getColLabel(rc), numeric: false, rowColName: rc });
+        });
+
+        if (!isCrosstab) {
+            const isDefaultSummary = agg === "count" || agg === "pct_total" || agg === "pct_row" || agg === "pct_col";
+            if (isDefaultSummary) {
+                columns.push({ id: "count", label: "Count (n)", numeric: true });
+                columns.push({ id: "pct_total", label: "% of Total", numeric: true });
+                columns.push({ id: "mean_confidence", label: "Mean Confidence", numeric: true });
+                columns.push({ id: "mean_uncertainty", label: "Mean Uncertainty", numeric: true });
+            } else {
+                const metricTitle = `${agg.toUpperCase()}(${getColLabel(pivot.value_col)})`;
+                columns.push({ id: "count", label: "Count (n)", numeric: true });
+                columns.push({ id: "pct_total", label: "% of Total", numeric: true });
+                columns.push({ id: "value", label: metricTitle, numeric: true });
+                columns.push({ id: "value_std", label: "Std (ddof=1)", numeric: true });
+                columns.push({ id: "n_valid", label: "Valid n", numeric: true });
+            }
+        } else {
+            const colKeys = pivot.col_keys || [];
+            colKeys.forEach((ck) => {
+                columns.push({
+                    id: `cell:${ck}`,
+                    label: displayCategoryValue(pivot.col_col, ck),
+                    numeric: true,
+                    colKey: ck
+                });
+            });
+            columns.push({
+                id: "row_total",
+                label: agg === "count" ? "Row Total" : (PCT_AGGS.has(agg) ? "Row Total" : `Row ${agg.toUpperCase()}`),
+                numeric: true,
+                isRowTotal: true
+            });
+        }
+        return columns;
+    }
+
+    function pruneInvalidSortRules(pivot) {
+        if (!Array.isArray(state.sortRules) || state.sortRules.length === 0) return;
+        const validIds = new Set(getPivotColumnDescriptors(pivot).map((c) => c.id));
+        state.sortRules = state.sortRules.filter((r) => validIds.has(r.col));
+    }
+
+    function toggleSortColumn(colId) {
+        if (!colId) return;
+        const idx = state.sortRules.findIndex((r) => r.col === colId);
+        if (idx === -1) {
+            state.sortRules.push({
+                col: colId,
+                dir: colId.startsWith("row:") ? "asc" : "desc",
+                toggled: false
+            });
+        } else {
+            const rule = state.sortRules[idx];
+            if (!rule.toggled) {
+                rule.dir = rule.dir === "asc" ? "desc" : "asc";
+                rule.toggled = true;
+            } else {
+                state.sortRules.splice(idx, 1);
+            }
+        }
+        renderPivotTable();
+        renderPivotSummaryChart();
+    }
+
+    function extractPivotCellValue(row, colId) {
+        if (colId.startsWith("cell:")) {
+            const ck = colId.slice(5);
+            return row.cells ? row.cells[ck] : null;
+        }
+        if (colId === "row_total") return row.row_total;
+        if (colId === "count") return row.count;
+        if (colId === "pct_total") return row.pct_total;
+        if (colId === "mean_confidence") return row.mean_confidence;
+        if (colId === "mean_uncertainty") return row.mean_uncertainty;
+        if (colId === "value") return row.value;
+        if (colId === "value_std") return row.value_stats ? row.value_stats.std : null;
+        if (colId === "n_valid") return row.n_valid;
+        return null;
+    }
+
     function getSortedPivotRows(pivot) {
         const rows = (pivot.rows || []).slice();
-        if (!state.sortCol) return rows;
-
-        const dir = state.sortDir === "desc" ? -1 : 1;
-        const sc = state.sortCol;
+        if (!Array.isArray(state.sortRules) || state.sortRules.length === 0) return rows;
 
         rows.sort((a, b) => {
-            let va, vb;
-            if (sc.startsWith("row:")) {
-                const rc = sc.slice(4);
-                va = a.row_keys[rc];
-                vb = b.row_keys[rc];
-                return naturalCompare(va, vb) * dir;
+            for (let i = 0; i < state.sortRules.length; i++) {
+                const rule = state.sortRules[i];
+                const sc = rule.col;
+                const dir = rule.dir === "desc" ? -1 : 1;
+
+                if (sc.startsWith("row:")) {
+                    const rc = sc.slice(4);
+                    const cmp = naturalCompare(a.row_keys[rc], b.row_keys[rc]);
+                    if (cmp !== 0) return cmp * dir;
+                    continue;
+                }
+
+                const va = extractPivotCellValue(a, sc);
+                const vb = extractPivotCellValue(b, sc);
+                const na = toFiniteNumber(va);
+                const nb = toFiniteNumber(vb);
+                if (na === null && nb === null) continue;
+                if (na === null) return 1; // nulls always last
+                if (nb === null) return -1;
+                if (na !== nb) return (na - nb) * dir;
             }
-            if (sc.startsWith("cell:")) {
-                const ck = sc.slice(5);
-                va = a.cells ? a.cells[ck] : null;
-                vb = b.cells ? b.cells[ck] : null;
-            } else if (sc === "row_total") {
-                va = a.row_total;
-                vb = b.row_total;
-            } else if (sc === "count") {
-                va = a.count;
-                vb = b.count;
-            } else if (sc === "pct_total") {
-                va = a.pct_total;
-                vb = b.pct_total;
-            } else if (sc === "mean_confidence") {
-                va = a.mean_confidence;
-                vb = b.mean_confidence;
-            } else if (sc === "mean_uncertainty") {
-                va = a.mean_uncertainty;
-                vb = b.mean_uncertainty;
-            } else if (sc === "value") {
-                va = a.value;
-                vb = b.value;
-            } else if (sc === "value_std") {
-                va = a.value_stats ? a.value_stats.std : null;
-                vb = b.value_stats ? b.value_stats.std : null;
-            } else if (sc === "n_valid") {
-                va = a.n_valid;
-                vb = b.n_valid;
-            }
-            const na = toFiniteNumber(va);
-            const nb = toFiniteNumber(vb);
-            if (na === null && nb === null) return 0;
-            if (na === null) return 1;
-            if (nb === null) return -1;
-            return (na - nb) * dir;
+            return 0;
         });
         return rows;
+    }
+
+    function buildSortChipsHtml(columns) {
+        if (!Array.isArray(state.sortRules) || state.sortRules.length === 0) return "";
+        const labelMap = new Map(columns.map((c) => [c.id, c.label]));
+        const chips = state.sortRules.map((rule, idx) => {
+            const label = labelMap.get(rule.col) || rule.col;
+            const arrow = rule.dir === "asc" ? "▲" : "▼";
+            const canLeft = idx > 0;
+            const canRight = idx < state.sortRules.length - 1;
+            return `
+                <span class="ca-chip ca-chip-sort" data-sort-idx="${idx}">
+                    <span><strong>${idx + 1}.</strong> ${SignalML.escapeHtml(label)}</span>
+                    <button type="button" class="ca-chip-btn" data-sort-action="toggle-dir" data-sort-idx="${idx}" title="Toggle sort direction (${rule.dir === "asc" ? "Ascending" : "Descending"})">${arrow}</button>
+                    ${canLeft ? `<button type="button" class="ca-chip-btn" data-sort-action="move-left" data-sort-idx="${idx}" title="Higher priority">&larr;</button>` : ""}
+                    ${canRight ? `<button type="button" class="ca-chip-btn" data-sort-action="move-right" data-sort-idx="${idx}" title="Lower priority">&rarr;</button>` : ""}
+                    <button type="button" class="ca-chip-btn" data-sort-action="remove" data-sort-idx="${idx}" title="Remove sort level">&times;</button>
+                </span>
+            `;
+        }).join("");
+        return `${chips}<button type="button" class="btn btn-ghost btn-xs text-danger" data-sort-action="clear" title="Clear all sort levels">Clear Sort</button>`;
+    }
+
+    function handleSortActionClick(e) {
+        const btn = e.target.closest("[data-sort-action]");
+        if (!btn) return false;
+        const action = btn.getAttribute("data-sort-action");
+        if (action === "clear") {
+            state.sortRules = [];
+            renderPivotTable();
+            renderPivotSummaryChart();
+            return true;
+        }
+        const idx = Number(btn.getAttribute("data-sort-idx"));
+        if (!Number.isInteger(idx) || idx < 0 || idx >= state.sortRules.length) return false;
+        if (action === "toggle-dir") {
+            state.sortRules[idx].dir = state.sortRules[idx].dir === "asc" ? "desc" : "asc";
+            state.sortRules[idx].toggled = true;
+        } else if (action === "move-left" && idx > 0) {
+            const tmp = state.sortRules[idx - 1];
+            state.sortRules[idx - 1] = state.sortRules[idx];
+            state.sortRules[idx] = tmp;
+        } else if (action === "move-right" && idx < state.sortRules.length - 1) {
+            const tmp = state.sortRules[idx + 1];
+            state.sortRules[idx + 1] = state.sortRules[idx];
+            state.sortRules[idx] = tmp;
+        } else if (action === "remove") {
+            state.sortRules.splice(idx, 1);
+        } else {
+            return false;
+        }
+        renderPivotTable();
+        renderPivotSummaryChart();
+        return true;
+    }
+
+    function renderPivotSortBar(columns) {
+        const bar = document.getElementById("ca-pivot-sort-bar");
+        if (!bar) return;
+        if (!Array.isArray(state.sortRules) || state.sortRules.length === 0) {
+            bar.style.display = "none";
+            bar.innerHTML = "";
+            return;
+        }
+        bar.style.display = "flex";
+        bar.innerHTML = `
+            <span class="text-xs text-muted fw-500">Sort Order:</span>
+            ${buildSortChipsHtml(columns)}
+        `;
     }
 
     function buildPivotTableMatrix() {
@@ -860,31 +1232,34 @@
             : pivot.agg.replace("_", " ").toUpperCase();
         statusEl.textContent = `${bodyRows.length} groups · ${Number(pivot.total_rows || 0).toLocaleString("en-US")} of ${Number(pivot.total_unfiltered_rows || 0).toLocaleString("en-US")} samples · Metric: ${metricDesc}`;
 
+        // Render Active Sort Order Bar
+        renderPivotSortBar(columns);
+
         // Render header
         thead.innerHTML = `<tr>${columns
             .map((col) => {
-                const isSorted = state.sortCol === col.id;
-                const ind = isSorted ? (state.sortDir === "asc" ? "▲" : "▼") : "⇅";
+                const ruleIdx = state.sortRules.findIndex((r) => r.col === col.id);
+                let indHtml;
+                if (ruleIdx !== -1) {
+                    const rule = state.sortRules[ruleIdx];
+                    const arrow = rule.dir === "asc" ? "▲" : "▼";
+                    indHtml = `<span class="ca-sort-ind is-active"><span class="ca-sort-priority">${ruleIdx + 1}</span>${arrow}</span>`;
+                } else {
+                    indHtml = `<span class="ca-sort-ind">⇅</span>`;
+                }
                 const cls = [
                     "ca-sortable",
                     col.numeric ? "num" : "",
                     col.isRowTotal ? "ca-row-total-col" : ""
                 ].filter(Boolean).join(" ");
-                return `<th class="${cls}" data-sort-col="${SignalML.escapeHtml(col.id)}">${SignalML.escapeHtml(col.label)}<span class="ca-sort-ind">${ind}</span></th>`;
+                return `<th class="${cls}" data-sort-col="${SignalML.escapeHtml(col.id)}">${SignalML.escapeHtml(col.label)}${indHtml}</th>`;
             })
             .join("")}</tr>`;
 
         thead.querySelectorAll("th.ca-sortable").forEach((th) => {
             th.addEventListener("click", () => {
                 const colId = th.getAttribute("data-sort-col");
-                if (state.sortCol === colId) {
-                    state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
-                } else {
-                    state.sortCol = colId;
-                    state.sortDir = colId.startsWith("row:") ? "asc" : "desc";
-                }
-                renderPivotTable();
-                renderPivotSummaryChart();
+                toggleSortColumn(colId);
             });
         });
 
@@ -993,9 +1368,57 @@
      * Live Pivot Summary Chart (Synced with Pivot Table)
      * ------------------------------------------------------------------------ */
 
+    function renderPivotChartControls() {
+        const box = document.getElementById("ca-pivot-chart-controls");
+        if (!box || !state.pivotData) return;
+
+        const columns = getPivotColumnDescriptors(state.pivotData);
+        const sortedIds = new Set(state.sortRules.map((r) => r.col));
+        const availableSortCols = columns.filter((c) => !sortedIds.has(c.id));
+        const sortChipsHtml = buildSortChipsHtml(columns);
+
+        const sortOptionsHtml = [
+            `<option value="">+ Add Sort Column...</option>`,
+            ...availableSortCols.map(
+                (c) => `<option value="${SignalML.escapeHtml(c.id)}">${SignalML.escapeHtml(c.label)}</option>`
+            )
+        ].join("");
+
+        const clusters = getAllClusterEntries();
+        const activeFilters = getActiveFilterEntries();
+        const filterSummary = activeFilters.length > 0
+            ? `<span class="badge badge-accent">${activeFilters.length} active filter${activeFilters.length === 1 ? "" : "s"}</span>`
+            : `<span class="text-xs text-muted">No filters</span>`;
+
+        const clusterRowHtml = clusters.length > 0
+            ? `<span class="text-xs text-muted fw-500">Clusters:</span>${buildQuickClusterPillsHtml(true)}`
+            : "";
+
+        box.innerHTML = `
+            <div class="ca-pivot-chart-ctrl-row">
+                <span class="text-xs text-muted fw-500">Multi-Sort:</span>
+                ${sortChipsHtml || `<span class="text-xs text-muted">Default order</span>`}
+                <select id="ca-pivot-chart-add-sort" class="form-control form-control-sm" style="width: 190px;" aria-label="Add sort column"${availableSortCols.length === 0 ? " disabled" : ""}>
+                    ${sortOptionsHtml}
+                </select>
+            </div>
+            <div class="ca-pivot-chart-ctrl-row">
+                ${clusterRowHtml}
+                <span style="margin-left: auto; display: inline-flex; align-items: center; gap: 6px;">
+                    ${filterSummary}
+                    <button type="button" class="btn btn-secondary btn-xs" data-open-filter-panel="1" title="Open column &amp; sample filter panel">
+                        Column / Sample Filters
+                    </button>
+                </span>
+            </div>
+        `;
+    }
+
     function renderPivotSummaryChart() {
         const container = document.getElementById("ca-pivot-chart-container");
         if (!container || !state.pivotData) return;
+
+        renderPivotChartControls();
 
         if (state.pivotChartInstance) {
             try { state.pivotChartInstance.destroy(); } catch (_) {}
@@ -1167,7 +1590,10 @@
             groupCols: normalizeGroupCols(overrides.groupCols, overrides.groupCol),
             xLabel: overrides.xLabel || "",
             yLabel: overrides.yLabel || "",
-            wide: Boolean(overrides.wide)
+            wide: Boolean(overrides.wide),
+            excludedClusters: Array.isArray(overrides.excludedClusters)
+                ? overrides.excludedClusters.map(formatGroupKey)
+                : []
         };
         state.customCharts.push(chartCfg);
 
@@ -1187,6 +1613,7 @@
         addCustomChart({
             ...orig,
             groupCols: [...(orig.groupCols || [])],
+            excludedClusters: [...(orig.excludedClusters || [])],
             title: `${orig.title} (Copy)`
         }, true);
     }
@@ -1243,6 +1670,57 @@
         const groupBox = cardEl.querySelector(".ca-chart-group-control");
         if (!groupBox) return;
         groupBox.innerHTML = buildChartGroupControlInnerHtml(cfg, getGroupableColumns());
+    }
+
+    function buildChartClusterFilterInnerHtml(cfg) {
+        const clusters = getAllClusterEntries();
+        if (clusters.length === 0) return "";
+        const globalExcl = getGloballyExcludedClusterSet();
+        const localExcl = new Set(Array.isArray(cfg.excludedClusters) ? cfg.excludedClusters.map(formatGroupKey) : []);
+
+        const pills = clusters.map((c) => {
+            const isGlobalExcl = globalExcl.has(c.key);
+            const isLocalExcl = localExcl.has(c.key);
+            const isExcl = isGlobalExcl || isLocalExcl;
+            const cls = [
+                "ca-cluster-pill",
+                "ca-cluster-pill-sm",
+                isExcl ? "is-excluded" : "",
+                isGlobalExcl ? "is-global-excluded" : ""
+            ].filter(Boolean).join(" ");
+            const title = isGlobalExcl
+                ? `${c.label} is hidden by global cluster filter`
+                : `${isLocalExcl ? "Show" : "Hide"} ${c.label} in this chart`;
+            return `
+                <button type="button" class="${cls}" data-chart-cluster="${SignalML.escapeHtml(c.key)}"${isGlobalExcl ? " disabled" : ""} aria-pressed="${isExcl ? "false" : "true"}" title="${SignalML.escapeHtml(title)}">
+                    <span class="ca-cluster-dot" style="background:${c.color};"></span>
+                    <span class="ca-cluster-pill-label">${SignalML.escapeHtml(c.label)}</span>
+                </button>
+            `;
+        }).join("");
+
+        const resetBtn = localExcl.size > 0
+            ? `<button type="button" class="btn btn-ghost btn-xs" data-action="reset-chart-clusters" title="Show all clusters in this chart">All</button>`
+            : "";
+
+        return `
+            <span class="text-xs text-muted fw-500">Visible Clusters:</span>
+            ${pills}
+            ${resetBtn}
+        `;
+    }
+
+    function refreshCardClusterFilter(cardEl, cfg) {
+        const box = cardEl ? cardEl.querySelector(".ca-chart-cluster-filter") : null;
+        if (!box) return;
+        const html = buildChartClusterFilterInnerHtml(cfg);
+        if (!html) {
+            box.style.display = "none";
+            box.innerHTML = "";
+        } else {
+            box.style.display = "flex";
+            box.innerHTML = html;
+        }
     }
 
     function renderCustomChartsWorkspace() {
@@ -1357,6 +1835,8 @@
                             </div>
                         </div>
 
+                        ${state.colMap["cluster_label"] ? `<div class="ca-chart-cluster-filter">${buildChartClusterFilterInnerHtml(cfg)}</div>` : ""}
+
                         <div class="ca-chart-canvas" id="${SignalML.escapeHtml(cfg.id)}-canvas"></div>
                     </div>
                 `;
@@ -1455,6 +1935,32 @@
                 });
             }
 
+            // Per-chart cluster exclusion pills
+            const clusterFilterBox = cardEl.querySelector(".ca-chart-cluster-filter");
+            if (clusterFilterBox) {
+                clusterFilterBox.addEventListener("click", (e) => {
+                    const resetBtn = e.target.closest('button[data-action="reset-chart-clusters"]');
+                    if (resetBtn) {
+                        cfg.excludedClusters = [];
+                        refreshCardClusterFilter(cardEl, cfg);
+                        renderSingleCustomChart(cfg);
+                        return;
+                    }
+                    const pill = e.target.closest("button[data-chart-cluster]");
+                    if (!pill || pill.disabled) return;
+                    const key = formatGroupKey(pill.getAttribute("data-chart-cluster"));
+                    if (!Array.isArray(cfg.excludedClusters)) cfg.excludedClusters = [];
+                    const idx = cfg.excludedClusters.indexOf(key);
+                    if (idx === -1) {
+                        cfg.excludedClusters.push(key);
+                    } else {
+                        cfg.excludedClusters.splice(idx, 1);
+                    }
+                    refreshCardClusterFilter(cardEl, cfg);
+                    renderSingleCustomChart(cfg);
+                });
+            }
+
             const dupBtn = cardEl.querySelector('[data-action="duplicate"]');
             if (dupBtn) dupBtn.addEventListener("click", () => duplicateCustomChart(cfg.id));
 
@@ -1486,7 +1992,16 @@
             delete state.customChartInstances[cfg.id];
         }
 
-        const rows = getFilteredRows();
+        const cardEl = document.getElementById(cfg.id);
+        if (cardEl) {
+            refreshCardClusterFilter(cardEl, cfg);
+        }
+
+        let rows = getFilteredRows();
+        if (Array.isArray(cfg.excludedClusters) && cfg.excludedClusters.length > 0 && state.colMap["cluster_label"]) {
+            const exclSet = new Set(cfg.excludedClusters.map(formatGroupKey));
+            rows = rows.filter((r) => !exclSet.has(formatGroupKey(r.cluster_label)));
+        }
         const xTitle = cfg.xLabel.trim() || getColLabel(cfg.xCol);
         const defaultYTitle = cfg.yCol === "__count__"
             ? "Count (n)"
@@ -2038,7 +2553,7 @@
                     }
                 }
             },
-            title: { text: cfg.title || `${getColLabel(xCol)} × ${getColLabel(yCatCol)}`, align: "left" },
+            title: { text: cfg.title || `${getColLabel(xCol)} × ${formatGroupColsLabel(yCatCols)}`, align: "left" },
             subtitle: { text: `Cell value: ${yTitle} · N = ${rows.length.toLocaleString("en-US")}`, align: "left" },
             xAxis: {
                 categories: xCats,
@@ -2086,6 +2601,67 @@
             loadClusteringRuns();
         });
 
+        // Global Quick Cluster Filter Bar
+        document.getElementById("ca-quick-cluster-bar").addEventListener("click", async (e) => {
+            const allBtn = e.target.closest("[data-quick-cluster-all]");
+            if (allBtn && !allBtn.disabled) {
+                await resetGlobalClusterFilter();
+                return;
+            }
+            const pill = e.target.closest("[data-quick-cluster]");
+            if (pill) {
+                await toggleGlobalCluster(pill.getAttribute("data-quick-cluster"));
+            }
+        });
+
+        // Active Multi-Column Sort Order Bar (above Pivot Table)
+        document.getElementById("ca-pivot-sort-bar").addEventListener("click", (e) => {
+            handleSortActionClick(e);
+        });
+
+        // Pivot Summary Chart Built-in Multi-Sort & Quick Cluster/Filter Toolbar
+        const pivotChartControls = document.getElementById("ca-pivot-chart-controls");
+        pivotChartControls.addEventListener("click", async (e) => {
+            if (handleSortActionClick(e)) return;
+            const allBtn = e.target.closest("[data-quick-cluster-all]");
+            if (allBtn && !allBtn.disabled) {
+                await resetGlobalClusterFilter();
+                return;
+            }
+            const pill = e.target.closest("[data-quick-cluster]");
+            if (pill) {
+                await toggleGlobalCluster(pill.getAttribute("data-quick-cluster"));
+                return;
+            }
+            const openFilterBtn = e.target.closest("[data-open-filter-panel]");
+            if (openFilterBtn) {
+                const panel = document.getElementById("ca-filter-panel");
+                if (panel) {
+                    const opening = panel.style.display === "none";
+                    panel.style.display = opening ? "block" : "none";
+                    if (opening && typeof panel.scrollIntoView === "function") {
+                        panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                    }
+                }
+            }
+        });
+
+        pivotChartControls.addEventListener("change", (e) => {
+            const addSortSel = e.target.closest("#ca-pivot-chart-add-sort");
+            if (!addSortSel || !addSortSel.value) return;
+            const colId = addSortSel.value;
+            if (!state.sortRules.some((r) => r.col === colId)) {
+                state.sortRules.push({
+                    col: colId,
+                    dir: colId.startsWith("row:") ? "asc" : "desc",
+                    toggled: false
+                });
+            }
+            addSortSel.value = "";
+            renderPivotTable();
+            renderPivotSummaryChart();
+        });
+
         // Row Grouping Chips (move left/right/remove)
         document.getElementById("ca-row-cols-chips").addEventListener("click", async (e) => {
             const btn = e.target.closest("[data-action]");
@@ -2105,7 +2681,6 @@
             } else if (action === "remove" && state.rowCols.length > 1) {
                 state.rowCols.splice(idx, 1);
             }
-            state.sortCol = null;
             renderRowColChips();
             await refreshPivotTable();
         });
@@ -2118,7 +2693,6 @@
                 state.rowCols.push(col);
             }
             e.target.value = "";
-            state.sortCol = null;
             renderRowColChips();
             await refreshPivotTable();
         });
@@ -2126,7 +2700,6 @@
         // Pivot Column (Cross-Tab)
         document.getElementById("ca-col-col-select").addEventListener("change", async (e) => {
             state.colCol = e.target.value || "";
-            state.sortCol = null;
             await refreshPivotTable();
         });
 
@@ -2134,7 +2707,6 @@
         document.getElementById("ca-agg-select").addEventListener("change", async (e) => {
             state.agg = e.target.value || "count";
             syncValueColEnabled();
-            state.sortCol = null;
             await refreshPivotTable();
         });
 
@@ -2150,8 +2722,10 @@
             state.colCol = "";
             state.agg = "count";
             state.filters = {};
-            state.sortCol = null;
+            state.excludeFilters = {};
+            state.sortRules = [];
             populatePivotControls();
+            renderQuickClusterBar();
             renderActiveFilterChips();
             renderMetaStrip();
             await refreshPivotTable();
@@ -2175,63 +2749,72 @@
         });
 
         document.getElementById("ca-filter-col-select").addEventListener("change", (e) => {
-            renderFilterValueCheckboxes(e.target.value);
+            state.filterSearchQuery = "";
+            const searchInput = document.getElementById("ca-filter-search-input");
+            if (searchInput) searchInput.value = "";
+            renderFilterValueCheckboxes(e.target.value, false);
         });
+
+        const filterSearchInput = document.getElementById("ca-filter-search-input");
+        if (filterSearchInput) {
+            filterSearchInput.addEventListener("input", (e) => {
+                state.filterSearchQuery = e.target.value || "";
+                const col = document.getElementById("ca-filter-col-select").value;
+                if (col) renderFilterValueCheckboxes(col, true);
+            });
+        }
 
         document.getElementById("ca-filter-select-all-btn").addEventListener("click", () => {
             const col = document.getElementById("ca-filter-col-select").value;
-            const info = state.colMap[col];
-            if (!info) return;
-            state.filterDraftSelected = new Set(info.distinct_values || []);
-            document.querySelectorAll("#ca-filter-values-list .ca-val-toggle").forEach((b) => b.classList.add("selected"));
+            if (!col || !state.colMap[col]) return;
+            const { matched } = getMatchingFilterValues(col);
+            matched.forEach((v) => state.filterDraftSelected.add(v));
+            renderFilterValueCheckboxes(col, true);
         });
 
         document.getElementById("ca-filter-clear-col-btn").addEventListener("click", () => {
-            state.filterDraftSelected.clear();
-            document.querySelectorAll("#ca-filter-values-list .ca-val-toggle").forEach((b) => b.classList.remove("selected"));
+            const col = document.getElementById("ca-filter-col-select").value;
+            if (!col || !state.colMap[col]) return;
+            const { matched } = getMatchingFilterValues(col);
+            matched.forEach((v) => state.filterDraftSelected.delete(v));
+            renderFilterValueCheckboxes(col, true);
         });
 
         document.getElementById("ca-filter-apply-btn").addEventListener("click", async () => {
             const col = document.getElementById("ca-filter-col-select").value;
-            const info = state.colMap[col];
-            if (!col || !info) return;
-            const allDistinct = info.distinct_values || [];
-            const selected = Array.from(state.filterDraftSelected);
+            if (!col || !state.colMap[col]) return;
+            const allDistinct = getColumnDistinctValues(col);
+            const selected = allDistinct.filter((v) => state.filterDraftSelected.has(v));
+            const unchecked = allDistinct.filter((v) => !state.filterDraftSelected.has(v));
 
-            if (selected.length === 0) {
-                SignalML.toast("Select at least one value, or click 'Remove Column Filter'", "warning");
-                return;
-            }
-            if (selected.length >= allDistinct.length) {
+            if (unchecked.length === 0) {
                 delete state.filters[col];
+                delete state.excludeFilters[col];
+            } else if (selected.length === 0) {
+                delete state.filters[col];
+                state.excludeFilters[col] = allDistinct.slice();
+            } else if (unchecked.length < selected.length || allDistinct.length > 200) {
+                delete state.filters[col];
+                state.excludeFilters[col] = unchecked;
             } else {
+                delete state.excludeFilters[col];
                 state.filters[col] = selected;
             }
-            renderActiveFilterChips();
-            renderMetaStrip();
-            await refreshPivotTable();
-            renderAllCustomCharts();
+            await onGlobalFiltersChanged();
         });
 
         document.getElementById("ca-filter-remove-col-btn").addEventListener("click", async () => {
             const col = document.getElementById("ca-filter-col-select").value;
             if (!col) return;
             delete state.filters[col];
-            renderFilterValueCheckboxes(col);
-            renderActiveFilterChips();
-            renderMetaStrip();
-            await refreshPivotTable();
-            renderAllCustomCharts();
+            delete state.excludeFilters[col];
+            await onGlobalFiltersChanged();
         });
 
         document.getElementById("ca-clear-all-filters-btn").addEventListener("click", async () => {
             state.filters = {};
-            const col = document.getElementById("ca-filter-col-select").value;
-            if (col) renderFilterValueCheckboxes(col);
-            renderActiveFilterChips();
-            renderMetaStrip();
-            await refreshPivotTable();
-            renderAllCustomCharts();
+            state.excludeFilters = {};
+            await onGlobalFiltersChanged();
         });
 
         // Dynamic Custom Chart Workspace buttons
