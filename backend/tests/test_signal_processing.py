@@ -947,3 +947,108 @@ console.log(JSON.stringify({ missingControls, mutated, clearedStop }));
     assert m[5]["params"]["stride"] == 2
     assert res["clearedStop"] is None
     assert m[6]["params"] == {"strategy": "fill_value", "fill_value": -1.5}
+
+
+def test_savgol_filter_service_and_pipeline():
+    from app.services.signal_processing import savgol_filter
+
+    t = np.linspace(0.0, 2.0 * np.pi, 200, dtype=np.float32)
+    clean_pulse = np.exp(-0.5 * ((t - np.pi) / 0.4) ** 2).astype(np.float32)
+    rng = np.random.default_rng(123)
+    noisy = (clean_pulse[None, :] + rng.normal(0.0, 0.08, size=(2, 200))).astype(np.float32)
+
+    smoothed = savgol_filter(noisy, window_length=15, polyorder=3, deriv=0, mode="interp")
+    assert smoothed.shape == noisy.shape
+    assert smoothed.dtype == np.float32
+
+    # High-frequency RMSE against clean pulse must drop substantially
+    raw_rmse = float(np.sqrt(np.mean((noisy - clean_pulse[None, :]) ** 2)))
+    smooth_rmse = float(np.sqrt(np.mean((smoothed - clean_pulse[None, :]) ** 2)))
+    assert smooth_rmse < raw_rmse * 0.65
+
+    # Even window length auto-adjusted to odd, polyorder clamped safely
+    even_win = savgol_filter(noisy, window_length=10, polyorder=99)
+    assert even_win.shape == noisy.shape
+    assert np.all(np.isfinite(even_win))
+
+    # Very short signal (< 3 points) handled safely
+    short_sig = np.array([[1.0, 2.0]], dtype=np.float32)
+    assert np.allclose(savgol_filter(short_sig, window_length=11, polyorder=3), short_sig)
+
+    # First derivative mode produces finite antisymmetric output around symmetric peak
+    d1 = savgol_filter(clean_pulse[None, :], window_length=11, polyorder=3, deriv=1)
+    assert d1.shape == (1, 200)
+    assert float(np.max(d1)) > 0.0 and float(np.min(d1)) < 0.0
+
+    # Pipeline aliases work identically
+    for alias in ("savgol_filter", "savgol", "savitzky_golay", "savgol_smooth"):
+        out = run_pipeline(noisy, [{"name": alias, "params": {"window_length": 15, "polyorder": 3}}])
+        assert np.allclose(out, smoothed, atol=1e-5)
+
+
+def test_cluster_waveform_js_smoothing_controls_and_savgol_accuracy():
+    """
+    Verifies that clustering.html includes the smoothing controls and that its pure-JS
+    Savitzky-Golay implementation matches scipy.signal.savgol_filter on interior points.
+    """
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+    from scipy.signal import savgol_filter as scipy_savgol
+
+    node = shutil.which("node")
+    assert node is not None
+
+    tpl_path = Path(__file__).resolve().parents[1] / "app" / "templates" / "clustering.html"
+    html = tpl_path.read_text(encoding="utf-8")
+    for token in [
+        'id="cluster-smooth-method"',
+        'id="cluster-smooth-window"',
+        'id="cluster-smooth-polyorder"',
+        'id="cluster-smooth-show-raw"',
+        "computeSavGolCoeffs",
+        "smoothArray1D",
+        "onClusterSmoothChange",
+    ]:
+        assert token in html, f"Missing expected smoothing token in clustering.html: {token}"
+
+    # Extract computeSavGolCoeffs + smoothArray1D from clustering.html
+    m_start = html.find("function computeSavGolCoeffs(")
+    m_end = html.find("function getClusterSmoothConfig(")
+    assert m_start != -1 and m_end != -1 and m_end > m_start
+    js_helpers = html[m_start:m_end]
+
+    t = np.linspace(0.0, 2.0 * np.pi, 80, dtype=np.float64)
+    rng = np.random.default_rng(7)
+    signal = (np.sin(t) + rng.normal(0.0, 0.15, size=80)).tolist()
+
+    script = r"""
+const vm = require("vm");
+const helpers = process.argv[1];
+const signal = JSON.parse(process.argv[2]);
+const ctx = vm.createContext({ Math, Array, Number, console });
+vm.runInContext(helpers, ctx);
+const sg = vm.runInContext(`smoothArray1D(${JSON.stringify(signal)}, "savgol", 11, 3)`, ctx);
+const ma = vm.runInContext(`smoothArray1D(${JSON.stringify(signal)}, "moving_avg", 9, 3)`, ctx);
+const gs = vm.runInContext(`smoothArray1D(${JSON.stringify(signal)}, "gaussian", 11, 3)`, ctx);
+console.log(JSON.stringify({ sg, ma, gs }));
+"""
+    proc = subprocess.run(
+        [node, "-e", script, js_helpers, json.dumps(signal)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    out = json.loads(proc.stdout.strip())
+    sg_js = np.asarray(out["sg"], dtype=np.float64)
+    sg_scipy = scipy_savgol(np.asarray(signal, dtype=np.float64), window_length=11, polyorder=3, mode="mirror")
+
+    # Interior points must match SciPy's Savitzky-Golay filter to floating-point precision
+    assert np.allclose(sg_js[6:-6], sg_scipy[6:-6], atol=1e-9)
+    # Moving average and Gaussian must reduce noise variance
+    raw_diff_std = float(np.std(np.diff(signal)))
+    assert float(np.std(np.diff(out["ma"]))) < raw_diff_std * 0.5
+    assert float(np.std(np.diff(out["gs"]))) < raw_diff_std * 0.5

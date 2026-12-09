@@ -3,7 +3,7 @@ from typing import List, Dict, Any, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from scipy.ndimage import uniform_filter1d, binary_dilation, median_filter, grey_opening
-from scipy.signal import detrend as scipy_detrend
+from scipy.signal import detrend as scipy_detrend, savgol_filter as scipy_savgol_filter
 
 
 def ensure_2d_array(signals: Union[np.ndarray, List[List[float]], List[float]]) -> np.ndarray:
@@ -763,6 +763,54 @@ def subtract_rolling_baseline(
     return (arr - baseline).astype(np.float32)
 
 
+def savgol_filter(
+    signals: np.ndarray,
+    window_length: int = 11,
+    polyorder: int = 3,
+    deriv: int = 0,
+    mode: str = "interp",
+) -> np.ndarray:
+    """
+    Applies a 1D Savitzky-Golay polynomial smoothing (or derivative) filter along axis=1.
+    Automatically ensures window_length is an odd integer >= 3 and <= seq_len,
+    and clamps polyorder to [max(0, deriv), window_length - 1].
+    """
+    arr = np.nan_to_num(ensure_2d_array(signals), copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+    seq_len = arr.shape[1]
+    if seq_len < 3:
+        return arr.astype(np.float32)
+
+    win = max(3, int(window_length))
+    if win % 2 == 0:
+        win += 1
+    max_odd = seq_len if seq_len % 2 == 1 else seq_len - 1
+    if max_odd < 3:
+        return arr.astype(np.float32)
+    win = min(win, max_odd)
+
+    deriv_int = max(0, int(deriv))
+    poly = max(1, int(polyorder))
+    if poly >= win:
+        poly = win - 1
+    if deriv_int > poly:
+        deriv_int = poly
+
+    valid_modes = {"interp", "mirror", "nearest", "constant", "wrap"}
+    m = str(mode or "interp").strip().lower()
+    if m not in valid_modes:
+        m = "interp"
+
+    out = scipy_savgol_filter(
+        arr.astype(np.float64),
+        window_length=win,
+        polyorder=poly,
+        deriv=deriv_int,
+        axis=1,
+        mode=m,
+    )
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+
 def reverse_signals(
     signals: np.ndarray,
     mode: str = "polarity"
@@ -1061,6 +1109,12 @@ def run_pipeline_with_indices(
             window_size = int(params.get("window_size", 101))
             method = str(params.get("method", "median"))
             arr = subtract_rolling_baseline(arr, window_size=window_size, method=method)
+        elif name in ("savgol_filter", "savgol", "savitzky_golay", "savgol_smooth"):
+            win_len = int(params.get("window_length", 11))
+            poly_ord = int(params.get("polyorder", 3))
+            deriv_val = int(params.get("deriv", 0))
+            sg_mode = str(params.get("mode", "interp"))
+            arr = savgol_filter(arr, window_length=win_len, polyorder=poly_ord, deriv=deriv_val, mode=sg_mode)
         elif name in ("reverse", "reverse_signal", "reverse_signals", "invert"):
             mode = str(params.get("mode", "polarity"))
             arr = reverse_signals(arr, mode=mode)
