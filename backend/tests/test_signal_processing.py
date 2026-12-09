@@ -1129,3 +1129,39 @@ def test_round_precision_service_and_pipeline():
     for alias in ("round_precision", "precision", "round", "round_decimals"):
         out = run_pipeline(x, [{"name": alias, "params": {"decimals": 2, "mode": "round"}}])
         assert np.allclose(out, r2, atol=1e-5)
+
+
+def test_api_process_preview_round_precision_no_float32_noise(tmp_path):
+    """Verifies /api/signals/process_preview returns clean decimals (e.g. 1.23, not 1.2300000190734863)."""
+    import csv
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.database import ensure_default_project
+    from app.services.data_manager import DataManager
+
+    client = TestClient(app)
+    proj = ensure_default_project()
+
+    csv_file = tmp_path / "prec_preview.csv"
+    with open(csv_file, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["s0", "s1", "s2", "s3"])
+        w.writerow([1.23456, -2.7891, 0.12345, 3.9999])
+        w.writerow([0.10001, 0.20002, 0.30003, 0.40004])
+
+    ds = DataManager.register_dataset(
+        project_id=proj["id"],
+        name="Precision Preview DS",
+        source_path=csv_file,
+        has_header=True,
+    )
+
+    resp = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds["id"],
+        "pipeline": [{"name": "round_precision", "params": {"decimals": 2, "mode": "round"}}],
+    })
+    assert resp.status_code == 200
+    body = resp.json()
+    proc_y = body["results"][0]["processed"]["y"]
+    assert proc_y == [1.23, -2.79, 0.12, 4.0]
+    assert [str(v) for v in proc_y] == ["1.23", "-2.79", "0.12", "4.0"]

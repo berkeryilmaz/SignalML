@@ -158,14 +158,47 @@ def process_preview(payload: SignalProcessRequest):
 
     proc_signals = np.nan_to_num(proc_signals, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
+    # Detect trailing precision step (allowing precision-preserving steps like slice/transpose/reverse after it)
+    precision_preserving = {
+        "first_n", "last_n", "pad", "truncate", "to_fixed_length", "fixed_length",
+        "align_starts", "align_ends", "peak_asymmetric_window", "peak_window",
+        "slice", "reverse", "reverse_signal", "reverse_signals", "invert",
+        "transpose", "transpose_signals", "t",
+    }
+    active_round_decimals: Optional[int] = None
+    for st in steps:
+        sname = str(st.get("name", "")).strip().lower()
+        if sname in ("round_precision", "precision", "round", "round_decimals", "quantize_precision"):
+            sparams = st.get("params", {}) or {}
+            smode = str(sparams.get("mode", "round")).strip().lower()
+            if smode != "significant":
+                active_round_decimals = max(-6, min(10, int(sparams.get("decimals", 4))))
+            else:
+                active_round_decimals = None
+        elif sname not in precision_preserving:
+            active_round_decimals = None
+
+    def _to_clean_float_list(row_arr: np.ndarray, round_dec: Optional[int] = None) -> List[float]:
+        out_list: List[float] = []
+        is_f32 = row_arr.dtype == np.float32
+        for v in row_arr:
+            if not np.isfinite(v):
+                out_list.append(0.0)
+                continue
+            fv = float(str(v)) if is_f32 else float(v)
+            if round_dec is not None:
+                fv = float(round(fv, round_dec))
+            out_list.append(fv)
+        return out_list
+
     results = []
     preview_count = min(len(preview_indices), proc_signals.shape[0])
     for i in range(preview_count):
         idx = preview_indices[i]
         orig_row = orig_signals[i]
         proc_row = proc_signals[i]
-        orig_y = [float(v) if np.isfinite(v) else 0.0 for v in orig_row.tolist()]
-        proc_y = [float(v) if np.isfinite(v) else 0.0 for v in proc_row.tolist()]
+        orig_y = _to_clean_float_list(orig_row)
+        proc_y = _to_clean_float_list(proc_row, round_dec=active_round_decimals)
         orig_finite = [v for v in orig_y if np.isfinite(v)]
         proc_finite = [v for v in proc_y if np.isfinite(v)]
 
