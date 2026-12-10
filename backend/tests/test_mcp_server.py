@@ -91,8 +91,8 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 78
-        assert len(full_names) == 78
+        assert len(full_tools) == 82
+        assert len(full_names) == 82
         for t in full_tools:
             assert t.description and t.description.strip()
             assert t.annotations is not None
@@ -124,6 +124,8 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
             "run_clustering",
             "execute_workflow",
             "delete_export_file",
+            "save_signal_pipeline",
+            "delete_saved_signal_pipeline",
         ):
             assert forbidden not in ro_names
 
@@ -270,6 +272,20 @@ def test_mcp_end_to_end_pipeline():
             mcp, "analyze_group_waveforms", {"dataset_id": ds_id, "sample_indices": [0, 2, 4]}
         )
         assert grp_wf["sample_count"] == 3
+
+        saved_pipe = await _call_tool(
+            mcp,
+            "save_signal_pipeline",
+            {"project_id": proj_id, "name": "MCP Preset", "steps": pipeline, "description": "Centered"},
+        )
+        saved_pipe_id = saved_pipe["id"]
+        assert saved_pipe["step_count"] == 1
+        listed_pipes = await _call_tool(mcp, "list_saved_signal_pipelines", {"project_id": proj_id})
+        assert any(p["id"] == saved_pipe_id for p in listed_pipes)
+        fetched_pipe = await _call_tool(mcp, "get_saved_signal_pipeline", {"pipeline_id": saved_pipe_id})
+        assert fetched_pipe["name"] == "MCP Preset"
+        del_pipe = await _call_tool(mcp, "delete_saved_signal_pipeline", {"pipeline_id": saved_pipe_id})
+        assert del_pipe["status"] == "deleted"
 
         sig_export = await _call_tool(
             mcp,
@@ -678,7 +694,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 78
+                assert len(tools_res.tools) == 82
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True
