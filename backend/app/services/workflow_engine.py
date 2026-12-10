@@ -14,6 +14,11 @@ from app.services.signal_processing import (
     to_fixed_length,
     truncate_signals,
     pad_signals,
+    first_n,
+    last_n,
+    slice_signals,
+    align_starts,
+    align_ends,
     peak_asymmetric_window,
     normalize_zscore,
     normalize_minmax,
@@ -30,6 +35,13 @@ from app.services.signal_processing import (
     subtract_linear_baseline,
     subtract_polynomial_baseline,
     subtract_rolling_baseline,
+    savgol_filter,
+    moving_average_filter,
+    moving_median_filter,
+    gaussian_smooth_filter,
+    round_precision,
+    handle_missing,
+    run_pipeline_with_indices,
     reverse_signals,
     scale_min,
     scale_max,
@@ -223,6 +235,163 @@ class WorkflowEngine:
                     runtime_outputs[nid][0] = processed
                     runtime_meta[nid] = propagate_signal_meta(src_meta)
                     status_entry["preview"] = f"Window shape: {tuple(processed.shape)}"
+
+                elif ntype == "first_n":
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("First N requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    n_val = int(props.get("n", 256))
+                    processed = first_n(signals, n_val)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Selected first {processed.shape[1]} samples: {tuple(processed.shape)}"
+
+                elif ntype == "last_n":
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Last N requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    n_val = int(props.get("n", 256))
+                    processed = last_n(signals, n_val)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Selected last {processed.shape[1]} samples: {tuple(processed.shape)}"
+
+                elif ntype == "slice":
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Slice requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    start_val = int(props.get("start", 0))
+                    raw_stop = props.get("stop")
+                    stop_val = int(raw_stop) if raw_stop is not None and str(raw_stop).strip() != "" else None
+                    stride_val = int(props.get("stride", 1))
+                    processed = slice_signals(signals, start=start_val, stop=stop_val, stride=stride_val)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Sliced to {tuple(processed.shape)}"
+
+                elif ntype == "align_starts":
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Align Starts requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    ratio = float(props.get("threshold_ratio", 0.1))
+                    processed = align_starts(signals, threshold_ratio=ratio)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Aligned onsets {tuple(processed.shape)} (ratio={ratio})"
+
+                elif ntype == "align_ends":
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Align Ends requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    ratio = float(props.get("threshold_ratio", 0.1))
+                    processed = align_ends(signals, threshold_ratio=ratio)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Aligned offsets {tuple(processed.shape)} (ratio={ratio})"
+
+                elif ntype in ("savgol_filter", "savgol", "savitzky_golay"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Savitzky-Golay Filter requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    win_len = int(props.get("window_length", 11))
+                    poly_ord = int(props.get("polyorder", 3))
+                    deriv_val = int(props.get("deriv", 0))
+                    sg_mode = str(props.get("mode", "interp"))
+                    processed = savgol_filter(signals, window_length=win_len, polyorder=poly_ord, deriv=deriv_val, mode=sg_mode)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"SavGol filtered {tuple(processed.shape)} (w={win_len}, p={poly_ord})"
+
+                elif ntype in ("moving_average", "moving_mean", "moving_avg"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Moving Average Filter requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    win_sz = int(props.get("window_size", 11))
+                    ma_mode = str(props.get("mode", "nearest"))
+                    processed = moving_average_filter(signals, window_size=win_sz, mode=ma_mode)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Moving average {tuple(processed.shape)} (w={win_sz})"
+
+                elif ntype in ("moving_median", "median_filter"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Moving Median Filter requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    win_sz = int(props.get("window_size", 11))
+                    mm_mode = str(props.get("mode", "nearest"))
+                    processed = moving_median_filter(signals, window_size=win_sz, mode=mm_mode)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Moving median {tuple(processed.shape)} (w={win_sz})"
+
+                elif ntype in ("gaussian_filter", "gaussian_smooth"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Gaussian Filter requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    sig_val = float(props.get("sigma", 2.0))
+                    trunc_val = float(props.get("truncate", 4.0))
+                    gs_mode = str(props.get("mode", "nearest"))
+                    processed = gaussian_smooth_filter(signals, sigma=sig_val, truncate=trunc_val, mode=gs_mode)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Gaussian smoothed {tuple(processed.shape)} (sigma={sig_val})"
+
+                elif ntype in ("round_precision", "precision", "round"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Precision / Rounding requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    dec_val = int(props.get("decimals", 4))
+                    rp_mode = str(props.get("mode", "round"))
+                    processed = round_precision(signals, decimals=dec_val, mode=rp_mode)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    status_entry["preview"] = f"Rounded {tuple(processed.shape)} (decimals={dec_val}, mode={rp_mode})"
+
+                elif ntype == "handle_missing":
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Missing Value Handler requires input signals.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    strat = str(props.get("strategy", "interpolate"))
+                    fval = float(props.get("fill_value", 0.0))
+                    processed = handle_missing(signals, strategy=strat, fill_value=fval)
+                    runtime_outputs[nid][0] = processed
+                    runtime_meta[nid] = propagate_signal_meta(src_meta) if processed.shape[0] == signals.shape[0] else {}
+                    status_entry["preview"] = f"Handled missing {tuple(processed.shape)} (strategy={strat})"
+
+                elif ntype == "saved_pipeline":
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Apply Saved Pipeline requires input signals.")
+                    pid_sel = str(props.get("pipeline_id") or "").strip()
+                    if not pid_sel:
+                        raise ValueError("Apply Saved Pipeline node requires a saved pipeline selection.")
+                    with get_db_connection() as conn:
+                        prow = conn.execute(
+                            "SELECT name, steps_json FROM signal_pipelines WHERE id = ?",
+                            (pid_sel,),
+                        ).fetchone()
+                    if not prow:
+                        raise ValueError(f"Saved pipeline '{pid_sel}' not found.")
+                    p_steps = json.loads(prow["steps_json"] or "[]")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    processed, kept_idx = run_pipeline_with_indices(signals, p_steps)
+                    runtime_outputs[nid][0] = processed
+                    if len(kept_idx) == processed.shape[0] and processed.shape[0] == signals.shape[0]:
+                        runtime_meta[nid] = propagate_signal_meta(src_meta)
+                    else:
+                        runtime_meta[nid] = {}
+                    status_entry["preview"] = f"Applied '{prow['name']}' ({len(p_steps)} steps) -> {tuple(processed.shape)}"
 
                 elif ntype == "normalize":
                     raw_sig = get_input(0)

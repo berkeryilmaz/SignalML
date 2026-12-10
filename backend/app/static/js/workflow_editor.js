@@ -10,6 +10,7 @@ class WorkflowEditor {
         this.datasets = [];
         this.models = [];
         this.savedWorkflows = [];
+        this.savedPipelines = [];
         this.layersCache = {};
         this.lastRunResults = {};
         this.init();
@@ -145,8 +146,14 @@ class WorkflowEditor {
         registerWfNode("fixed_length", "To Fixed Length", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { target_length: 512, pad_mode: "constant", truncate_pos: "end" }, "Signal Preprocessing");
         registerWfNode("signal_truncate", "Signal Truncate", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { target_length: 512, position: "end" }, "Signal Preprocessing");
         registerWfNode("signal_pad", "Signal Pad", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { target_length: 1024, mode: "constant", constant_value: 0.0 }, "Signal Preprocessing");
+        registerWfNode("first_n", "Select First N", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { n: 256 }, "Signal Preprocessing");
+        registerWfNode("last_n", "Select Last N", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { n: 256 }, "Signal Preprocessing");
+        registerWfNode("slice", "Slice Signals", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { start: 0, stop: "", stride: 1 }, "Signal Preprocessing");
         registerWfNode("peak_window", "Peak Window", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { left_m: 100, right_k: 200, mode: "max_abs" }, "Signal Preprocessing");
+        registerWfNode("align_starts", "Align Signal Onsets", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { threshold_ratio: 0.1 }, "Signal Preprocessing");
+        registerWfNode("align_ends", "Align Signal Offsets", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { threshold_ratio: 0.1 }, "Signal Preprocessing");
         registerWfNode("reverse_signals", "Reverse Filter", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { mode: "polarity" }, "Signal Preprocessing");
+        registerWfNode("transpose", "Transpose Matrix", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], {}, "Signal Preprocessing");
         registerWfNode("subtract_first_n_median", "First N Median Baseline", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { n: 50, per_signal: true }, "Signal Preprocessing");
         registerWfNode("subtract_first_n_mean", "First N Mean Baseline", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { n: 50, per_signal: true }, "Signal Preprocessing");
         registerWfNode("subtract_last_n_median", "Last N Tail Baseline", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { n: 50, stat: "median", per_signal: true }, "Signal Preprocessing");
@@ -157,9 +164,18 @@ class WorkflowEditor {
         registerWfNode("subtract_linear_baseline", "Linear Baseline Detrend", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { mode: "edge", n_edge: 50, stat: "median" }, "Signal Preprocessing");
         registerWfNode("subtract_polynomial_baseline", "Polynomial Baseline", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { degree: 2, exclude_peak_sigma: 2.0 }, "Signal Preprocessing");
         registerWfNode("subtract_rolling_baseline", "Rolling Baseline", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { window_size: 101, method: "median" }, "Signal Preprocessing");
-        registerWfNode("scale_min", "Min Scaler", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { mode: "divide_abs_min", per_signal: true }, "Signal Preprocessing");
-        registerWfNode("scale_max", "Max Scaler", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { mode: "divide_max", per_signal: true }, "Signal Preprocessing");
-        registerWfNode("normalize", "Normalize", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { method: "zscore", per_signal: true }, "Signal Preprocessing");
+        registerWfNode("savgol_filter", "Savitzky-Golay Filter", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { window_length: 11, polyorder: 3, deriv: 0, mode: "interp" }, "Signal Preprocessing");
+        registerWfNode("moving_average", "Moving Average Filter", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { window_size: 11, mode: "nearest" }, "Signal Preprocessing");
+        registerWfNode("moving_median", "Moving Median Filter", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { window_size: 11, mode: "nearest" }, "Signal Preprocessing");
+        registerWfNode("gaussian_filter", "Gaussian Filter", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { sigma: 2.0, truncate: 4.0, mode: "nearest" }, "Signal Preprocessing");
+        registerWfNode("round_precision", "Precision / Rounding", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { decimals: 4, mode: "round" }, "Signal Preprocessing");
+        registerWfNode("handle_missing", "Missing Value Handler", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { strategy: "interpolate", fill_value: 0.0 }, "Signal Preprocessing");
+        registerWfNode("saved_pipeline", "Apply Saved Pipeline", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { pipeline_id: "" }, "Signal Preprocessing");
+        registerWfNode("scale_min", "Min Scaler", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { mode: "divide_abs_min", scope: "row" }, "Signal Preprocessing");
+        registerWfNode("scale_max", "Max Scaler", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { mode: "divide_max", scope: "row" }, "Signal Preprocessing");
+        registerWfNode("normalize_l1", "L1 Normalization", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { scope: "row" }, "Signal Preprocessing");
+        registerWfNode("normalize_l2", "L2 Normalization", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { scope: "row" }, "Signal Preprocessing");
+        registerWfNode("normalize", "Normalize", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { method: "zscore", scope: "row", per_signal: true }, "Signal Preprocessing");
 
         // 3. Model & Inference
         registerWfNode("nn_model", "Load Saved Model", [], [{ name: "model", type: "Model" }], { model_id: "" }, "Model & Inference");
@@ -287,10 +303,11 @@ class WorkflowEditor {
     async loadProjectMetadata() {
         const pid = this.getProjectId();
         try {
-            const [dsRes, modRes, wfRes] = await Promise.allSettled([
+            const [dsRes, modRes, wfRes, pipeRes] = await Promise.allSettled([
                 fetch(`/api/data/list/${encodeURIComponent(pid)}`),
                 fetch(`/api/models/list/${encodeURIComponent(pid)}`),
-                fetch(`/api/workflow/list/${encodeURIComponent(pid)}`)
+                fetch(`/api/workflow/list/${encodeURIComponent(pid)}`),
+                fetch(`/api/signals/pipelines/${encodeURIComponent(pid)}`)
             ]);
             if (dsRes.status === "fulfilled" && dsRes.value.ok) {
                 this.datasets = await SignalML.safeJson(dsRes.value);
@@ -301,6 +318,9 @@ class WorkflowEditor {
             if (wfRes.status === "fulfilled" && wfRes.value.ok) {
                 this.savedWorkflows = await SignalML.safeJson(wfRes.value);
                 this.renderSavedWorkflowSelect();
+            }
+            if (pipeRes.status === "fulfilled" && pipeRes.value.ok) {
+                this.savedPipelines = await SignalML.safeJson(pipeRes.value);
             }
             if (this.selectedNode) {
                 this.updateInspector(this.selectedNode);
@@ -408,6 +428,17 @@ class WorkflowEditor {
             stat: [
                 { value: "median", label: "Median" },
                 { value: "mean", label: "Mean" }
+            ],
+            scope: [
+                { value: "row", label: "Per-waveform / Row (axis=1)" },
+                { value: "column", label: "Per-column / Feature (axis=0)" },
+                { value: "global", label: "Global dataset" }
+            ],
+            strategy: [
+                { value: "interpolate", label: "Linear Interpolate" },
+                { value: "fill_value", label: "Fill Constant Value" },
+                { value: "fill_mean", label: "Fill Signal Mean" },
+                { value: "drop", label: "Drop Rows with Missing" }
             ]
         };
         if (propKey === "mode") {
@@ -417,6 +448,27 @@ class WorkflowEditor {
             if (nodeType === "scale_min") return [{ value: "divide_abs_min", label: "Divide |min|" }, { value: "divide_min", label: "Divide min" }, { value: "subtract_min", label: "Subtract min" }];
             if (nodeType === "scale_max") return [{ value: "divide_max", label: "Divide max" }, { value: "divide_max_abs", label: "Divide max|x|" }];
             if (nodeType === "subtract_linear_baseline") return [{ value: "edge", label: "Edge Ramp" }, { value: "ols", label: "OLS Fit" }];
+            if (nodeType === "savgol_filter") return [
+                { value: "interp", label: "Interp" },
+                { value: "mirror", label: "Mirror" },
+                { value: "nearest", label: "Nearest" },
+                { value: "constant", label: "Constant" },
+                { value: "wrap", label: "Wrap" }
+            ];
+            if (nodeType === "moving_average" || nodeType === "moving_median" || nodeType === "gaussian_filter") return [
+                { value: "nearest", label: "Nearest" },
+                { value: "reflect", label: "Reflect" },
+                { value: "mirror", label: "Mirror" },
+                { value: "constant", label: "Constant" },
+                { value: "wrap", label: "Wrap" }
+            ];
+            if (nodeType === "round_precision") return [
+                { value: "round", label: "Nearest (Round)" },
+                { value: "floor", label: "Floor" },
+                { value: "ceil", label: "Ceil" },
+                { value: "trunc", label: "Truncate" },
+                { value: "significant", label: "Significant Figures" }
+            ];
         }
         if (propKey === "method" && nodeType === "subtract_rolling_baseline") {
             return [{ value: "median", label: "Median" }, { value: "mean", label: "Mean" }, { value: "min_opening", label: "Min Opening" }];
@@ -478,13 +530,15 @@ class WorkflowEditor {
 
             if (node.type === "normalize") {
                 const curMethod = String(node.properties.method || "zscore").toLowerCase();
-                const curPerSig = String(node.properties.per_signal) !== "false";
+                const curScope = String(node.properties.scope || (String(node.properties.per_signal) === "false" ? "global" : "row")).toLowerCase();
                 html += `
                     <div class="form-group">
                         <label class="form-label">Normalization Method</label>
                         <select class="form-control wf-prop-input" data-prop="method">
                             <option value="zscore" ${curMethod === 'zscore' ? 'selected' : ''}>Z-Score Standardization ((x - mu) / sigma)</option>
                             <option value="minmax" ${curMethod === 'minmax' ? 'selected' : ''}>Min-Max Scaling ([0, 1])</option>
+                            <option value="l1" ${curMethod === 'l1' ? 'selected' : ''}>L1 Normalization (Unit L1 Norm)</option>
+                            <option value="l2" ${curMethod === 'l2' ? 'selected' : ''}>L2 Normalization (Unit L2 Norm)</option>
                             <option value="first_n_median" ${curMethod === 'first_n_median' ? 'selected' : ''}>First N Median Baseline (x - median(x[:N]))</option>
                             <option value="first_n_mean" ${curMethod === 'first_n_mean' ? 'selected' : ''}>First N Mean Baseline (x - mean(x[:N]))</option>
                             <option value="last_n_median" ${curMethod === 'last_n_median' ? 'selected' : ''}>Last N Tail Baseline (x - stat(x[-N:]))</option>
@@ -500,10 +554,11 @@ class WorkflowEditor {
                         </select>
                     </div>
                     <div class="form-group">
-                        <label class="form-label">Normalization scope</label>
-                        <select class="form-control wf-prop-input" data-prop="per_signal">
-                            <option value="true" ${curPerSig ? 'selected' : ''}>Per-waveform (scale each signal independently)</option>
-                            <option value="false" ${!curPerSig ? 'selected' : ''}>Global dataset (scale across all samples)</option>
+                        <label class="form-label">Normalization Scope</label>
+                        <select class="form-control wf-prop-input" data-prop="scope">
+                            <option value="row" ${curScope === 'row' ? 'selected' : ''}>Per-waveform / Row (axis=1)</option>
+                            <option value="column" ${curScope === 'column' ? 'selected' : ''}>Per-column / Feature (axis=0)</option>
+                            <option value="global" ${curScope === 'global' ? 'selected' : ''}>Global dataset</option>
                         </select>
                     </div>
                 `;
@@ -524,6 +579,22 @@ class WorkflowEditor {
                             <div class="form-group">
                                 <label class="form-label">Dataset</label>
                                 <select class="form-control wf-prop-input" data-prop="dataset_id">${opts}</select>
+                            </div>
+                        `;
+                    } else if (k === "pipeline_id") {
+                        const curPipe = String(v || "");
+                        let opts = `<option value="">Select Saved Pipeline...</option>`;
+                        for (const p of this.savedPipelines || []) {
+                            const sel = p.id === curPipe ? "selected" : "";
+                            opts += `<option value="${this._esc(p.id)}" ${sel}>${this._esc(p.name)} (${p.step_count ?? (p.steps ? p.steps.length : 0)} steps)</option>`;
+                        }
+                        if (curPipe && !(this.savedPipelines || []).some(p => p.id === curPipe)) {
+                            opts += `<option value="${this._esc(curPipe)}" selected>${this._esc(curPipe)}</option>`;
+                        }
+                        html += `
+                            <div class="form-group">
+                                <label class="form-label">Saved Pipeline Preset</label>
+                                <select class="form-control wf-prop-input" data-prop="pipeline_id">${opts}</select>
                             </div>
                         `;
                     } else if (k === "model_id") {

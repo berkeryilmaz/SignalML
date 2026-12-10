@@ -479,3 +479,84 @@ def test_workflow_api_save_load_delete_and_ui_controls():
         ):
             assert expected_call in html
         assert "adjustMouseMoveSpeed" not in html
+
+
+def test_workflow_new_signal_nodes_and_saved_pipeline_execution(tmp_path):
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+
+    # Register a tiny synthetic signal dataset
+    csv_file = tmp_path / "wf_sig_ops.csv"
+    rng = np.random.default_rng(7)
+    arr = rng.normal(1.5, 0.3, size=(6, 32))
+    np.savetxt(csv_file, arr, delimiter=",")
+    ds = DataManager.register_dataset(proj_id, "WF New Ops DS", csv_file, has_header=False)
+
+    with TestClient(app) as client:
+        # 1. Verify all new signal processing nodes exist in catalog and UI palette
+        cat = client.get("/api/workflow/catalog").json()
+        html = client.get("/workflow-builder").text
+        new_node_types = (
+            "savgol_filter",
+            "moving_average",
+            "moving_median",
+            "gaussian_filter",
+            "round_precision",
+            "handle_missing",
+            "normalize_l1",
+            "normalize_l2",
+            "transpose",
+            "first_n",
+            "last_n",
+            "slice",
+            "align_starts",
+            "align_ends",
+            "saved_pipeline",
+        )
+        for nt in new_node_types:
+            assert nt in cat, f"Missing {nt} in workflow catalog"
+            assert f"addWfNode('{nt}')" in html, f"Missing {nt} in workflow_builder.html palette"
+
+        # 2. Save a signal preprocessing pipeline preset and run it inside a workflow DAG
+        sp = client.post("/api/signals/pipelines", json={
+            "project_id": proj_id,
+            "name": "WF Preset Smooth+Round",
+            "steps": [
+                {"name": "subtract_median", "params": {"per_signal": True}},
+                {"name": "round_precision", "params": {"decimals": 2, "mode": "round"}},
+            ],
+        }).json()
+        sp_id = sp["id"]
+
+        graph = {
+            "nodes": [
+                {"id": "1", "type": "data_source", "properties": {"dataset_id": ds["id"]}},
+                {"id": "2", "type": "csv_parser", "properties": {}},
+                {"id": "3", "type": "handle_missing", "properties": {"strategy": "interpolate"}},
+                {"id": "4", "type": "savgol_filter", "properties": {"window_length": 7, "polyorder": 2}},
+                {"id": "5", "type": "moving_median", "properties": {"window_size": 5}},
+                {"id": "6", "type": "gaussian_filter", "properties": {"sigma": 1.0}},
+                {"id": "7", "type": "round_precision", "properties": {"decimals": 3, "mode": "round"}},
+                {"id": "8", "type": "saved_pipeline", "properties": {"pipeline_id": sp_id}},
+                {"id": "9", "type": "normalize_l2", "properties": {"scope": "row"}},
+            ],
+            "links": [
+                ["l1", "1", 0, "2", 0],
+                ["l2", "2", 0, "3", 0],
+                ["l3", "3", 0, "4", 0],
+                ["l4", "4", 0, "5", 0],
+                ["l5", "5", 0, "6", 0],
+                ["l6", "6", 0, "7", 0],
+                ["l7", "7", 0, "8", 0],
+                ["l8", "8", 0, "9", 0],
+            ],
+        }
+        res = WorkflowEngine.execute_workflow(proj_id, graph)
+        assert res["success"] is True, res
+        for nid in ("3", "4", "5", "6", "7", "8", "9"):
+            assert res["node_results"][nid]["status"] == "success"
+
+        client.delete(f"/api/signals/pipelines/{sp_id}")
