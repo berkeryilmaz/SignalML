@@ -303,3 +303,156 @@ def test_workflow_balance_classes_node_and_ui_assets(isolated_env, tmp_path):
         tf.flush()
         chk_dm = subprocess.run([node_bin, "--check", tf.name], capture_output=True, text=True)
         assert chk_dm.returncode == 0, chk_dm.stderr
+
+
+def test_training_with_external_val_and_test_datasets_and_eval_ui(isolated_env, tmp_path):
+    """Tests training with separate val_dataset_id & test_dataset_id, training history, and evaluation UI markers."""
+    import time
+    from app.main import app
+    from app.services.data_manager import DataManager
+    from app.services.keras_model_builder import KerasModelBuilder
+
+    client = TestClient(app)
+    proj_id = client.post("/api/projects/", json={"name": "ExtSplitTrainProj", "description": "Test"}).json()["id"]
+
+    rng = np.random.default_rng(11)
+    rows = []
+    for i in range(60):
+        lbl = 0 if i < 42 else 1
+        sig = rng.normal(float(lbl) * 3.0, 0.3, size=8)
+        row = {"sample_id": f"S_{i}", "label": lbl}
+        for j, v in enumerate(sig):
+            row[f"x{j}"] = float(v)
+        rows.append(row)
+    csv_path = tmp_path / "ext_train_ds.csv"
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+
+    ds = DataManager.register_dataset(proj_id, "ExtSplitDS", csv_path, has_header=True, label_col="label")
+    ds_id = ds["id"]
+
+    # 3-way split into train / val / test
+    r_split = client.post(
+        f"/api/data/{ds_id}/split",
+        json={"test_size": 0.2, "val_size": 0.2, "seed": 42, "shuffle": True, "stratify": True},
+    )
+    assert r_split.status_code == 200, r_split.text
+    splits = r_split.json()["splits"]
+    train_id = splits["train"]["id"]
+    val_id = splits["val"]["id"]
+    test_id = splits["test"]["id"]
+
+    # Balance ONLY the train split
+    r_bal = client.post(
+        f"/api/data/{train_id}/balance",
+        json={"balance_columns": ["label"], "strategy": "oversample", "seed": 42},
+    )
+    assert r_bal.status_code == 200, r_bal.text
+    bal_train_id = r_bal.json()["id"]
+
+    # Build a small classification model via /api/models/build
+    model_graph = {
+        "nodes": [
+            {"id": "1", "type": "keras/input", "properties": {"shape": "8"}},
+            {"id": "2", "type": "keras/dense", "properties": {"units": 8, "activation": "relu"}},
+            {"id": "3", "type": "keras/dense", "properties": {"units": 2, "activation": "softmax"}},
+        ],
+        "links": [
+            [1, "1", 0, "2", 0],
+            [2, "2", 0, "3", 0],
+        ],
+    }
+    r_model = client.post(
+        "/api/models/build",
+        json={
+            "project_id": proj_id,
+            "name": "ExtSplitClassifier",
+            "task_type": "classification",
+            "graph": model_graph,
+        },
+    )
+    assert r_model.status_code == 200, r_model.text
+    model_id = r_model.json()["model_id"]
+
+    # Start training with balanced train + separate external val & test datasets
+    r_start = client.post(
+        "/api/training/start",
+        json={
+            "model_id": model_id,
+            "dataset_id": bal_train_id,
+            "val_dataset_id": val_id,
+            "test_dataset_id": test_id,
+            "epochs": 3,
+            "batch_size": 8,
+            "val_split": 0.0,
+            "test_split": 0.0,
+            "early_stopping": False,
+            "seed": 42,
+        },
+    )
+    assert r_start.status_code == 200, r_start.text
+    job_id = r_start.json()["job_id"]
+
+    # Wait for training job completion
+    status_data = None
+    for _ in range(120):
+        st = client.get(f"/api/training/status/{job_id}").json()
+        if st["status"] in ("completed", "failed", "stopped"):
+            status_data = st
+            break
+        time.sleep(0.1)
+
+    assert status_data is not None and status_data["status"] == "completed", status_data
+    split_info = status_data["evaluation"]["split_info"]
+    assert split_info["external_val"] is True
+    assert split_info["external_test"] is True
+    assert split_info["val_dataset_id"] == val_id
+    assert split_info["test_dataset_id"] == test_id
+    assert split_info["evaluated_on"] == "test"
+    assert split_info["val_count"] == splits["val"]["row_count"]
+    assert split_info["test_count"] == splits["test"]["row_count"]
+    assert len(status_data["history"]["loss"]) == 3
+    assert len(status_data["history"]["val_loss"]) == 3
+
+    # Verify history endpoint exposes the epoch history for evaluation page
+    hist_res = client.get(f"/api/training/history/{model_id}")
+    assert hist_res.status_code == 200
+    runs = hist_res.json()
+    assert len(runs) >= 1
+    assert len(runs[0]["history"]["loss"]) == 3
+    assert len(runs[0]["history"]["val_loss"]) == 3
+
+    # Verify Training & Evaluation UI markers + JS syntax
+    tr_html = client.get("/training")
+    assert tr_html.status_code == 200
+    for marker in (
+        "train-val-dataset-select",
+        "train-test-dataset-select",
+        "autoMatchSiblingDatasets",
+        "val_dataset_id",
+        "test_dataset_id",
+    ):
+        assert marker in tr_html.text, f"Missing marker '{marker}' in training.html"
+
+    ev_html = client.get("/evaluation")
+    assert ev_html.status_code == 200
+    for marker in (
+        "eval-run-select",
+        "eval-history-card",
+        "eval-loss-chart",
+        "eval-metric-chart",
+        "eval-export-loss-btn",
+        "eval-export-metric-btn",
+        "openAcademic",
+    ):
+        assert marker in ev_html.text, f"Missing marker '{marker}' in model_evaluation.html"
+
+    node_bin = shutil.which("node")
+    assert node_bin
+    app_dir = Path(__file__).resolve().parents[1] / "app"
+    for tpl in ("training.html", "model_evaluation.html"):
+        scripts = re.findall(r"<script>([\s\S]*?)</script>", (app_dir / "templates" / tpl).read_text(encoding="utf-8"))
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=True) as tf:
+            tf.write("\n".join(scripts))
+            tf.flush()
+            chk = subprocess.run([node_bin, "--check", tf.name], capture_output=True, text=True)
+            assert chk.returncode == 0, f"Syntax error in {tpl}: {chk.stderr}"

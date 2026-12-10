@@ -5,6 +5,8 @@ from pydantic import BaseModel, Field, model_validator
 class TrainingConfig(BaseModel):
     model_id: str
     dataset_id: str
+    val_dataset_id: Optional[str] = None
+    test_dataset_id: Optional[str] = None
     epochs: int = Field(default=20, ge=1, le=1000)
     batch_size: int = Field(default=32, ge=1, le=2048)
     learning_rate: float = Field(default=0.001, gt=0.0)
@@ -28,9 +30,16 @@ class TrainingConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_split_ratios(self) -> "TrainingConfig":
-        if (self.val_split + self.test_split) >= 1.0:
+        if self.val_dataset_id is not None and not str(self.val_dataset_id).strip():
+            self.val_dataset_id = None
+        if self.test_dataset_id is not None and not str(self.test_dataset_id).strip():
+            self.test_dataset_id = None
+
+        effective_val = 0.0 if self.val_dataset_id else self.val_split
+        effective_test = 0.0 if self.test_dataset_id else self.test_split
+        if (effective_val + effective_test) >= 1.0:
             raise ValueError(
-                f"val_split ({self.val_split}) + test_split ({self.test_split}) must be less than 1.0 "
+                f"val_split ({effective_val}) + test_split ({effective_test}) must be less than 1.0 "
                 "so the training split is non-empty."
             )
         return self

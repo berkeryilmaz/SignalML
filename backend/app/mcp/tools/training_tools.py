@@ -28,6 +28,8 @@ def register_training_tools(mcp: FastMCP) -> None:
     async def start_training(
         model_id: str,
         dataset_id: str,
+        val_dataset_id: Optional[str] = None,
+        test_dataset_id: Optional[str] = None,
         epochs: int = 20,
         batch_size: int = 32,
         learning_rate: float = 0.001,
@@ -49,12 +51,14 @@ def register_training_tools(mcp: FastMCP) -> None:
         pretrain_epochs: int = 5,
         update_interval: int = 1,
     ) -> Dict[str, Any]:
-        """Starts asynchronous model training in a background worker thread with configurable train/val/test splits and deterministic seed."""
+        """Starts asynchronous model training in a background worker thread with configurable train/val/test splits (or optional external val/test datasets) and deterministic seed."""
 
         def _do_start() -> Dict[str, Any]:
             cfg = TrainingConfig(
                 model_id=model_id,
                 dataset_id=dataset_id,
+                val_dataset_id=val_dataset_id,
+                test_dataset_id=test_dataset_id,
                 epochs=epochs,
                 batch_size=batch_size,
                 learning_rate=learning_rate,
