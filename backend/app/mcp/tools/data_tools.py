@@ -392,6 +392,63 @@ def register_data_tools(mcp: FastMCP) -> None:
         """Deletes a dataset from the project and removes its .npz file from disk."""
         return await run_sync(DataManager.delete_dataset, dataset_id)
 
+    async def split_dataset(
+        dataset_id: str,
+        test_size: float = 0.2,
+        val_size: float = 0.0,
+        seed: Optional[int] = 42,
+        shuffle: bool = True,
+        stratify: bool = False,
+        name_prefix: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Splits a registered dataset into persistent Train, optional Validation, and optional Test child datasets using a configurable ratio and random seed."""
+        return await run_sync(
+            DataManager.split_dataset,
+            dataset_id=dataset_id,
+            test_size=test_size,
+            val_size=val_size,
+            seed=seed,
+            shuffle=shuffle,
+            stratify=stratify,
+            name_prefix=name_prefix,
+        )
+
+    async def get_dataset_balance_preview(
+        dataset_id: str,
+        columns: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Inspects available balance columns (label and extra/metadata columns) and returns the current group distribution for a registered dataset."""
+        return await run_sync(
+            DataManager.get_balance_preview,
+            dataset_id=dataset_id,
+            balance_columns=columns,
+        )
+
+    async def balance_dataset(
+        dataset_id: str,
+        balance_columns: List[str],
+        strategy: str = "undersample",
+        target_count: Optional[int] = None,
+        seed: Optional[int] = 42,
+        noise_std: float = 0.01,
+        k_neighbors: int = 5,
+        shuffle: bool = True,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Balances a registered dataset across one or more label/metadata columns (undersample, oversample, hybrid, signal_jitter, or smote) and saves the result as a new persistent dataset."""
+        return await run_sync(
+            DataManager.balance_dataset,
+            dataset_id=dataset_id,
+            balance_columns=balance_columns,
+            strategy=strategy,
+            target_count=target_count,
+            seed=seed,
+            noise_std=noise_std,
+            k_neighbors=k_neighbors,
+            shuffle=shuffle,
+            name=name,
+        )
+
     register_tool(mcp, scan_data_mount, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, analyze_raw_file, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, preview_raw_file, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
@@ -401,9 +458,12 @@ def register_data_tools(mcp: FastMCP) -> None:
     register_tool(mcp, get_dataset_io_schema, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_dataset_sample_ids, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_dataset_extra_columns, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
+    register_tool(mcp, get_dataset_balance_preview, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, update_dataset, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, split_dataset_columns, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, delete_dataset_column_split, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, update_dataset_extra_column_role, annotations=UPDATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, split_dataset, annotations=CREATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, balance_dataset, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, export_dataset_csv, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, delete_dataset, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)

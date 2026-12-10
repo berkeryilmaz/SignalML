@@ -32,6 +32,16 @@ def start_training(payload: TrainingConfig):
         if not dataset_row:
             raise HTTPException(status_code=404, detail="Dataset not found")
 
+        if payload.val_dataset_id:
+            val_ds_row = conn.execute("SELECT id FROM datasets WHERE id = ?", (payload.val_dataset_id,)).fetchone()
+            if not val_ds_row:
+                raise HTTPException(status_code=404, detail="Validation dataset not found")
+
+        if payload.test_dataset_id:
+            test_ds_row = conn.execute("SELECT id FROM datasets WHERE id = ?", (payload.test_dataset_id,)).fetchone()
+            if not test_ds_row:
+                raise HTTPException(status_code=404, detail="Test dataset not found")
+
     job = TrainingService.start_training(
         project_id=project_id,
         model_id=payload.model_id,

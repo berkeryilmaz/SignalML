@@ -19,6 +19,8 @@ from app.schemas.data import (
     RawPreviewRequest,
     DatasetUpdateConfig,
     DatasetSplitColumnRequest,
+    DatasetSplitRequest,
+    DatasetBalanceRequest,
     ExtraColumnRoleUpdate,
 )
 
@@ -253,6 +255,86 @@ def get_dataset_extra_columns(dataset_id: str):
         return {"dataset_id": dataset_id, "extra_columns": cols}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{dataset_id}/split", response_model=Dict[str, Any])
+def split_registered_dataset(
+    dataset_id: str,
+    payload: DatasetSplitRequest,
+):
+    """
+    Splits a registered dataset into persistent Train / optional Validation / optional Test child datasets
+    using deterministic seeded splitting. Preserves sample IDs, labels, and extra/export-only columns.
+    """
+    try:
+        return DataManager.split_dataset(
+            dataset_id=dataset_id,
+            test_size=payload.test_size,
+            val_size=payload.val_size,
+            seed=payload.seed,
+            shuffle=payload.shuffle,
+            stratify=payload.stratify,
+            name_prefix=payload.name_prefix,
+        )
+    except (DatasetNotFoundError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/{dataset_id}/balance_preview", response_model=Dict[str, Any])
+def get_dataset_balance_preview(
+    dataset_id: str,
+    columns: Optional[str] = Query(default=None, description="Optional comma-separated column names to preview group distribution"),
+):
+    """
+    Returns available balance columns (label + extra/metadata columns) and current group distribution
+    for a registered dataset, along with split-role metadata.
+    """
+    col_list = [c.strip() for c in columns.split(",") if c.strip()] if columns else None
+    try:
+        return DataManager.get_balance_preview(
+            dataset_id=dataset_id,
+            balance_columns=col_list,
+        )
+    except (DatasetNotFoundError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{dataset_id}/balance", response_model=Dict[str, Any])
+def balance_registered_dataset(
+    dataset_id: str,
+    payload: DatasetBalanceRequest,
+):
+    """
+    Balances a registered dataset across one or more label/metadata columns using undersampling,
+    oversampling, hybrid resampling, signal jitter augmentation, or SMOTE interpolation, saving
+    the result as a new persistent dataset.
+    """
+    try:
+        return DataManager.balance_dataset(
+            dataset_id=dataset_id,
+            balance_columns=payload.balance_columns,
+            strategy=payload.strategy,
+            target_count=payload.target_count,
+            seed=payload.seed,
+            noise_std=payload.noise_std,
+            k_neighbors=payload.k_neighbors,
+            shuffle=payload.shuffle,
+            name=payload.name,
+        )
+    except (DatasetNotFoundError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

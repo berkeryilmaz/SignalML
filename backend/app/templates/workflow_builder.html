@@ -32,14 +32,26 @@
                 <div class="category-title">Data &amp; I/O</div>
                 <div class="node-item" onclick="addWfNode('data_source')">Data Source <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('csv_parser')">CSV / TXT Parser <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('train_test_split')">Train / Test Split <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('balance_classes')">Balance Classes <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('saved_pipeline')">Load Processing Pipeline <span>+</span></div>
             </div>
             <div class="node-category-group">
-                <div class="category-title">Signal Preprocessing</div>
+                <div class="category-title">Length, Alignment &amp; Shape</div>
                 <div class="node-item" onclick="addWfNode('fixed_length')">To Fixed Length <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('signal_truncate')">Signal Truncate <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('signal_pad')">Signal Pad <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('first_n')">Select First N <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('last_n')">Select Last N <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('slice')">Slice Signals <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('peak_window')">Peak Window <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('align_starts')">Align Signal Onsets <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('align_ends')">Align Signal Offsets <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('reverse_signals')">Reverse Filter <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('transpose')">Transpose Matrix <span>+</span></div>
+            </div>
+            <div class="node-category-group">
+                <div class="category-title">Baseline Correction</div>
                 <div class="node-item" onclick="addWfNode('subtract_first_n_median')">First N Median Baseline <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('subtract_first_n_mean')">First N Mean Baseline <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('subtract_last_n_median')">Last N Tail Baseline <span>+</span></div>
@@ -50,9 +62,23 @@
                 <div class="node-item" onclick="addWfNode('subtract_linear_baseline')">Linear Baseline Detrend <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('subtract_polynomial_baseline')">Polynomial Baseline <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('subtract_rolling_baseline')">Rolling Baseline <span>+</span></div>
+            </div>
+            <div class="node-category-group">
+                <div class="category-title">Smoothing, Precision &amp; Cleaning</div>
+                <div class="node-item" onclick="addWfNode('savgol_filter')">Savitzky-Golay Filter <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('moving_average')">Moving Average Filter <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('moving_median')">Moving Median Filter <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('gaussian_filter')">Gaussian Filter <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('round_precision')">Precision / Rounding <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('handle_missing')">Missing Value Handler <span>+</span></div>
+            </div>
+            <div class="node-category-group">
+                <div class="category-title">Normalization &amp; Scaling</div>
+                <div class="node-item" onclick="addWfNode('normalize')">Normalize (Z-Score / MinMax / L1 / L2) <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('normalize_l1')">L1 Normalization <span>+</span></div>
+                <div class="node-item" onclick="addWfNode('normalize_l2')">L2 Normalization <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('scale_min')">Min Scaler <span>+</span></div>
                 <div class="node-item" onclick="addWfNode('scale_max')">Max Scaler <span>+</span></div>
-                <div class="node-item" onclick="addWfNode('normalize')">Normalize <span>+</span></div>
             </div>
             <div class="node-category-group">
                 <div class="category-title">Model &amp; Inference</div>

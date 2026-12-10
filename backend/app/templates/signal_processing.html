@@ -32,30 +32,50 @@
             <label class="form-label" for="add-step-select">Add Transformation Step</label>
             <div class="row">
                 <select id="add-step-select" class="form-control">
-                    <option value="to_fixed_length">To Fixed Length N (Pad/Truncate)</option>
-                    <option value="first_n">Select First N Samples</option>
-                    <option value="last_n">Select Last N Samples</option>
-                    <option value="align_starts">Align Signal Onsets</option>
-                    <option value="align_ends">Align Signal Offsets</option>
-                    <option value="peak_asymmetric_window">Peak Window [Peak - M : Peak + K]</option>
-                    <option value="peak_window">Peak Symmetric Window</option>
-                    <option value="slice">Slice (Start, Stop, Stride)</option>
-                    <option value="reverse_signals">Reverse Filter (Invert Polarity / Time)</option>
-                    <option value="subtract_first_n_median">First N Median Baseline (x - median(x[:N]))</option>
-                    <option value="subtract_first_n_mean">First N Mean Baseline (x - mean(x[:N]))</option>
-                    <option value="subtract_last_n_median">Last N Tail Baseline (x - median/mean(x[-N:]))</option>
-                    <option value="subtract_mean">Mean (DC Offset) Baseline Subtraction (x - mean)</option>
-                    <option value="subtract_median">Median Baseline Subtraction (x - median)</option>
-                    <option value="subtract_mode">Mode Baseline Subtraction (Most Frequent Value)</option>
-                    <option value="subtract_gaussian_peak">Histogram Gaussian Peak Baseline (x - mu_peak)</option>
-                    <option value="subtract_linear_baseline">Linear Baseline Detrend (Edge Ramp / OLS)</option>
-                    <option value="subtract_polynomial_baseline">Polynomial Baseline Fit (Peak-Excluded Poly)</option>
-                    <option value="subtract_rolling_baseline">Rolling Window Baseline Removal (Moving Median/Mean)</option>
-                    <option value="scale_min">Min Scaler (x / |min| or x - min)</option>
-                    <option value="scale_max">Max Scaler (x / max or x / |max|)</option>
-                    <option value="normalize_zscore">Z-Score Normalization</option>
-                    <option value="normalize_minmax">Min-Max Scaling</option>
-                    <option value="handle_missing">Missing Value Handler</option>
+                    <optgroup label="Length, Windowing &amp; Slicing">
+                        <option value="to_fixed_length">To Fixed Length N (Pad/Truncate)</option>
+                        <option value="first_n">Select First N Samples</option>
+                        <option value="last_n">Select Last N Samples</option>
+                        <option value="peak_asymmetric_window">Peak Window [Peak - M : Peak + K]</option>
+                        <option value="peak_window">Peak Symmetric Window</option>
+                        <option value="slice">Slice (Start, Stop, Stride)</option>
+                    </optgroup>
+                    <optgroup label="Alignment &amp; Orientation">
+                        <option value="align_starts">Align Signal Onsets</option>
+                        <option value="align_ends">Align Signal Offsets</option>
+                        <option value="reverse_signals">Reverse Filter (Invert Polarity / Time)</option>
+                        <option value="transpose">Transpose Matrix (Swap Rows &amp; Columns)</option>
+                    </optgroup>
+                    <optgroup label="Baseline Correction">
+                        <option value="subtract_first_n_median">First N Median Baseline (x - median(x[:N]))</option>
+                        <option value="subtract_first_n_mean">First N Mean Baseline (x - mean(x[:N]))</option>
+                        <option value="subtract_last_n_median">Last N Tail Baseline (x - median/mean(x[-N:]))</option>
+                        <option value="subtract_mean">Mean (DC Offset) Baseline Subtraction (x - mean)</option>
+                        <option value="subtract_median">Median Baseline Subtraction (x - median)</option>
+                        <option value="subtract_mode">Mode Baseline Subtraction (Most Frequent Value)</option>
+                        <option value="subtract_gaussian_peak">Histogram Gaussian Peak Baseline (x - mu_peak)</option>
+                        <option value="subtract_linear_baseline">Linear Baseline Detrend (Edge Ramp / OLS)</option>
+                        <option value="subtract_polynomial_baseline">Polynomial Baseline Fit (Peak-Excluded Poly)</option>
+                        <option value="subtract_rolling_baseline">Rolling Window Baseline Removal (Moving Median/Mean)</option>
+                    </optgroup>
+                    <optgroup label="Smoothing &amp; Denoising">
+                        <option value="savgol_filter">Savitzky-Golay Filter (Smooth / Denoise)</option>
+                        <option value="moving_average">Moving Average Filter (Smooth Mean)</option>
+                        <option value="moving_median">Moving Median Filter (Spike / Noise Removal)</option>
+                        <option value="gaussian_filter">Gaussian Filter (Smooth / Denoise)</option>
+                    </optgroup>
+                    <optgroup label="Normalization &amp; Scaling">
+                        <option value="normalize_zscore">Z-Score Normalization</option>
+                        <option value="normalize_minmax">Min-Max Scaling</option>
+                        <option value="normalize_l1">L1 Normalization (Unit L1 Norm)</option>
+                        <option value="normalize_l2">L2 Normalization (Unit L2 Norm)</option>
+                        <option value="scale_min">Min Scaler (x / |min| or x - min)</option>
+                        <option value="scale_max">Max Scaler (x / max or x / |max|)</option>
+                    </optgroup>
+                    <optgroup label="Data Cleaning">
+                        <option value="handle_missing">Missing Value Handler</option>
+                        <option value="round_precision">Precision / Rounding (Decimal Places)</option>
+                    </optgroup>
                 </select>
                 <button type="button" class="btn btn-secondary btn-sm" id="add-step-btn">
                     {{ icon('plus') }} <span>Add</span>
@@ -65,6 +85,33 @@
 
         <div id="pipeline-steps-list" class="stack-sm max-h-md scroll-y mb-4">
             <!-- Rendered pipeline steps -->
+        </div>
+
+        <!-- Saved Pipelines (Save / Load / Delete / JSON) -->
+        <div class="tile p-2 mb-4 stack-xs">
+            <div class="row-between">
+                <span class="text-xs font-medium text-secondary">Saved Pipelines</span>
+                <div class="row gap-1">
+                    <button type="button" class="btn btn-ghost btn-xs" id="export-pipeline-json-btn" title="Export current pipeline as JSON">JSON &darr;</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="import-pipeline-json-btn" title="Import pipeline from JSON file">JSON &uarr;</button>
+                    <input type="file" id="import-pipeline-file" accept=".json,application/json" style="display: none;">
+                </div>
+            </div>
+            <div class="row gap-1">
+                <input type="text" id="save-pipeline-name" class="form-control form-control-sm text-xs" placeholder="Pipeline preset name...">
+                <button type="button" class="btn btn-secondary btn-xs" id="save-pipeline-btn" title="Save current pipeline steps">
+                    {{ icon('save', 'icon-xs') }} <span>Save</span>
+                </button>
+            </div>
+            <div class="row gap-1">
+                <select id="saved-pipeline-select" class="form-control form-control-sm text-xs">
+                    <option value="">No saved pipelines</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-xs" id="load-pipeline-btn" disabled title="Load selected saved pipeline">Load</button>
+                <button type="button" class="btn btn-ghost btn-xs btn-icon text-danger" id="delete-pipeline-btn" disabled title="Delete selected saved pipeline" aria-label="Delete saved pipeline">
+                    {{ icon('trash', 'icon-xs') }}
+                </button>
+            </div>
         </div>
 
         <hr class="mb-4">
@@ -107,7 +154,7 @@
 <script>
     let pipelineSteps = [
         { name: "to_fixed_length", params: { target_length: 512, pad_mode: "constant", pad_value: 0.0, truncate_pos: "end" } },
-        { name: "normalize_zscore", params: { per_signal: true } }
+        { name: "normalize_zscore", params: { scope: "row", per_signal: true } }
     ];
 
     let comparisonChart = null;
@@ -118,6 +165,7 @@
             title: { text: null },
             xAxis: { title: { text: "Time Points" } },
             yAxis: { title: { text: "Normalized / Processed Amplitude" } },
+            tooltip: { shared: true },
             series: []
         });
     }
@@ -142,15 +190,221 @@
         subtract_linear_baseline: "Linear Baseline Detrend (Edge Ramp / OLS)",
         subtract_polynomial_baseline: "Polynomial Baseline Fit (Peak-Excluded)",
         subtract_rolling_baseline: "Rolling Window Baseline Removal",
+        savgol_filter: "Savitzky-Golay Filter (Smooth / Denoise)",
+        moving_average: "Moving Average Filter (Smooth Mean)",
+        moving_median: "Moving Median Filter (Spike / Noise Removal)",
+        gaussian_filter: "Gaussian Filter (Smooth / Denoise)",
         scale_min: "Min Scaler",
         scale_max: "Max Scaler",
         normalize_zscore: "Z-Score Normalization",
         normalize_minmax: "Min-Max Scaling",
-        handle_missing: "Missing Value Handler"
+        normalize_l1: "L1 Normalization (Unit L1 Norm)",
+        normalize_l2: "L2 Normalization (Unit L2 Norm)",
+        transpose: "Transpose Matrix (Swap Rows & Columns)",
+        handle_missing: "Missing Value Handler",
+        round_precision: "Precision / Rounding (Decimal Places)"
     };
+
+    function resolveStepScope(p) {
+        if (p && p.scope) return String(p.scope).toLowerCase();
+        if (p && p.axis !== undefined && p.axis !== null && String(p.axis).trim() !== "") {
+            const ax = String(p.axis).trim().toLowerCase();
+            if (ax === "0" || ax === "col" || ax === "column" || ax === "feature") return "column";
+            if (ax === "1" || ax === "row" || ax === "signal") return "row";
+            if (ax === "global" || ax === "all" || ax === "none") return "global";
+        }
+        return (p && p.per_signal === false) ? "global" : "row";
+    }
+
+    function updateStepScope(idx, scopeVal) {
+        if (!pipelineSteps[idx]) return;
+        if (!pipelineSteps[idx].params) pipelineSteps[idx].params = {};
+        pipelineSteps[idx].params.scope = scopeVal;
+        pipelineSteps[idx].params.per_signal = (scopeVal === "row");
+        renderPipelineList();
+    }
+
+    function renderScopeSelect(idx, scopeVal) {
+        return `
+            <div class="row">
+                <span class="text-xs text-muted">Scope:</span>
+                <select class="form-control form-control-sm text-xs" onchange="updateStepScope(${idx}, this.value)">
+                    <option value="row" ${scopeVal === "row" ? "selected" : ""}>Per-waveform / Row (axis=1)</option>
+                    <option value="column" ${scopeVal === "column" ? "selected" : ""}>Per-column / Feature (axis=0)</option>
+                    <option value="global" ${scopeVal === "global" ? "selected" : ""}>Global dataset</option>
+                </select>
+            </div>
+        `;
+    }
 
     function renderStepParams(step, idx) {
         const p = step.params || {};
+        if (step.name === "to_fixed_length" || step.name === "fixed_length") {
+            const targetLen = p.target_length ?? 512;
+            const padMode = p.pad_mode || "constant";
+            const padVal = p.pad_value ?? 0.0;
+            const truncPos = p.truncate_pos || "end";
+            const padValDisabled = padMode !== "constant" ? "disabled" : "";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Length N:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${targetLen}" min="1" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'target_length', parseIntInput(this.value, 1, 1))"
+                            onchange="updateStepParam(${idx}, 'target_length', parseIntInput(this.value, 512, 1))">
+                        <span class="text-xs text-muted">Truncate:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'truncate_pos', this.value)">
+                            <option value="end" ${truncPos === "end" ? "selected" : ""}>End (keep start)</option>
+                            <option value="start" ${truncPos === "start" ? "selected" : ""}>Start (keep end)</option>
+                            <option value="center" ${truncPos === "center" ? "selected" : ""}>Center</option>
+                        </select>
+                    </div>
+                    <div class="row">
+                        <span class="text-xs text-muted">Pad Mode:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'pad_mode', this.value)">
+                            <option value="constant" ${padMode === "constant" ? "selected" : ""}>Constant</option>
+                            <option value="edge" ${padMode === "edge" ? "selected" : ""}>Edge</option>
+                            <option value="reflect" ${padMode === "reflect" ? "selected" : ""}>Reflect</option>
+                        </select>
+                        <span class="text-xs text-muted">Pad Val:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${padVal}" step="0.1" ${padValDisabled}
+                            oninput="updateStepParamSilent(${idx}, 'pad_value', parseFloatInput(this.value, 0.0))"
+                            onchange="updateStepParam(${idx}, 'pad_value', parseFloatInput(this.value, 0.0))">
+                    </div>
+                </div>
+            `;
+        }
+        if (step.name === "first_n" || step.name === "last_n") {
+            const nVal = p.n ?? 256;
+            const lbl = step.name === "first_n" ? "First N:" : "Last N:";
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">${lbl}</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${nVal}" min="1" step="1"
+                        oninput="updateStepParamSilent(${idx}, 'n', parseIntInput(this.value, 1, 1))"
+                        onchange="updateStepParam(${idx}, 'n', parseIntInput(this.value, 256, 1))">
+                </div>
+            `;
+        }
+        if (step.name === "align_starts" || step.name === "align_ends") {
+            const ratio = p.threshold_ratio ?? 0.1;
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">Threshold Ratio:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${ratio}" min="0" max="1" step="0.05"
+                        oninput="updateStepParamSilent(${idx}, 'threshold_ratio', parseFloatInput(this.value, 0.1, 0, 1))"
+                        onchange="updateStepParam(${idx}, 'threshold_ratio', parseFloatInput(this.value, 0.1, 0, 1))">
+                </div>
+            `;
+        }
+        if (step.name === "peak_asymmetric_window") {
+            const leftM = p.left_m ?? 100;
+            const rightK = p.right_k ?? 200;
+            const mode = p.mode || "max_abs";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Left M:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${leftM}" min="0" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'left_m', parseIntInput(this.value, 0, 0))"
+                            onchange="updateStepParam(${idx}, 'left_m', parseIntInput(this.value, 100, 0))">
+                        <span class="text-xs text-muted">Right K:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${rightK}" min="0" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'right_k', parseIntInput(this.value, 0, 0))"
+                            onchange="updateStepParam(${idx}, 'right_k', parseIntInput(this.value, 200, 0))">
+                    </div>
+                    <div class="row">
+                        <span class="text-xs text-muted">Peak Mode:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                            <option value="max_abs" ${mode === "max_abs" ? "selected" : ""}>Max |x| (Absolute Peak)</option>
+                            <option value="max" ${mode === "max" ? "selected" : ""}>Max x (Positive Peak)</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+        }
+        if (step.name === "peak_window") {
+            const winSize = p.window_size ?? 256;
+            const mode = p.mode || "max_abs";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Window Size:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${winSize}" min="1" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'window_size', parseIntInput(this.value, 1, 1))"
+                            onchange="updateStepParam(${idx}, 'window_size', parseIntInput(this.value, 256, 1))">
+                        <span class="text-xs text-muted">Peak Mode:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                            <option value="max_abs" ${mode === "max_abs" ? "selected" : ""}>Max |x|</option>
+                            <option value="max" ${mode === "max" ? "selected" : ""}>Max x</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+        }
+        if (step.name === "slice") {
+            const startVal = p.start ?? 0;
+            const stopVal = (p.stop === null || p.stop === undefined) ? "" : p.stop;
+            const strideVal = p.stride ?? 1;
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">Start:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${startVal}" step="1"
+                        oninput="updateStepParamSilent(${idx}, 'start', parseIntInput(this.value, 0))"
+                        onchange="updateStepParam(${idx}, 'start', parseIntInput(this.value, 0))">
+                    <span class="text-xs text-muted">Stop:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${stopVal}" step="1" placeholder="End"
+                        oninput="updateStepParamSilent(${idx}, 'stop', parseNullableIntInput(this.value))"
+                        onchange="updateStepParam(${idx}, 'stop', parseNullableIntInput(this.value))">
+                    <span class="text-xs text-muted">Stride:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${strideVal}" min="1" step="1"
+                        oninput="updateStepParamSilent(${idx}, 'stride', parseIntInput(this.value, 1, 1))"
+                        onchange="updateStepParam(${idx}, 'stride', parseIntInput(this.value, 1, 1))">
+                </div>
+            `;
+        }
+        if (step.name === "handle_missing") {
+            const strategy = p.strategy || "interpolate";
+            const fillVal = p.fill_value ?? 0.0;
+            const fillDisabled = (strategy === "drop") ? "disabled" : "";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Strategy:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'strategy', this.value)">
+                            <option value="interpolate" ${strategy === "interpolate" ? "selected" : ""}>Linear Interpolate</option>
+                            <option value="fill_value" ${strategy === "fill_value" ? "selected" : ""}>Fill Constant Value</option>
+                            <option value="fill_mean" ${strategy === "fill_mean" ? "selected" : ""}>Fill Signal Mean</option>
+                            <option value="drop" ${strategy === "drop" ? "selected" : ""}>Drop Rows with Missing</option>
+                        </select>
+                        <span class="text-xs text-muted">Fill Val:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${fillVal}" step="0.1" ${fillDisabled}
+                            oninput="updateStepParamSilent(${idx}, 'fill_value', parseFloatInput(this.value, 0.0))"
+                            onchange="updateStepParam(${idx}, 'fill_value', parseFloatInput(this.value, 0.0))">
+                    </div>
+                </div>
+            `;
+        }
+        if (step.name === "round_precision" || step.name === "precision" || step.name === "round") {
+            const decimals = p.decimals ?? 4;
+            const mode = p.mode || "round";
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">${mode === "significant" ? "Sig Figs:" : "Decimals:"}</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${decimals}" min="${mode === "significant" ? 1 : -6}" max="10" step="1"
+                        oninput="updateStepParamSilent(${idx}, 'decimals', parseIntInput(this.value, 4, ${mode === "significant" ? 1 : -6}, 10))"
+                        onchange="updateStepParam(${idx}, 'decimals', parseIntInput(this.value, 4, ${mode === "significant" ? 1 : -6}, 10))">
+                    <span class="text-xs text-muted">Mode:</span>
+                    <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                        <option value="round" ${mode === "round" ? "selected" : ""}>Nearest (Round)</option>
+                        <option value="floor" ${mode === "floor" ? "selected" : ""}>Floor</option>
+                        <option value="ceil" ${mode === "ceil" ? "selected" : ""}>Ceil</option>
+                        <option value="trunc" ${mode === "trunc" ? "selected" : ""}>Truncate</option>
+                        <option value="significant" ${mode === "significant" ? "selected" : ""}>Significant Figures</option>
+                    </select>
+                </div>
+            `;
+        }
         if (step.name === "reverse_signals" || step.name === "reverse") {
             const mode = p.mode || "polarity";
             return `
@@ -164,9 +418,12 @@
                 </div>
             `;
         }
+        if (step.name === "transpose" || step.name === "transpose_signals") {
+            return `<div class="text-xs text-muted mt-1">Swaps rows and columns: (N, D) &rarr; (D, N)</div>`;
+        }
         if (step.name === "scale_min" || step.name === "min_scaler") {
             const mode = p.mode || "divide_abs_min";
-            const perSig = p.per_signal !== false;
+            const scopeVal = resolveStepScope(p);
             return `
                 <div class="stack-xs mt-1">
                     <div class="row">
@@ -177,19 +434,13 @@
                             <option value="subtract_min" ${mode === "subtract_min" ? "selected" : ""}>x - min(x) (shift min to 0)</option>
                         </select>
                     </div>
-                    <div class="row">
-                        <span class="text-xs text-muted">Scope:</span>
-                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'per_signal', this.value === 'true')">
-                            <option value="true" ${perSig ? "selected" : ""}>Per-waveform</option>
-                            <option value="false" ${!perSig ? "selected" : ""}>Global dataset</option>
-                        </select>
-                    </div>
+                    ${renderScopeSelect(idx, scopeVal)}
                 </div>
             `;
         }
         if (step.name === "scale_max" || step.name === "max_scaler") {
             const mode = p.mode || "divide_max";
-            const perSig = p.per_signal !== false;
+            const scopeVal = resolveStepScope(p);
             return `
                 <div class="stack-xs mt-1">
                     <div class="row">
@@ -199,17 +450,31 @@
                             <option value="divide_max_abs" ${mode === "divide_max_abs" ? "selected" : ""}>x / max(|x|) (MaxAbsScaler [-1, +1])</option>
                         </select>
                     </div>
-                    <div class="row">
-                        <span class="text-xs text-muted">Scope:</span>
-                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'per_signal', this.value === 'true')">
-                            <option value="true" ${perSig ? "selected" : ""}>Per-waveform</option>
-                            <option value="false" ${!perSig ? "selected" : ""}>Global dataset</option>
-                        </select>
-                    </div>
+                    ${renderScopeSelect(idx, scopeVal)}
                 </div>
             `;
         }
-        if (step.name === "subtract_median" || step.name === "subtract_mean" || step.name === "normalize_zscore") {
+        if (step.name === "normalize_zscore" || step.name === "zscore" || step.name === "normalize_l1" || step.name === "l1" || step.name === "normalize_l2" || step.name === "l2") {
+            const scopeVal = resolveStepScope(p);
+            return `<div class="stack-xs mt-1">${renderScopeSelect(idx, scopeVal)}</div>`;
+        }
+        if (step.name === "normalize_minmax" || step.name === "minmax") {
+            const minVal = p.min ?? 0.0;
+            const maxVal = p.max ?? 1.0;
+            const scopeVal = resolveStepScope(p);
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Min:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${minVal}" step="0.1" onchange="updateStepParam(${idx}, 'min', Number(this.value))">
+                        <span class="text-xs text-muted">Max:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${maxVal}" step="0.1" onchange="updateStepParam(${idx}, 'max', Number(this.value))">
+                    </div>
+                    ${renderScopeSelect(idx, scopeVal)}
+                </div>
+            `;
+        }
+        if (step.name === "subtract_median" || step.name === "subtract_mean") {
             const perSig = p.per_signal !== false;
             return `
                 <div class="row mt-1">
@@ -320,6 +585,99 @@
                 </div>
             `;
         }
+        if (step.name === "savgol_filter" || step.name === "savgol" || step.name === "savitzky_golay") {
+            const winLen = p.window_length ?? 11;
+            const polyOrder = p.polyorder ?? 3;
+            const deriv = p.deriv ?? 0;
+            const mode = p.mode || "interp";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Window:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${winLen}" min="3" step="2"
+                            oninput="updateStepParamSilent(${idx}, 'window_length', parseIntInput(this.value, 11, 3))"
+                            onchange="updateStepParam(${idx}, 'window_length', parseIntInput(this.value, 11, 3))"
+                            title="Odd window length (>= 3)">
+                        <span class="text-xs text-muted">Poly Order:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${polyOrder}" min="1" max="7" step="1"
+                            oninput="updateStepParamSilent(${idx}, 'polyorder', parseIntInput(this.value, 3, 1, 7))"
+                            onchange="updateStepParam(${idx}, 'polyorder', parseIntInput(this.value, 3, 1, 7))"
+                            title="Polynomial order (< window length)">
+                    </div>
+                    <div class="row">
+                        <span class="text-xs text-muted">Deriv:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'deriv', Number(this.value))">
+                            <option value="0" ${Number(deriv) === 0 ? "selected" : ""}>0 (Smooth)</option>
+                            <option value="1" ${Number(deriv) === 1 ? "selected" : ""}>1 (1st Derivative)</option>
+                            <option value="2" ${Number(deriv) === 2 ? "selected" : ""}>2 (2nd Derivative)</option>
+                        </select>
+                        <span class="text-xs text-muted">Edge:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                            <option value="interp" ${mode === "interp" ? "selected" : ""}>Interp</option>
+                            <option value="mirror" ${mode === "mirror" ? "selected" : ""}>Mirror</option>
+                            <option value="nearest" ${mode === "nearest" ? "selected" : ""}>Nearest</option>
+                            <option value="constant" ${mode === "constant" ? "selected" : ""}>Constant</option>
+                            <option value="wrap" ${mode === "wrap" ? "selected" : ""}>Wrap</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+        }
+        if (step.name === "moving_average" || step.name === "moving_mean" || step.name === "moving_avg" || step.name === "moving_median" || step.name === "median_filter") {
+            const isMedian = step.name === "moving_median" || step.name === "median_filter";
+            const winSize = p.window_size ?? 11;
+            const mode = p.mode || "nearest";
+            const minWin = isMedian ? 3 : 1;
+            const stepWin = isMedian ? 2 : 1;
+            return `
+                <div class="row mt-1">
+                    <span class="text-xs text-muted">Window:</span>
+                    <input type="number" class="form-control form-control-sm mono text-xs" value="${winSize}" min="${minWin}" step="${stepWin}"
+                        oninput="updateStepParamSilent(${idx}, 'window_size', parseIntInput(this.value, 11, ${minWin}))"
+                        onchange="updateStepParam(${idx}, 'window_size', parseIntInput(this.value, 11, ${minWin}))"
+                        title="${isMedian ? "Odd window size (>= 3)" : "Window size (>= 1)"}">
+                    <span class="text-xs text-muted">Edge:</span>
+                    <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                        <option value="nearest" ${mode === "nearest" ? "selected" : ""}>Nearest</option>
+                        <option value="reflect" ${mode === "reflect" ? "selected" : ""}>Reflect</option>
+                        <option value="mirror" ${mode === "mirror" ? "selected" : ""}>Mirror</option>
+                        <option value="constant" ${mode === "constant" ? "selected" : ""}>Constant</option>
+                        <option value="wrap" ${mode === "wrap" ? "selected" : ""}>Wrap</option>
+                    </select>
+                </div>
+            `;
+        }
+        if (step.name === "gaussian_filter" || step.name === "gaussian_smooth") {
+            const sigma = p.sigma ?? 2.0;
+            const truncate = p.truncate ?? 4.0;
+            const mode = p.mode || "nearest";
+            return `
+                <div class="stack-xs mt-1">
+                    <div class="row">
+                        <span class="text-xs text-muted">Sigma:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${sigma}" min="0.1" step="0.5"
+                            oninput="updateStepParamSilent(${idx}, 'sigma', parseFloatInput(this.value, 2.0, 0.1))"
+                            onchange="updateStepParam(${idx}, 'sigma', parseFloatInput(this.value, 2.0, 0.1))"
+                            title="Gaussian kernel standard deviation">
+                        <span class="text-xs text-muted">Truncate:</span>
+                        <input type="number" class="form-control form-control-sm mono text-xs" value="${truncate}" min="1.0" step="0.5"
+                            oninput="updateStepParamSilent(${idx}, 'truncate', parseFloatInput(this.value, 4.0, 1.0))"
+                            onchange="updateStepParam(${idx}, 'truncate', parseFloatInput(this.value, 4.0, 1.0))"
+                            title="Truncate filter at this many standard deviations">
+                    </div>
+                    <div class="row">
+                        <span class="text-xs text-muted">Edge:</span>
+                        <select class="form-control form-control-sm text-xs" onchange="updateStepParam(${idx}, 'mode', this.value)">
+                            <option value="nearest" ${mode === "nearest" ? "selected" : ""}>Nearest</option>
+                            <option value="reflect" ${mode === "reflect" ? "selected" : ""}>Reflect</option>
+                            <option value="mirror" ${mode === "mirror" ? "selected" : ""}>Mirror</option>
+                            <option value="constant" ${mode === "constant" ? "selected" : ""}>Constant</option>
+                            <option value="wrap" ${mode === "wrap" ? "selected" : ""}>Wrap</option>
+                        </select>
+                    </div>
+                </div>
+            `;
+        }
         if (step.name === "subtract_mode") {
             const perSig = p.per_signal !== false;
             const bins = p.bins ?? 100;
@@ -362,22 +720,128 @@
         return `<div class="mono text-micro text-muted break-all">${JSON.stringify(p)}</div>`;
     }
 
+    function parseIntInput(raw, fallback, minVal, maxVal) {
+        if (raw === null || raw === undefined || String(raw).trim() === "") return fallback;
+        const n = parseInt(raw, 10);
+        if (!Number.isFinite(n)) return fallback;
+        let v = n;
+        if (minVal !== undefined && v < minVal) v = minVal;
+        if (maxVal !== undefined && v > maxVal) v = maxVal;
+        return v;
+    }
+
+    function parseNullableIntInput(raw) {
+        if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+        const n = parseInt(raw, 10);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function parseFloatInput(raw, fallback, minVal, maxVal) {
+        if (raw === null || raw === undefined || String(raw).trim() === "") return fallback;
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return fallback;
+        let v = n;
+        if (minVal !== undefined && v < minVal) v = minVal;
+        if (maxVal !== undefined && v > maxVal) v = maxVal;
+        return v;
+    }
+
+    function updateStepParamSilent(idx, key, val) {
+        if (!pipelineSteps[idx]) return;
+        if (typeof val === "number" && !Number.isFinite(val)) return;
+        if (!pipelineSteps[idx].params) pipelineSteps[idx].params = {};
+        pipelineSteps[idx].params[key] = val;
+    }
+
     function updateStepParam(idx, key, val) {
         if (!pipelineSteps[idx]) return;
+        if (typeof val === "number" && !Number.isFinite(val)) return;
         if (!pipelineSteps[idx].params) pipelineSteps[idx].params = {};
         pipelineSteps[idx].params[key] = val;
         renderPipelineList();
     }
 
+    let draggedStepIdx = null;
+
+    function moveStep(idx, delta) {
+        const target = idx + delta;
+        if (idx < 0 || idx >= pipelineSteps.length || target < 0 || target >= pipelineSteps.length) return;
+        const tmp = pipelineSteps[idx];
+        pipelineSteps[idx] = pipelineSteps[target];
+        pipelineSteps[target] = tmp;
+        renderPipelineList();
+    }
+
+    function reorderStep(fromIdx, toIdx) {
+        if (fromIdx === null || fromIdx === undefined || toIdx === null || toIdx === undefined) return;
+        if (fromIdx === toIdx || fromIdx < 0 || fromIdx >= pipelineSteps.length || toIdx < 0 || toIdx >= pipelineSteps.length) return;
+        const [moved] = pipelineSteps.splice(fromIdx, 1);
+        pipelineSteps.splice(toIdx, 0, moved);
+        renderPipelineList();
+    }
+
+    function onStepDragStart(e, idx) {
+        if (e.target && typeof e.target.closest === "function" && e.target.closest("input, select, textarea, button")) {
+            e.preventDefault();
+            return;
+        }
+        draggedStepIdx = idx;
+        if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", String(idx));
+        }
+        if (e.currentTarget) e.currentTarget.style.opacity = "0.55";
+    }
+
+    function onStepDragOver(e) {
+        if (draggedStepIdx === null) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        if (e.currentTarget) e.currentTarget.style.outline = "1px dashed var(--accent)";
+    }
+
+    function onStepDragLeave(e) {
+        if (e.currentTarget) e.currentTarget.style.outline = "";
+    }
+
+    function onStepDrop(e, targetIdx) {
+        e.preventDefault();
+        if (e.currentTarget) e.currentTarget.style.outline = "";
+        const fromIdx = draggedStepIdx;
+        draggedStepIdx = null;
+        reorderStep(fromIdx, targetIdx);
+    }
+
+    function onStepDragEnd(e) {
+        draggedStepIdx = null;
+        if (e.currentTarget) {
+            e.currentTarget.style.opacity = "";
+            e.currentTarget.style.outline = "";
+        }
+    }
+
     function renderPipelineList() {
         const container = document.getElementById("pipeline-steps-list");
+        const total = pipelineSteps.length;
         container.innerHTML = pipelineSteps.map((step, idx) => `
-            <div class="tile p-2 text-sm">
+            <div class="tile p-2 text-sm" draggable="true"
+                ondragstart="onStepDragStart(event, ${idx})"
+                ondragover="onStepDragOver(event)"
+                ondragleave="onStepDragLeave(event)"
+                ondrop="onStepDrop(event, ${idx})"
+                ondragend="onStepDragEnd(event)">
                 <div class="row-between mb-1">
-                    <strong>${idx + 1}. ${STEP_LABELS[step.name] || step.name.toUpperCase()}</strong>
-                    <button type="button" class="btn btn-ghost btn-xs btn-icon text-danger" onclick="removeStep(${idx})" aria-label="Remove step">
-                        ${SignalML.icon('trash', 'icon-xs')}
-                    </button>
+                    <div class="row gap-1 align-items-center" style="cursor: grab;" title="Drag to reorder">
+                        <span class="text-muted mono text-xs" aria-hidden="true">&#8942;&#8942;</span>
+                        <strong>${idx + 1}. ${STEP_LABELS[step.name] || step.name.toUpperCase()}</strong>
+                    </div>
+                    <div class="row gap-1 align-items-center">
+                        <button type="button" class="btn btn-ghost btn-xs btn-icon" onclick="moveStep(${idx}, -1)" ${idx === 0 ? "disabled" : ""} title="Move step up" aria-label="Move step up">&uarr;</button>
+                        <button type="button" class="btn btn-ghost btn-xs btn-icon" onclick="moveStep(${idx}, 1)" ${idx === total - 1 ? "disabled" : ""} title="Move step down" aria-label="Move step down">&darr;</button>
+                        <button type="button" class="btn btn-ghost btn-xs btn-icon text-danger" onclick="removeStep(${idx})" title="Remove step" aria-label="Remove step">
+                            ${SignalML.icon('trash', 'icon-xs')}
+                        </button>
+                    </div>
                 </div>
                 ${renderStepParams(step, idx)}
             </div>
@@ -408,11 +872,19 @@
         else if (type === "subtract_linear_baseline") defaultParams = { mode: "edge", n_edge: 50, stat: "median" };
         else if (type === "subtract_polynomial_baseline") defaultParams = { degree: 2, exclude_peak_sigma: 2.0 };
         else if (type === "subtract_rolling_baseline") defaultParams = { window_size: 101, method: "median" };
-        else if (type === "scale_min") defaultParams = { mode: "divide_abs_min", per_signal: true };
-        else if (type === "scale_max") defaultParams = { mode: "divide_max", per_signal: true };
-        else if (type === "normalize_zscore") defaultParams = { per_signal: true };
-        else if (type === "normalize_minmax") defaultParams = { min: 0.0, max: 1.0, per_signal: true };
+        else if (type === "savgol_filter") defaultParams = { window_length: 11, polyorder: 3, deriv: 0, mode: "interp" };
+        else if (type === "moving_average") defaultParams = { window_size: 11, mode: "nearest" };
+        else if (type === "moving_median") defaultParams = { window_size: 11, mode: "nearest" };
+        else if (type === "gaussian_filter") defaultParams = { sigma: 2.0, truncate: 4.0, mode: "nearest" };
+        else if (type === "scale_min") defaultParams = { mode: "divide_abs_min", scope: "row", per_signal: true };
+        else if (type === "scale_max") defaultParams = { mode: "divide_max", scope: "row", per_signal: true };
+        else if (type === "normalize_zscore") defaultParams = { scope: "row", per_signal: true };
+        else if (type === "normalize_minmax") defaultParams = { min: 0.0, max: 1.0, scope: "row", per_signal: true };
+        else if (type === "normalize_l1") defaultParams = { scope: "row", per_signal: true };
+        else if (type === "normalize_l2") defaultParams = { scope: "row", per_signal: true };
+        else if (type === "transpose") defaultParams = {};
         else if (type === "handle_missing") defaultParams = { strategy: "interpolate", fill_value: 0.0 };
+        else if (type === "round_precision") defaultParams = { decimals: 4, mode: "round" };
         else if (type === "align_starts" || type === "align_ends") defaultParams = { threshold_ratio: 0.1 };
 
         pipelineSteps.push({ name: type, params: defaultParams });
@@ -445,7 +917,11 @@
                 comparisonChart.addSeries({ name: `Processed (len ${r.processed.length})`, data: r.processed.y, color: p.accent, lineWidth: 2 }, false);
                 comparisonChart.redraw();
             }
-            SignalML.toast("Pipeline preview updated", "success");
+            if (Array.isArray(data.original_shape) && Array.isArray(data.processed_shape) && data.original_shape[0] !== data.processed_shape[0]) {
+                SignalML.toast(`Pipeline preview updated (${data.original_shape[0]} x ${data.original_shape[1]} -> ${data.processed_shape[0]} x ${data.processed_shape[1]})`, "success");
+            } else {
+                SignalML.toast("Pipeline preview updated", "success");
+            }
         } catch (e) {
             SignalML.toast(`Error: ${e.message}`, "error");
         }
@@ -581,6 +1057,166 @@
         }
     }
 
+    let savedPipelinesCache = [];
+
+    async function loadSavedPipelines(selectId = null) {
+        const sel = document.getElementById("saved-pipeline-select");
+        const loadBtn = document.getElementById("load-pipeline-btn");
+        const delBtn = document.getElementById("delete-pipeline-btn");
+        if (!sel) return;
+
+        try {
+            const res = await fetch(`/api/signals/pipelines/${encodeURIComponent(SignalML.currentProjectId)}`);
+            if (!res.ok) return;
+            const list = await SignalML.safeJson(res);
+            savedPipelinesCache = Array.isArray(list) ? list : [];
+
+            if (savedPipelinesCache.length === 0) {
+                sel.innerHTML = `<option value="">No saved pipelines</option>`;
+                if (loadBtn) loadBtn.disabled = true;
+                if (delBtn) delBtn.disabled = true;
+                return;
+            }
+
+            sel.innerHTML = savedPipelinesCache
+                .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${p.step_count} steps)</option>`)
+                .join("");
+            if (selectId && savedPipelinesCache.some((p) => p.id === selectId)) {
+                sel.value = selectId;
+            }
+            if (loadBtn) loadBtn.disabled = false;
+            if (delBtn) delBtn.disabled = false;
+        } catch (e) {
+            console.error("Failed to load saved pipelines:", e);
+        }
+    }
+
+    async function saveCurrentPipeline() {
+        const nameInput = document.getElementById("save-pipeline-name");
+        const name = (nameInput ? nameInput.value : "").trim();
+        if (!name) {
+            SignalML.toast("Please enter a name for the pipeline", "warning");
+            if (nameInput) nameInput.focus();
+            return;
+        }
+        try {
+            const res = await fetch("/api/signals/pipelines", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    project_id: SignalML.currentProjectId,
+                    name,
+                    steps: pipelineSteps
+                })
+            });
+            const data = await SignalML.safeJson(res);
+            if (!res.ok) {
+                SignalML.toast(`Save pipeline failed: ${data.detail || res.statusText}`, "error");
+                return;
+            }
+            SignalML.toast(`Saved pipeline '${data.name}' (${data.step_count} steps)`, "success");
+            await loadSavedPipelines(data.id);
+        } catch (e) {
+            SignalML.toast(`Error saving pipeline: ${e.message}`, "error");
+        }
+    }
+
+    function loadSelectedPipeline() {
+        const sel = document.getElementById("saved-pipeline-select");
+        if (!sel || !sel.value) return;
+        const found = savedPipelinesCache.find((p) => p.id === sel.value);
+        if (!found) return;
+        pipelineSteps = JSON.parse(JSON.stringify(found.steps || []));
+        const nameInput = document.getElementById("save-pipeline-name");
+        if (nameInput) nameInput.value = found.name || "";
+        renderPipelineList();
+        previewPipeline();
+        SignalML.toast(`Loaded pipeline '${found.name}' (${pipelineSteps.length} steps)`, "success");
+    }
+
+    async function deleteSelectedPipeline() {
+        const sel = document.getElementById("saved-pipeline-select");
+        if (!sel || !sel.value) return;
+        const found = savedPipelinesCache.find((p) => p.id === sel.value);
+        try {
+            const res = await fetch(`/api/signals/pipelines/${encodeURIComponent(sel.value)}`, {
+                method: "DELETE"
+            });
+            if (!res.ok) {
+                const err = await SignalML.safeJson(res);
+                SignalML.toast(`Delete failed: ${err.detail || res.statusText}`, "error");
+                return;
+            }
+            SignalML.toast(`Deleted pipeline '${found ? found.name : ""}'`, "success");
+            await loadSavedPipelines();
+        } catch (e) {
+            SignalML.toast(`Delete error: ${e.message}`, "error");
+        }
+    }
+
+    function exportPipelineJson() {
+        const nameInput = document.getElementById("save-pipeline-name");
+        const baseName = ((nameInput ? nameInput.value : "").trim() || "signal_pipeline")
+            .toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
+        const payload = {
+            name: (nameInput ? nameInput.value : "").trim() || "Signal Processing Pipeline",
+            steps: pipelineSteps
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${baseName}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        SignalML.toast("Pipeline JSON exported", "success");
+    }
+
+    function importPipelineJsonFile(file) {
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            try {
+                const parsed = JSON.parse(String(reader.result || ""));
+                const steps = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.steps) ? parsed.steps : null);
+                if (!steps) {
+                    SignalML.toast("Invalid pipeline JSON format (expected { steps: [...] } or [...])", "error");
+                    return;
+                }
+                pipelineSteps = steps.map((s) => ({
+                    name: String(s.name || ""),
+                    params: (s.params && typeof s.params === "object") ? s.params : {}
+                })).filter((s) => s.name);
+                if (parsed && typeof parsed.name === "string" && parsed.name.trim()) {
+                    const nameInput = document.getElementById("save-pipeline-name");
+                    if (nameInput) nameInput.value = parsed.name.trim();
+                }
+                renderPipelineList();
+                previewPipeline();
+                SignalML.toast(`Imported ${pipelineSteps.length} pipeline step(s)`, "success");
+            } catch (e) {
+                SignalML.toast(`Failed to parse JSON: ${e.message}`, "error");
+            }
+        };
+        reader.readAsText(file);
+    }
+
+    document.getElementById("save-pipeline-btn").onclick = saveCurrentPipeline;
+    document.getElementById("load-pipeline-btn").onclick = loadSelectedPipeline;
+    document.getElementById("delete-pipeline-btn").onclick = deleteSelectedPipeline;
+    document.getElementById("export-pipeline-json-btn").onclick = exportPipelineJson;
+    document.getElementById("import-pipeline-json-btn").onclick = () => {
+        const fi = document.getElementById("import-pipeline-file");
+        if (fi) { fi.value = ""; fi.click(); }
+    };
+    document.getElementById("import-pipeline-file").onchange = (e) => {
+        if (e.target && e.target.files && e.target.files[0]) {
+            importPipelineJsonFile(e.target.files[0]);
+        }
+    };
+
     document.getElementById("proc-dataset-select").onchange = (e) => {
         previewPipeline();
         updateExportExtraColumns(e.target.value);
@@ -590,6 +1226,7 @@
         initChart();
         renderPipelineList();
         loadDatasets();
+        loadSavedPipelines();
     });
 </script>
 {% endblock %}

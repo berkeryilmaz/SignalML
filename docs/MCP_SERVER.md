@@ -88,19 +88,20 @@ Connect any Streamable HTTP MCP client to:
   - `get_system_health`, `list_projects`, `create_project`, `get_project`, `update_project`, `duplicate_project`, `delete_project`
   - `list_exports`, `get_model_export_info`, `delete_export_file`
 - **Data Manager**
-  - `scan_data_mount`, `analyze_raw_file`, `preview_raw_file`, `register_dataset`, `list_datasets`, `get_dataset_preview`, `get_dataset_io_schema`, `get_dataset_sample_ids`, `get_dataset_extra_columns`, `update_dataset`, `split_dataset_columns`, `delete_dataset_column_split`, `update_dataset_extra_column_role`, `export_dataset_csv`, `delete_dataset`
+  - `scan_data_mount`, `analyze_raw_file`, `preview_raw_file`, `register_dataset`, `list_datasets`, `get_dataset_preview`, `get_dataset_io_schema`, `get_dataset_sample_ids`, `get_dataset_extra_columns`, `update_dataset`, `split_dataset`, `split_dataset_columns`, `delete_dataset_column_split`, `update_dataset_extra_column_role`, `export_dataset_csv`, `delete_dataset`
 - **Signal Processing**
   - `list_signal_pipeline_operations`, `get_signal_waveforms`, `preview_signal_pipeline`, `apply_signal_pipeline`, `analyze_group_waveforms`, `export_signal_dataset`
 - **Neural Network Builder & IDEC**
   - `validate_model_graph`, `build_model`, `list_models`, `get_model`, `update_model`, `freeze_model_layers`, `import_model_from_file`, `export_model_python`, `delete_model`
   - `get_custom_layer_template`, `list_custom_layers`, `create_custom_layer`, `update_custom_layer`, `delete_custom_layer`
   - `get_idec_probabilities`, `export_idec_probabilities_csv`
+  - *NNBuilder Graph Compatibility*: `build_model`, `update_model`, `get_model`, and `import_model_from_file` automatically normalize model graphs (including minimal graphs with unprefixed layer types, string IDs, `edges`/`connections` dict links, colliding merge target slots, or omitted `pos`/`inputs`/`outputs`) into canonical LiteGraph JSON with wired `inputs[].link` and `outputs[].links` references, positive integer IDs, `last_node_id`/`last_link_id`, and topological DAG coordinates so models open fully connected in NNBuilder.
 - **Training & Prediction**
   - `start_training`, `get_training_status`, `cancel_training`, `get_training_history`, `delete_training_run`, `run_batch_predictions`
 - **Feature Extraction**
   - `get_model_layers`, `extract_features`, `list_features`, `rename_feature_set`, `save_features_as_dataset`, `export_features_csv`, `delete_feature_set`
 - **Clustering & Cluster Analysis / Pivot**
-  - `run_clustering`, `reproject_clustering`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_clustering_csv`, `delete_clustering`
+  - `run_clustering`, `run_subclustering`, `get_clustering_tree`, `merge_subclusters`, `reproject_clustering`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_clustering_csv`, `delete_clustering`
   - `list_analysis_clusterings`, `get_clustering_analysis_schema`, `get_clustering_analysis_rows`, `compute_clustering_pivot`
 - **Visual Workflow Engine**
   - `get_workflow_node_catalog`, `validate_workflow_graph`, `save_workflow`, `execute_workflow`, `list_workflows`, `get_workflow`, `delete_workflow`

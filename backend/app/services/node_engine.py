@@ -36,6 +36,53 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
             "label_col": {"type": "string", "default": ""}
         }
     },
+    "train_test_split": {
+        "display_name": "Train / Test Split",
+        "category": "Data & I/O",
+        "description": "Splits signals and optional labels into Train and Test branches with configurable ratio and random seed",
+        "inputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "outputs": [
+            {"name": "train_signals", "type": PortType.SIGNAL},
+            {"name": "train_labels", "type": PortType.LABEL_ARRAY},
+            {"name": "test_signals", "type": PortType.SIGNAL},
+            {"name": "test_labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "parameters": {
+            "test_size": {"type": "float", "default": 0.2, "min": 0.05, "max": 0.8},
+            "random_state": {"type": "int", "default": 42, "min": 0},
+            "shuffle": {"type": "boolean", "default": True},
+            "stratify": {"type": "boolean", "default": False}
+        }
+    },
+    "balance_classes": {
+        "display_name": "Balance Classes",
+        "category": "Data & I/O",
+        "description": "Balances signal class/group distribution (undersample, oversample, hybrid, signal_jitter, or SMOTE) using labels or dataset extra columns",
+        "inputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "outputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "parameters": {
+            "balance_columns": {"type": "string", "default": ""},
+            "strategy": {
+                "type": "select",
+                "options": ["undersample", "oversample", "hybrid", "signal_jitter", "smote"],
+                "default": "undersample"
+            },
+            "target_count": {"type": "int", "default": 0, "min": 0},
+            "random_state": {"type": "int", "default": 42, "min": 0},
+            "noise_std": {"type": "float", "default": 0.01, "min": 0.0, "max": 1.0},
+            "k_neighbors": {"type": "int", "default": 5, "min": 1, "max": 50},
+            "shuffle": {"type": "boolean", "default": True}
+        }
+    },
     # Signal Preprocessing
     "signal_truncate": {
         "display_name": "Signal Truncate",
@@ -96,6 +143,8 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
                 "options": [
                     "zscore",
                     "minmax",
+                    "l1",
+                    "l2",
                     "mean",
                     "median",
                     "first_n_median",
@@ -111,7 +160,167 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
                 ],
                 "default": "zscore"
             },
-            "per_signal": {"type": "boolean", "default": True}
+            "per_signal": {"type": "boolean", "default": True},
+            "scope": {"type": "select", "options": ["row", "column", "global"], "default": "row"}
+        }
+    },
+    "normalize_l1": {
+        "display_name": "L1 Normalization",
+        "category": "Signal Preprocessing",
+        "description": "Applies L1 normalization (unit Manhattan norm) along row, column, or global scope",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "scope": {"type": "select", "options": ["row", "column", "global"], "default": "row"}
+        }
+    },
+    "normalize_l2": {
+        "display_name": "L2 Normalization",
+        "category": "Signal Preprocessing",
+        "description": "Applies L2 normalization (unit Euclidean norm) along row, column, or global scope",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "scope": {"type": "select", "options": ["row", "column", "global"], "default": "row"}
+        }
+    },
+    "transpose": {
+        "display_name": "Transpose Matrix",
+        "category": "Signal Preprocessing",
+        "description": "Swaps rows and columns: (N, D) -> (D, N)",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {}
+    },
+    "first_n": {
+        "display_name": "Select First N Samples",
+        "category": "Signal Preprocessing",
+        "description": "Selects the first N points from each signal",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "n": {"type": "int", "default": 256, "min": 1}
+        }
+    },
+    "last_n": {
+        "display_name": "Select Last N Samples",
+        "category": "Signal Preprocessing",
+        "description": "Selects the last N points from each signal",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "n": {"type": "int", "default": 256, "min": 1}
+        }
+    },
+    "slice": {
+        "display_name": "Slice Signals",
+        "category": "Signal Preprocessing",
+        "description": "Slices signals using start, optional stop, and stride",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "start": {"type": "int", "default": 0},
+            "stop": {"type": "string", "default": ""},
+            "stride": {"type": "int", "default": 1, "min": 1}
+        }
+    },
+    "align_starts": {
+        "display_name": "Align Signal Onsets",
+        "category": "Signal Preprocessing",
+        "description": "Shifts each signal so first sample exceeding threshold_ratio * max|x| aligns to index 0",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "threshold_ratio": {"type": "float", "default": 0.1, "min": 0.0, "max": 1.0}
+        }
+    },
+    "align_ends": {
+        "display_name": "Align Signal Offsets",
+        "category": "Signal Preprocessing",
+        "description": "Shifts each signal so last sample exceeding threshold_ratio * max|x| aligns to the end",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "threshold_ratio": {"type": "float", "default": 0.1, "min": 0.0, "max": 1.0}
+        }
+    },
+    "savgol_filter": {
+        "display_name": "Savitzky-Golay Filter",
+        "category": "Signal Preprocessing",
+        "description": "Applies 1D Savitzky-Golay polynomial smoothing or derivative filter",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "window_length": {"type": "int", "default": 11, "min": 3},
+            "polyorder": {"type": "int", "default": 3, "min": 1, "max": 7},
+            "deriv": {"type": "int", "default": 0, "min": 0, "max": 2},
+            "mode": {"type": "select", "options": ["interp", "mirror", "nearest", "constant", "wrap"], "default": "interp"}
+        }
+    },
+    "moving_average": {
+        "display_name": "Moving Average Filter",
+        "category": "Signal Preprocessing",
+        "description": "Applies 1D moving average (boxcar mean) smoothing filter",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "window_size": {"type": "int", "default": 11, "min": 1},
+            "mode": {"type": "select", "options": ["nearest", "reflect", "mirror", "constant", "wrap"], "default": "nearest"}
+        }
+    },
+    "moving_median": {
+        "display_name": "Moving Median Filter",
+        "category": "Signal Preprocessing",
+        "description": "Applies 1D moving median filter (robust to spikes and impulse noise)",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "window_size": {"type": "int", "default": 11, "min": 3},
+            "mode": {"type": "select", "options": ["nearest", "reflect", "mirror", "constant", "wrap"], "default": "nearest"}
+        }
+    },
+    "gaussian_filter": {
+        "display_name": "Gaussian Filter",
+        "category": "Signal Preprocessing",
+        "description": "Applies 1D Gaussian smoothing filter",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "sigma": {"type": "float", "default": 2.0, "min": 0.1},
+            "truncate": {"type": "float", "default": 4.0, "min": 1.0},
+            "mode": {"type": "select", "options": ["nearest", "reflect", "mirror", "constant", "wrap"], "default": "nearest"}
+        }
+    },
+    "round_precision": {
+        "display_name": "Precision / Rounding",
+        "category": "Signal Preprocessing",
+        "description": "Rounds or quantizes signal values to specified decimal places or significant figures",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "decimals": {"type": "int", "default": 4, "min": -6, "max": 10},
+            "mode": {"type": "select", "options": ["round", "floor", "ceil", "trunc", "significant"], "default": "round"}
+        }
+    },
+    "handle_missing": {
+        "display_name": "Missing Value Handler",
+        "category": "Signal Preprocessing",
+        "description": "Handles NaN/Inf values via interpolation, fill value, mean, or row drop",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "strategy": {"type": "select", "options": ["interpolate", "fill_value", "fill_mean", "drop"], "default": "interpolate"},
+            "fill_value": {"type": "float", "default": 0.0}
+        }
+    },
+    "saved_pipeline": {
+        "display_name": "Load Processing Pipeline",
+        "category": "Signal Preprocessing",
+        "description": "Loads and applies a saved Signal Processing & Preprocessing Pipeline preset",
+        "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
+        "parameters": {
+            "pipeline_id": {"type": "string", "default": "", "description": "Saved signal preprocessing pipeline"}
         }
     },
     "reverse_signals": {
@@ -293,6 +502,10 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
             "batch_size": {"type": "int", "default": 32, "min": 1},
             "learning_rate": {"type": "float", "default": 0.001, "min": 1e-6},
             "validation_split": {"type": "float", "default": 0.2, "min": 0.0, "max": 0.5},
+            "test_split": {"type": "float", "default": 0.0, "min": 0.0, "max": 0.5},
+            "random_state": {"type": "int", "default": 42, "min": 0},
+            "shuffle": {"type": "boolean", "default": True},
+            "stratify": {"type": "boolean", "default": False},
             "latent_dim": {"type": "int", "default": 16, "min": 2},
             "optimizer": {"type": "select", "options": ["adam", "adamw", "sgd", "rmsprop"], "default": "adam"}
         }

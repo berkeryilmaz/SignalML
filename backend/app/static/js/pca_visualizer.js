@@ -24,6 +24,7 @@ class PCAVisualizer {
 
         this.hiddenSeriesKeys = new Set();
         this.legendHitboxes3d = [];
+        this.clusterLabelMap = {};
 
         this.init();
 
@@ -140,6 +141,9 @@ class PCAVisualizer {
             data.reduction_method || (data.params && data.params.reduction_method) || "pca"
         ).trim().toLowerCase();
         this.reductionInfo = data.reduction_info || {};
+        this.clusterLabelMap = (data && data.cluster_label_map && typeof data.cluster_label_map === "object")
+            ? data.cluster_label_map
+            : {};
         if (!options || !options.preserveVisibility) {
             this.hiddenSeriesKeys.clear();
         }
@@ -202,6 +206,27 @@ class PCAVisualizer {
         return seriesColors[Math.abs(clusterId) % seriesColors.length];
     }
 
+    getClusterDisplayName(clusterId, style = "full") {
+        const cid = Number(clusterId);
+        const mapped = this.clusterLabelMap && Object.prototype.hasOwnProperty.call(this.clusterLabelMap, String(cid))
+            ? String(this.clusterLabelMap[String(cid)])
+            : null;
+        if (mapped) {
+            const lower = mapped.toLowerCase();
+            if (lower === "noise") {
+                return style === "short" ? "Noise" : "Noise (Outliers)";
+            }
+            if (lower.endsWith(".noise")) {
+                return style === "short" ? mapped : `Cluster ${mapped}`;
+            }
+            return `Cluster ${mapped}`;
+        }
+        if (cid === -1) {
+            return style === "short" ? "Noise" : "Noise (Outliers)";
+        }
+        return `Cluster ${cid}`;
+    }
+
     render2D() {
         if (!this.points || this.points.length === 0) return;
 
@@ -225,14 +250,16 @@ class PCAVisualizer {
                 y: Number(pt.y_2d !== undefined ? pt.y_2d : pt.y) || 0,
                 sample_id: pt.sample_id,
                 input_id: pt.input_id,
-                cluster: pt.cluster
+                cluster: pt.cluster,
+                cluster_path: pt.cluster_path,
+                parent_cluster: pt.parent_cluster
             });
         }
 
         const seriesList = Object.keys(clustersMap).sort((a, b) => Number(a) - Number(b)).map(cid => {
             const clusterNum = Number(cid);
             const seriesKey = `cluster:${clusterNum}`;
-            const name = clusterNum === -1 ? "Noise (Outliers)" : `Cluster ${clusterNum}`;
+            const name = this.getClusterDisplayName(clusterNum, "full");
             return {
                 name: `${name} (${clustersMap[cid].length})`,
                 color: this.getClusterColor(clusterNum),
@@ -269,7 +296,13 @@ class PCAVisualizer {
                     let s = `<b>${idLabel}</b><br/>`;
                     const clusterVal = this.point.cluster !== undefined ? this.point.cluster : this.series.userOptions.clusterId;
                     if (clusterVal !== undefined) {
-                        s += `Cluster: ${clusterVal === -1 ? 'Noise' : clusterVal}<br/>`;
+                        const cLabel = this.point.cluster_path
+                            ? `Cluster ${this.point.cluster_path}`
+                            : self.getClusterDisplayName(clusterVal, "short");
+                        s += `${cLabel}<br/>`;
+                    }
+                    if (this.point.parent_cluster !== undefined && this.point.parent_cluster !== null && this.point.parent_cluster !== "") {
+                        s += `Parent: Cluster ${this.point.parent_cluster}<br/>`;
                     }
                     s += `${axisLabels.short2d[0]}: ${this.x.toFixed(3)}, ${axisLabels.short2d[1]}: ${this.y.toFixed(3)}<br/>`;
                     s += `<span style="color: var(--accent); font-size: 10px;">Click point to view group waveforms</span>`;
@@ -327,9 +360,7 @@ class PCAVisualizer {
         }
         const groups = Object.keys(clusterCounts).sort((a, b) => Number(a) - Number(b)).map((cidKey) => {
             const cid = Number(cidKey);
-            const name = cid === -1
-                ? `Noise (${clusterCounts[cidKey]})`
-                : `Cluster ${cid} (${clusterCounts[cidKey]})`;
+            const name = `${this.getClusterDisplayName(cid, "short")} (${clusterCounts[cidKey]})`;
             return {
                 id: cid,
                 name: name,
@@ -653,7 +684,7 @@ class PCAVisualizer {
         const clusterKeys = Object.keys(clusterCounts).sort((a, b) => Number(a) - Number(b));
         for (const cidKey of clusterKeys) {
             const cid = Number(cidKey);
-            const label = cid === -1 ? `Noise (${clusterCounts[cidKey]})` : `Cluster ${cid} (${clusterCounts[cidKey]})`;
+            const label = `${this.getClusterDisplayName(cid, "short")} (${clusterCounts[cidKey]})`;
             drawLegendItem(label, this.getClusterColor(cid), `cluster:${cid}`);
         }
         ctx.restore();
@@ -734,9 +765,16 @@ class PCAVisualizer {
             const idLabel = hit.pt.input_id ? `ID: ${hit.pt.input_id} (#${hit.pt.sample_id})` : `Sample #${hit.pt.sample_id}`;
             const coords = this.get3DPointCoords(hit.pt);
             const axisLabels = this.getAxisLabels();
+            const clusterLine = hit.pt.cluster_path
+                ? `Cluster ${hit.pt.cluster_path}`
+                : this.getClusterDisplayName(hit.pt.cluster, "short");
+            const parentLine = (hit.pt.parent_cluster !== undefined && hit.pt.parent_cluster !== null && hit.pt.parent_cluster !== "")
+                ? `<div class="text-muted text-micro">Parent: Cluster ${hit.pt.parent_cluster}</div>`
+                : "";
             tooltip.innerHTML = `
                 <div class="fw-600">${idLabel}</div>
-                <div class="text-secondary">Cluster: ${hit.pt.cluster === -1 ? 'Noise' : hit.pt.cluster}</div>
+                <div class="text-secondary">${clusterLine}</div>
+                ${parentLine}
                 <div class="mono text-micro text-muted">${axisLabels.short3d[0]}: ${coords.x.toFixed(2)}, ${axisLabels.short3d[1]}: ${coords.y.toFixed(2)}, ${axisLabels.short3d[2]}: ${coords.z.toFixed(2)}</div>
                 <div class="text-accent text-micro mt-1">Click to inspect cluster waveforms</div>
             `;

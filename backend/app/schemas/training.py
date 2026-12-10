@@ -1,10 +1,12 @@
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class TrainingConfig(BaseModel):
     model_id: str
     dataset_id: str
+    val_dataset_id: Optional[str] = None
+    test_dataset_id: Optional[str] = None
     epochs: int = Field(default=20, ge=1, le=1000)
     batch_size: int = Field(default=32, ge=1, le=2048)
     learning_rate: float = Field(default=0.001, gt=0.0)
@@ -12,10 +14,12 @@ class TrainingConfig(BaseModel):
     loss: Optional[str] = None  # auto-detected if None
     metrics: Optional[List[str]] = Field(default=None)
     val_split: float = Field(default=0.2, ge=0.0, le=0.5)
+    test_split: float = Field(default=0.0, ge=0.0, le=0.5)
     shuffle: bool = Field(default=True)
+    stratify: bool = Field(default=False)
     early_stopping: bool = Field(default=True)
     patience: int = Field(default=5, ge=1)
-    seed: Optional[int] = Field(default=42)
+    seed: Optional[int] = Field(default=42, ge=0)
     resume: bool = Field(default=False)
     frozen_layers: Optional[List[str]] = None
     idec_mode: bool = Field(default=False, description="Force or enable IDEC clustering training")
@@ -23,6 +27,22 @@ class TrainingConfig(BaseModel):
     gamma: float = Field(default=0.1, ge=0.001, le=10.0, description="Clustering KLD loss weight")
     pretrain_epochs: int = Field(default=5, ge=0, le=500, description="Autoencoder pre-training epochs before IDEC clustering")
     update_interval: int = Field(default=1, ge=1, le=50, description="Target distribution P update interval in epochs")
+
+    @model_validator(mode="after")
+    def validate_split_ratios(self) -> "TrainingConfig":
+        if self.val_dataset_id is not None and not str(self.val_dataset_id).strip():
+            self.val_dataset_id = None
+        if self.test_dataset_id is not None and not str(self.test_dataset_id).strip():
+            self.test_dataset_id = None
+
+        effective_val = 0.0 if self.val_dataset_id else self.val_split
+        effective_test = 0.0 if self.test_dataset_id else self.test_split
+        if (effective_val + effective_test) >= 1.0:
+            raise ValueError(
+                f"val_split ({effective_val}) + test_split ({effective_test}) must be less than 1.0 "
+                "so the training split is non-empty."
+            )
+        return self
 
 
 class TrainingJobStatus(BaseModel):

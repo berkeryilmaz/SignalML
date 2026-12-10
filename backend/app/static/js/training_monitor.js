@@ -351,6 +351,28 @@ class TrainingMonitor {
                 <div class="card-title">Model Evaluation Metrics</div>
         `;
 
+        if (evalData.split_info && typeof evalData.split_info === "object") {
+            const si = evalData.split_info;
+            const evalOn = String(si.evaluated_on || evalData.evaluated_on || "val").toUpperCase();
+            const seedTxt = (si.seed !== null && si.seed !== undefined) ? si.seed : "Random";
+            html += `
+                <div class="tile p-2 px-3 mb-4 row-between flex-wrap gap-2 text-xs">
+                    <div class="row gap-2 flex-wrap">
+                        <span class="badge badge-info">Evaluated on: ${evalOn}</span>
+                        <span class="mono text-secondary">
+                            Train: <strong>${si.train_count ?? 0}</strong> (${Math.round((si.train_ratio || 0) * 100)}%)
+                            · Val: <strong>${si.val_count ?? 0}</strong> (${Math.round((si.val_ratio || 0) * 100)}%)
+                            · Test: <strong>${si.test_count ?? 0}</strong> (${Math.round((si.test_ratio || 0) * 100)}%)
+                        </span>
+                    </div>
+                    <div class="row gap-2">
+                        <span class="badge badge-mono">Seed: ${seedTxt}</span>
+                        ${si.stratify_applied ? `<span class="badge badge-success">Stratified</span>` : ""}
+                    </div>
+                </div>
+            `;
+        }
+
         if (evalData.error) {
             html += `
                 <div class="alert alert-danger mb-4">
@@ -445,10 +467,13 @@ class TrainingMonitor {
                 </div>
             `;
         } else if (evalData.accuracy !== undefined && evalData.accuracy !== null) {
+            const accTitle = evalData.evaluated_on === "val"
+                ? "Validation Accuracy"
+                : (evalData.evaluated_on === "train" ? "Training Accuracy" : "Test Accuracy");
             html += `
                 <div class="grid-cards mb-4">
                     <div class="card">
-                        <div class="card-title">Test Accuracy</div>
+                        <div class="card-title">${accTitle}</div>
                         <div class="stat-val mono">${(evalData.accuracy * 100).toFixed(2)}%</div>
                     </div>
                 </div>

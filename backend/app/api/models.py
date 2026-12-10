@@ -78,6 +78,8 @@ def build_and_save_model(payload: Dict[str, Any] = Body(...)):
     if not project_id:
         raise HTTPException(status_code=400, detail="project_id is required")
 
+    graph_data = KerasModelBuilder.normalize_litegraph(graph_data)
+
     if _has_clustering_layer(graph_data):
         task_type = "idec_clustering"
 
@@ -149,7 +151,11 @@ def get_model(model_id: str):
 
     data["model_id"] = data["id"]
     try:
-        data["graph"] = json.loads(data["graph_json"]) if data.get("graph_json") else {}
+        parsed_graph = json.loads(data["graph_json"]) if data.get("graph_json") else {}
+        if isinstance(parsed_graph, dict) and parsed_graph.get("nodes"):
+            data["graph"] = KerasModelBuilder.normalize_litegraph(parsed_graph)
+        else:
+            data["graph"] = parsed_graph
     except Exception:
         data["graph"] = {}
     try:
@@ -170,7 +176,7 @@ def update_model(model_id: str, payload: Dict[str, Any] = Body(...)):
         project_id = row["project_id"]
 
     name = (payload.get("name") or "").strip() or row["name"]
-    graph_data = payload.get("graph", {})
+    graph_data = KerasModelBuilder.normalize_litegraph(payload.get("graph", {}))
     task_type = payload.get("task_type", row["task_type"])
     optimizer = payload.get("optimizer", "adam") or "adam"
     raw_lr = payload.get("learning_rate", 0.001)
@@ -496,12 +502,12 @@ def keras_model_to_litegraph(model: keras.Model) -> Dict[str, Any]:
         for i in range(1, len(nodes)):
             links.append([i, i, 0, i + 1, 0, "Tensor"])
 
-    return {
+    return KerasModelBuilder.normalize_litegraph({
         "last_node_id": len(nodes),
         "last_link_id": len(links),
         "nodes": nodes,
         "links": links
-    }
+    })
 
 
 @router.post("/import")
@@ -606,7 +612,7 @@ async def import_model(
             raise HTTPException(status_code=400, detail=f"Invalid JSON file: {str(e)}")
 
         if isinstance(parsed, dict) and ("nodes" in parsed or "last_node_id" in parsed):
-            graph_data = parsed
+            graph_data = KerasModelBuilder.normalize_litegraph(parsed)
             try:
                 model, summary = KerasModelBuilder.build_model(graph_data)
                 compiled_model = KerasModelBuilder.compile_model(
@@ -619,7 +625,7 @@ async def import_model(
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Failed to build model from graph JSON: {str(e)}")
         elif isinstance(parsed, dict) and "graph" in parsed and isinstance(parsed["graph"], dict) and ("nodes" in parsed["graph"] or "last_node_id" in parsed["graph"]):
-            graph_data = parsed["graph"]
+            graph_data = KerasModelBuilder.normalize_litegraph(parsed["graph"])
             try:
                 model, summary = KerasModelBuilder.build_model(graph_data)
                 compiled_model = KerasModelBuilder.compile_model(
@@ -710,6 +716,8 @@ def export_model_json(model_id: str):
             raise HTTPException(status_code=404, detail="Model not found")
 
         graph = json.loads(row["graph_json"] or "{}")
+        if isinstance(graph, dict) and graph.get("nodes"):
+            graph = KerasModelBuilder.normalize_litegraph(graph)
         content = json.dumps(graph, indent=2)
         filename = f"{row['name'].replace(' ', '_')}_{model_id[:8]}_graph.json"
         return Response(
@@ -1652,12 +1660,18 @@ def export_python_preview(payload: Dict[str, Any] = Body(...)):
     graph_data = payload.get("graph", payload)
     name = payload.get("model_name", "SignalML_Functional_Model")
     task_type = payload.get("task_type", "classification")
+    val_split = float(payload.get("val_split", 0.2))
+    test_split = float(payload.get("test_split", 0.0))
+    seed = payload.get("seed", 42)
 
     try:
         code = KerasModelBuilder.generate_functional_python_code(
             graph_data=graph_data,
             model_name=name,
-            task_type=task_type
+            task_type=task_type,
+            val_split=val_split,
+            test_split=test_split,
+            seed=seed,
         )
         return {"code": code}
     except Exception as e:
@@ -1665,7 +1679,12 @@ def export_python_preview(payload: Dict[str, Any] = Body(...)):
 
 
 @router.get("/{model_id}/export_python")
-def export_model_python(model_id: str):
+def export_model_python(
+    model_id: str,
+    val_split: Optional[float] = Query(default=None, ge=0.0, le=0.5),
+    test_split: Optional[float] = Query(default=None, ge=0.0, le=0.5),
+    seed: Optional[int] = Query(default=None, ge=0),
+):
     """Exports saved model architecture as a runnable Python Functional API script download."""
     with get_db_connection() as conn:
         row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
@@ -1677,11 +1696,30 @@ def export_model_python(model_id: str):
         name = model_record.get("name", "SignalML_Functional_Model")
         task_type = model_record.get("task_type", "classification")
 
+        # Fall back to latest training run's split/seed configuration if query params not provided
+        last_cfg: Dict[str, Any] = {}
+        try:
+            run_row = conn.execute(
+                "SELECT config_json FROM training_runs WHERE model_id = ? ORDER BY created_at DESC LIMIT 1",
+                (model_id,),
+            ).fetchone()
+            if run_row and run_row["config_json"]:
+                last_cfg = json.loads(run_row["config_json"])
+        except Exception:
+            last_cfg = {}
+
+        eff_val = val_split if isinstance(val_split, (int, float)) else float(last_cfg.get("val_split", last_cfg.get("validation_split", 0.2)))
+        eff_test = test_split if isinstance(test_split, (int, float)) else float(last_cfg.get("test_split", 0.0))
+        eff_seed = seed if isinstance(seed, int) else last_cfg.get("seed", last_cfg.get("random_state", 42))
+
         try:
             code = KerasModelBuilder.generate_functional_python_code(
                 graph_data=graph,
                 model_name=name,
-                task_type=task_type
+                task_type=task_type,
+                val_split=eff_val,
+                test_split=eff_test,
+                seed=eff_seed,
             )
             safe_name = name.replace(" ", "_")
             filename = f"{safe_name}_{model_id[:8]}_functional_api.py"

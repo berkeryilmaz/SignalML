@@ -226,6 +226,48 @@
 
     <!-- Visualization & Metrics -->
     <div>
+        <!-- Lineage / Sub-Clustering Hierarchy Bar -->
+        <div class="card is-hidden mb-4" id="subcluster-lineage-bar">
+            <div class="row-between flex-wrap gap-2 mb-2">
+                <div class="row gap-2 flex-wrap align-items-center">
+                    <span class="badge badge-accent" id="lineage-kind-badge">Hierarchy</span>
+                    <div id="lineage-breadcrumbs-list" class="row gap-1 flex-wrap align-items-center text-sm"></div>
+                </div>
+                <div class="row gap-2 flex-wrap">
+                    <button type="button" class="btn btn-primary btn-sm is-hidden" id="merge-subclusters-btn" onclick="toggleMergePanel()" title="Merge child sub-clustering runs into a full-dataset hierarchical clustering run">
+                        {{ icon('git-merge', 'icon-xs') }} <span>Merge into Full Dataset</span>
+                    </button>
+                    <a href="/cluster-analysis" id="open-in-analysis-link" class="btn btn-secondary btn-sm" title="Analyze this run in Pivot & Charts">
+                        {{ icon('table-2', 'icon-xs') }} <span>Pivot &amp; Charts</span>
+                    </a>
+                </div>
+            </div>
+            <div id="lineage-children-row" class="is-hidden pt-2 border-t">
+                <div class="text-micro text-muted mb-1">Child Sub-Clusters &amp; Merged Views:</div>
+                <div id="lineage-children-list" class="cluster gap-2"></div>
+            </div>
+            <!-- Inline Merge Picker Panel -->
+            <div id="merge-subclusters-panel" class="tile is-hidden mt-3">
+                <div class="row-between flex-wrap gap-2 mb-2">
+                    <div class="text-sm fw-600">Select Sub-Cluster Runs to Merge into Full Dataset</div>
+                    <button type="button" class="btn btn-ghost btn-xs" onclick="toggleMergePanel(false)">Close</button>
+                </div>
+                <div class="text-xs text-muted mb-2">
+                    Choose non-overlapping child/descendant sub-clusterings (leave all unchecked to auto-merge the latest non-overlapping children). Unsplit clusters keep their parent label.
+                </div>
+                <div id="merge-children-checkboxes" class="cluster gap-2 mb-3"></div>
+                <div class="row-between flex-wrap gap-2">
+                    <label class="check text-xs text-secondary">
+                        <input type="checkbox" id="merge-recompute-projection">
+                        <span>Recompute 2D/3D projection (unchecked keeps parent's global coordinates)</span>
+                    </label>
+                    <button type="button" class="btn btn-primary btn-sm" id="confirm-merge-subclusters-btn" onclick="executeMergeSubClusters()">
+                        {{ icon('git-merge', 'icon-xs') }} <span>Create Merged Full-Dataset Run</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+
         <div class="stat-grid mb-4">
             <div class="stat">
                 <div class="stat-label">Silhouette Score</div>
@@ -255,14 +297,282 @@
     </div>
 </div>
 
+<!-- Collapsible Cluster Studio Card (Split / Sub-Cluster & Merge Clusters) -->
+<div class="card is-hidden mb-6" id="subcluster-studio-card">
+    <div class="card-header row-between flex-wrap gap-2" id="cluster-studio-header" style="cursor: pointer;" onclick="toggleClusterStudio()">
+        <div class="row gap-2 align-items-center flex-wrap">
+            <span class="text-subhead">{{ icon('git-branch') }} Sub-Clustering &amp; Merge Studio</span>
+            <span id="subcluster-scope-badge" class="badge badge-accent">Level 0 · Full Run</span>
+        </div>
+        <div class="row gap-2 align-items-center" onclick="event.stopPropagation()">
+            <button type="button" class="btn btn-secondary btn-xs" id="cluster-studio-toggle-btn" onclick="toggleClusterStudio()" aria-expanded="false">
+                <span id="cluster-studio-toggle-label">Open Studio</span>
+                <span id="cluster-studio-toggle-icon">{{ icon('chevron-down', 'icon-xs') }}</span>
+            </button>
+        </div>
+    </div>
+
+    <div id="cluster-studio-body" class="is-hidden mt-4">
+        <!-- Mode Switcher Tabs: Split vs Merge -->
+        <div class="row-between flex-wrap gap-2 mb-4" style="border-bottom: 1px solid var(--border-subtle, rgba(255,255,255,0.08)); padding-bottom: 0.75rem;">
+            <div class="row gap-2 flex-wrap">
+                <button type="button" class="btn btn-primary btn-sm" id="studio-tab-split-btn" onclick="switchClusterStudioTab('split')">
+                    {{ icon('git-branch', 'icon-xs') }} <span>Split (Sub-Cluster)</span>
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" id="studio-tab-merge-btn" onclick="switchClusterStudioTab('merge')">
+                    {{ icon('git-merge', 'icon-xs') }} <span>Merge Clusters</span>
+                </button>
+            </div>
+            <div id="studio-split-quick-actions" class="row gap-2 flex-wrap">
+                <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('non_noise')">Select Non-Noise</button>
+                <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('all')">Select All</button>
+                <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('none')">Clear</button>
+            </div>
+        </div>
+
+        <!-- TAB 1: SPLIT / SUB-CLUSTERING -->
+        <div id="studio-panel-split">
+            <!-- Step 1: Select Parent Cluster(s) -->
+            <div class="mb-4">
+                <div class="row-between flex-wrap gap-2 mb-2">
+                    <span class="text-caption text-muted">1. Select one or more clusters (including Noise -1) to split into sub-clusters:</span>
+                    <span id="subcluster-selection-summary" class="text-xs mono text-secondary">Selected: 0 clusters (0 samples)</span>
+                </div>
+                <div id="subcluster-targets-bar" class="cluster gap-2"></div>
+            </div>
+
+            <!-- Step 2: Sub-Clustering Configuration -->
+            <div class="tile mb-4">
+                <div class="form-row" style="grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));">
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-split-mode">Multi-Cluster Mode</label>
+                        <select id="subcluster-split-mode" class="form-control form-control-sm">
+                            <option value="pooled">Pooled (cluster selected together)</option>
+                            <option value="separate">Separate (split each cluster independently)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-feature-space">Feature Space</label>
+                        <select id="subcluster-feature-space" class="form-control form-control-sm" onchange="toggleSubFeatureSpace(this.value)">
+                            <option value="auto">Auto (Source / IDEC Latent Z)</option>
+                            <option value="source">Source Data (re-standardized within cluster)</option>
+                            <option value="parent_representation">Parent Representation (reuse parent matrix)</option>
+                            <option value="override">Different Extracted Feature Set...</option>
+                        </select>
+                    </div>
+                    <div class="form-group is-hidden" id="subcluster-override-source-group">
+                        <label class="form-label" for="subcluster-override-feature-select">Override Feature Set</label>
+                        <select id="subcluster-override-feature-select" class="form-control form-control-sm">
+                            <option value="">Loading features...</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-algo">Sub-Clustering Algorithm</label>
+                        <select id="subcluster-algo" class="form-control form-control-sm" onchange="toggleSubAlgoParams(this.value)">
+                            <option value="kmeans">K-Means</option>
+                            <option value="dbscan">DBSCAN</option>
+                            <option value="hdbscan">HDBSCAN</option>
+                            <option value="optics">OPTICS</option>
+                            <option value="idec">IDEC</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-standardize">Standardize Within Cluster</label>
+                        <select id="subcluster-standardize" class="form-control form-control-sm">
+                            <option value="true">StandardScaler (Zero mean, unit var)</option>
+                            <option value="false">Raw scales</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-reduction-method">Local Projection</label>
+                        <select id="subcluster-reduction-method" class="form-control form-control-sm">
+                            <option value="pca">PCA</option>
+                            <option value="tsne">t-SNE</option>
+                            <option value="umap">UMAP</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-name">Label / Note (Optional)</label>
+                        <input type="text" id="subcluster-name" class="form-control form-control-sm" placeholder="e.g. Fine split of C0">
+                    </div>
+                </div>
+
+                <!-- Algorithm-specific sub-clustering parameters -->
+                <div id="sub-kmeans-params" class="form-row mt-2" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-kmeans-k">Sub-Clusters (k)</label>
+                        <input type="number" id="sub-kmeans-k" class="form-control form-control-sm mono" value="2" min="2" max="50">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-kmeans-n-init">Initialization (n_init)</label>
+                        <input type="number" id="sub-kmeans-n-init" class="form-control form-control-sm mono" value="10" min="1" max="50">
+                    </div>
+                </div>
+
+                <div id="sub-dbscan-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-dbscan-eps">Epsilon (eps)</label>
+                        <input type="number" id="sub-dbscan-eps" class="form-control form-control-sm mono" value="0.5" step="0.05" min="0.01">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-dbscan-min-samples">Min Samples</label>
+                        <input type="number" id="sub-dbscan-min-samples" class="form-control form-control-sm mono" value="5" min="1">
+                    </div>
+                </div>
+
+                <div id="sub-hdbscan-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-hdbscan-min-cluster-size">Min Cluster Size</label>
+                        <input type="number" id="sub-hdbscan-min-cluster-size" class="form-control form-control-sm mono" value="5" min="2">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-hdbscan-min-samples">Min Samples</label>
+                        <input type="number" id="sub-hdbscan-min-samples" class="form-control form-control-sm mono" value="5" min="1">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-hdbscan-epsilon">Selection Epsilon</label>
+                        <input type="number" id="sub-hdbscan-epsilon" class="form-control form-control-sm mono" value="0.0" step="0.05" min="0.0">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-hdbscan-method">Selection Method</label>
+                        <select id="sub-hdbscan-method" class="form-control form-control-sm">
+                            <option value="eom">Excess of Mass (EOM)</option>
+                            <option value="leaf">Leaf</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div id="sub-optics-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-optics-min-samples">Min Samples</label>
+                        <input type="number" id="sub-optics-min-samples" class="form-control form-control-sm mono" value="5" min="2">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-optics-max-eps">Max Eps (optional)</label>
+                        <input type="number" id="sub-optics-max-eps" class="form-control form-control-sm mono" placeholder="Infinity" step="0.05" min="0.01">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-optics-xi">Xi</label>
+                        <input type="number" id="sub-optics-xi" class="form-control form-control-sm mono" value="0.05" step="0.01" min="0.01" max="0.99">
+                    </div>
+                </div>
+
+                <div id="sub-idec-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-model-select">Target Model</label>
+                        <select id="sub-idec-model-select" class="form-control form-control-sm"></select>
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-k">Sub-Clusters (k)</label>
+                        <input type="number" id="sub-idec-k" class="form-control form-control-sm mono" value="3" min="2" max="50">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-epochs">Epochs</label>
+                        <input type="number" id="sub-idec-epochs" class="form-control form-control-sm mono" value="10" min="0" max="200">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-pretrain-epochs">Pre-train</label>
+                        <input type="number" id="sub-idec-pretrain-epochs" class="form-control form-control-sm mono" value="3" min="0" max="100">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-gamma">Gamma (&gamma;)</label>
+                        <input type="number" id="sub-idec-gamma" class="form-control form-control-sm mono" value="0.1" step="0.05" min="0.01">
+                    </div>
+                </div>
+            </div>
+
+            <div class="row-between flex-wrap gap-3">
+                <label class="check text-sm text-secondary" title="Automatically create a full-dataset merged clustering run combining the split sub-clusters with unsplit clusters">
+                    <input type="checkbox" id="subcluster-auto-merge">
+                    <span>Also create merged full-dataset run (e.g. 0.0, 0.1, 1, 2)</span>
+                </label>
+                <button type="button" class="btn btn-primary" id="run-subclustering-btn" disabled onclick="executeSubClustering()">
+                    {{ icon('git-branch') }} <span>Run Sub-Clustering</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- TAB 2: MERGE CLUSTERS & MICRO-CLUSTER SHORTCUT -->
+        <div id="studio-panel-merge" class="is-hidden">
+            <!-- Quick Micro-Cluster Selection Shortcut -->
+            <div class="tile mb-4">
+                <div class="row-between flex-wrap gap-3 align-items-center">
+                    <div class="row gap-2 align-items-center flex-wrap">
+                        <span class="text-xs fw-600 text-secondary">Micro-Cluster Shortcut:</span>
+                        <label class="text-xs text-muted" for="merge-micro-threshold">count &lt;</label>
+                        <input type="number" id="merge-micro-threshold" class="form-control form-control-sm mono" value="10" min="2" step="1" style="width: 78px;">
+                        <button type="button" class="btn btn-secondary btn-xs" id="merge-select-micro-btn" onclick="selectMicroClustersForMerge()" title="Automatically select all clusters with fewer than N samples">
+                            <span>Select count &lt; N</span>
+                        </button>
+                        <label class="check text-xs text-secondary ml-1" title="Include Noise (-1) when selecting micro-clusters">
+                            <input type="checkbox" id="merge-include-noise">
+                            <span>Include Noise (-1)</span>
+                        </label>
+                    </div>
+                    <div class="row gap-2">
+                        <button type="button" class="btn btn-ghost btn-xs" onclick="clearMergeClusterSelection()">Clear</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Step 1: Select Clusters to Merge -->
+            <div class="mb-4">
+                <div class="row-between flex-wrap gap-2 mb-2">
+                    <span class="text-caption text-muted">1. Select clusters to merge (or use the <code>count &lt; N</code> shortcut above):</span>
+                    <span id="merge-selection-summary" class="text-xs mono text-secondary">Selected: 0 clusters (0 samples)</span>
+                </div>
+                <div id="merge-targets-bar" class="cluster gap-2"></div>
+            </div>
+
+            <!-- Step 2: Merge Strategy & Options -->
+            <div class="tile mb-4">
+                <div class="form-row" style="grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="merge-cluster-strategy">Merge Strategy</label>
+                        <select id="merge-cluster-strategy" class="form-control form-control-sm" onchange="updateMergeClusterSelectionUI()">
+                            <option value="combine">Combine selected into 1 cluster</option>
+                            <option value="nearest">Absorb each into nearest unselected cluster</option>
+                            <option value="noise">Reassign selected to Noise (-1)</option>
+                        </select>
+                    </div>
+                    <div class="form-group mb-0" id="merge-custom-label-group">
+                        <label class="form-label" for="merge-custom-label">Merged Cluster Label (Optional)</label>
+                        <input type="text" id="merge-custom-label" class="form-control form-control-sm" placeholder="Auto (e.g. 2+5 or Micro(&lt;10))">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="merge-run-name">Run Note / Name (Optional)</label>
+                        <input type="text" id="merge-run-name" class="form-control form-control-sm" placeholder="e.g. Merged micro-clusters &lt; 10">
+                    </div>
+                </div>
+                <div id="merge-strategy-hint" class="text-xs text-muted mt-2">
+                    Creates a new non-destructive merged run with recomputed Silhouette, Davies-Bouldin, Calinski-Harabasz, and ground-truth metrics.
+                </div>
+            </div>
+
+            <div class="row-between flex-wrap gap-3">
+                <label class="check text-sm text-secondary" title="Re-run 2D/3D projection instead of preserving the parent run's coordinates">
+                    <input type="checkbox" id="merge-clusters-recompute-proj">
+                    <span>Recompute 2D/3D projection</span>
+                </label>
+                <button type="button" class="btn btn-primary" id="run-merge-clusters-btn" disabled onclick="executeMergeClusters()">
+                    {{ icon('git-merge') }} <span>Merge Selected Clusters</span>
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- Cluster Group Waveforms Inspector (Faded Waveforms + Prominent Average) -->
 <div class="card is-hidden mb-6" id="cluster-waveforms-card">
     <div class="card-header row-between flex-wrap gap-2 mb-4">
-        <div class="row gap-2">
+        <div class="row gap-2 align-items-center flex-wrap">
             <span class="text-subhead">Cluster Waveform Inspector (Group Overlay)</span>
             <span id="active-cluster-badge" class="badge badge-accent">Cluster 0</span>
+            <button type="button" class="btn btn-secondary btn-xs" id="waveform-subcluster-btn" onclick="subclusterActiveWaveformCluster()" title="Select this cluster in Sub-Clustering Studio to split it into sub-clusters">
+                {{ icon('git-branch', 'icon-xs') }} <span>Sub-cluster this cluster</span>
+            </button>
         </div>
-        <div class="row gap-3">
+        <div class="row gap-3 flex-wrap align-items-center">
             <label class="check text-sm text-secondary">
                 <input type="checkbox" id="toggle-std-band" checked onchange="toggleStdRange(this.checked)">
                 <span>Show &plusmn;1&sigma; Std Dev Envelope</span>
@@ -271,6 +581,27 @@
                 <input type="checkbox" id="toggle-faded-lines" checked onchange="toggleFadedLines(this.checked)">
                 <span>Show Faded Individual Signals</span>
             </label>
+            <div class="row gap-2 align-items-center">
+                <label class="text-xs text-muted" for="cluster-smooth-method">Smooth:</label>
+                <select id="cluster-smooth-method" class="form-control form-control-sm text-xs w-auto" onchange="onClusterSmoothChange()">
+                    <option value="none">Off (Raw)</option>
+                    <option value="savgol">Savitzky-Golay</option>
+                    <option value="moving_avg">Moving Average</option>
+                    <option value="gaussian">Gaussian</option>
+                </select>
+                <div id="cluster-smooth-params" class="row gap-2 align-items-center" style="display: none;">
+                    <label class="text-xs text-muted" for="cluster-smooth-window">Win:</label>
+                    <input type="number" id="cluster-smooth-window" class="form-control form-control-sm mono text-xs" style="width: 64px;" value="11" min="3" max="201" step="2" oninput="onClusterSmoothChange()" onchange="onClusterSmoothChange()" title="Smoothing window length (odd integer >= 3)">
+                    <span id="cluster-smooth-poly-wrap" class="row gap-1 align-items-center">
+                        <label class="text-xs text-muted" for="cluster-smooth-polyorder">Order:</label>
+                        <input type="number" id="cluster-smooth-polyorder" class="form-control form-control-sm mono text-xs" style="width: 54px;" value="3" min="1" max="7" step="1" oninput="onClusterSmoothChange()" onchange="onClusterSmoothChange()" title="Savitzky-Golay polynomial order (< window)">
+                    </span>
+                    <label class="check text-xs text-secondary" title="Overlay faint unsmoothed mean behind the smoothed curve">
+                        <input type="checkbox" id="cluster-smooth-show-raw" onchange="onClusterSmoothChange()">
+                        <span>Raw Ghost</span>
+                    </label>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -416,6 +747,13 @@
 <script>
     let pcaVis = null;
     let currentClusteringId = null;
+    let currentRunData = null;
+    let currentClusterLabelMap = {};
+    let currentTreeData = null;
+    let selectedSubClusters = new Set();
+    let selectedMergeClusters = new Set();
+    let clusterStudioExpanded = false;
+    let clusterStudioActiveTab = "split";
     let currentMetrics = null;
     let activeClusterLabel = null;
     let clusterGroupChart = null;
@@ -423,6 +761,35 @@
     let isReprojecting = false;
     let reprojectRequestSeq = 0;
     let lastLoadedReductionMethod = "pca";
+
+    function escapeHtmlSafe(s) {
+        return (window.SignalML && typeof SignalML.escapeHtml === "function")
+            ? SignalML.escapeHtml(s == null ? "" : String(s))
+            : String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function formatClusterDisplayName(clusterId, labelMap = currentClusterLabelMap) {
+        const cid = Number(clusterId);
+        const mapped = labelMap && Object.prototype.hasOwnProperty.call(labelMap, String(cid))
+            ? String(labelMap[String(cid)])
+            : null;
+        if (mapped) {
+            if (mapped.toLowerCase() === "noise") return "Noise / Outliers";
+            return `Cluster ${mapped}`;
+        }
+        return cid === -1 ? "Noise / Outliers" : `Cluster ${cid}`;
+    }
+
+    function formatClusterShortTag(clusterId, labelMap = currentClusterLabelMap) {
+        const cid = Number(clusterId);
+        const mapped = labelMap && Object.prototype.hasOwnProperty.call(labelMap, String(cid))
+            ? String(labelMap[String(cid)])
+            : null;
+        if (mapped) {
+            return mapped.toLowerCase() === "noise" ? "Noise" : `C${mapped}`;
+        }
+        return cid === -1 ? "Noise" : `C${cid}`;
+    }
 
     // Probability Inspector State
     let inspectorAllPoints = [];
@@ -930,48 +1297,7 @@
 
             SignalML.toast(`Clustering & ${methodLabel} completed successfully`, "success");
 
-            currentClusteringId = data.clustering_id;
-            lastLoadedReductionMethod = String(data.reduction_method || reductionMethod || "pca").toLowerCase();
-            enableExportButton(true);
-            enableReprojectButton(true);
-            const reprojHintRun = document.getElementById("reproject-status-hint");
-            if (reprojHintRun) {
-                reprojHintRun.className = "form-hint";
-                reprojHintRun.textContent = "Switch PCA / t-SNE / UMAP or click Refresh Projection to re-project without re-clustering.";
-            }
-
-            if (Array.isArray(data.available_extra_columns)) {
-                renderExtraColumns(data.available_extra_columns);
-            } else {
-                await updateExtraColumnsForSelectedSource();
-            }
-
-            // Update stats
-            currentMetrics = data.metrics || null;
-            updateSilhouetteDisplay();
-
-            const dist = data.cluster_distribution || {};
-            const numClusters = Object.keys(dist).length;
-            document.getElementById("metric-clusters-count").textContent = numClusters;
-            document.getElementById("metric-clusters-dist").textContent = Object.entries(dist).map(([k, v]) => `C${k}:${v}`).join(", ");
-
-            updateProjectionStatCard(data);
-
-            pcaVis.loadData(data);
-
-            // Render Cluster Selection Pills & Auto-load first cluster
-            renderClusterPills(dist);
-            const clusterKeys = Object.keys(dist);
-            if (clusterKeys.length > 0) {
-                const firstLabel = Number(clusterKeys[0]);
-                selectClusterGroup(firstLabel);
-            }
-
-            // Populate Probability Inspector
-            updateInspectorData(data);
-
-            // Refresh saved clusterings table
-            await loadSavedClusterings();
+            await applyLoadedRunData(data, { syncSettings: false, refreshTable: true });
         } catch (e) {
             SignalML.toast(`Network Error: ${e.message}`, "error");
         }
@@ -988,11 +1314,11 @@
         bar.innerHTML = Object.entries(distribution).map(([k, count]) => {
             const cId = Number(k);
             const color = pcaVis ? pcaVis.getClusterColor(cId) : "#0090ff";
-            const name = cId === -1 ? "Noise / Outliers" : `Cluster ${cId}`;
+            const name = formatClusterDisplayName(cId);
             return `
                 <button type="button" id="pill-cluster-${cId}" class="btn btn-secondary btn-sm" onclick="selectClusterGroup(${cId})">
                     <span class="swatch" style="background: ${color};"></span>
-                    <strong>${name}</strong> <span class="mono text-muted">(${count})</span>
+                    <strong>${escapeHtmlSafe(name)}</strong> <span class="mono text-muted">(${count})</span>
                 </button>
             `;
         }).join("");
@@ -1013,7 +1339,7 @@
             activeBtn.classList.add("btn-primary");
         }
 
-        const name = clusterLabel === -1 ? "Noise / Outliers" : `Cluster ${clusterLabel}`;
+        const name = formatClusterDisplayName(clusterLabel);
         const activeBadge = document.getElementById("active-cluster-badge");
         if (activeBadge) {
             activeBadge.textContent = name;
@@ -1035,6 +1361,141 @@
         }
     }
 
+    function computeSavGolCoeffs(windowLength, polyOrder) {
+        const half = Math.floor(windowLength / 2);
+        const m = polyOrder + 1;
+        // Solve normal equations (A^T A) c = e_0 for center-point evaluation (t = 0)
+        const ata = Array.from({ length: m }, () => new Array(m).fill(0));
+        for (let k = -half; k <= half; k++) {
+            const powers = new Array(m);
+            powers[0] = 1;
+            for (let p = 1; p < m; p++) powers[p] = powers[p - 1] * k;
+            for (let r = 0; r < m; r++) {
+                for (let c = 0; c < m; c++) {
+                    ata[r][c] += powers[r] * powers[c];
+                }
+            }
+        }
+        // Invert (A^T A) via Gauss-Jordan elimination (tiny m x m matrix, m <= 8)
+        const aug = ata.map((row, i) => {
+            const idRow = new Array(m).fill(0);
+            idRow[i] = 1;
+            return row.concat(idRow);
+        });
+        for (let col = 0; col < m; col++) {
+            let pivot = col;
+            for (let r = col + 1; r < m; r++) {
+                if (Math.abs(aug[r][col]) > Math.abs(aug[pivot][col])) pivot = r;
+            }
+            if (pivot !== col) {
+                const tmp = aug[col];
+                aug[col] = aug[pivot];
+                aug[pivot] = tmp;
+            }
+            const diag = aug[col][col];
+            if (Math.abs(diag) < 1e-12) return null;
+            for (let j = 0; j < 2 * m; j++) aug[col][j] /= diag;
+            for (let r = 0; r < m; r++) {
+                if (r === col) continue;
+                const factor = aug[r][col];
+                for (let j = 0; j < 2 * m; j++) aug[r][j] -= factor * aug[col][j];
+            }
+        }
+        // First row of (A^T A)^-1 multiplied by A^T gives the smoothing kernel weights
+        const invRow0 = aug[0].slice(m);
+        const coeffs = new Array(windowLength);
+        for (let idx = 0; idx < windowLength; idx++) {
+            const k = idx - half;
+            let w = 0;
+            let pk = 1;
+            for (let p = 0; p < m; p++) {
+                w += invRow0[p] * pk;
+                pk *= k;
+            }
+            coeffs[idx] = w;
+        }
+        return coeffs;
+    }
+
+    function smoothArray1D(arr, method, windowLength, polyOrder) {
+        if (!Array.isArray(arr) || arr.length < 3 || !method || method === "none") {
+            return arr;
+        }
+        const n = arr.length;
+        let win = Math.max(3, Math.floor(Number(windowLength) || 11));
+        if (win % 2 === 0) win += 1;
+        const maxOdd = n % 2 === 1 ? n : n - 1;
+        if (maxOdd < 3) return arr;
+        win = Math.min(win, maxOdd);
+        const half = Math.floor(win / 2);
+
+        let kernel = null;
+        if (method === "savgol") {
+            const ord = Math.max(1, Math.min(Math.floor(Number(polyOrder) || 3), win - 1, 7));
+            kernel = computeSavGolCoeffs(win, ord);
+        } else if (method === "gaussian") {
+            const sigma = Math.max(0.5, win / 4.0);
+            kernel = new Array(win);
+            let sum = 0;
+            for (let i = 0; i < win; i++) {
+                const d = i - half;
+                const val = Math.exp(-0.5 * (d / sigma) * (d / sigma));
+                kernel[i] = val;
+                sum += val;
+            }
+            for (let i = 0; i < win; i++) kernel[i] /= sum;
+        }
+        if (!kernel) {
+            kernel = new Array(win).fill(1.0 / win);
+        }
+
+        const out = new Array(n);
+        for (let i = 0; i < n; i++) {
+            let acc = 0;
+            for (let j = -half; j <= half; j++) {
+                let srcIdx = i + j;
+                // Mirror/reflect boundary indexing to prevent endpoint distortion
+                if (srcIdx < 0) srcIdx = -srcIdx;
+                if (srcIdx >= n) srcIdx = 2 * n - 2 - srcIdx;
+                srcIdx = Math.max(0, Math.min(n - 1, srcIdx));
+                acc += Number(arr[srcIdx]) * kernel[j + half];
+            }
+            out[i] = Number.isFinite(acc) ? acc : Number(arr[i]);
+        }
+        return out;
+    }
+
+    function getClusterSmoothConfig() {
+        const methodEl = document.getElementById("cluster-smooth-method");
+        const winEl = document.getElementById("cluster-smooth-window");
+        const polyEl = document.getElementById("cluster-smooth-polyorder");
+        const rawEl = document.getElementById("cluster-smooth-show-raw");
+        const method = methodEl ? methodEl.value : "none";
+        let win = Math.max(3, Math.floor(Number(winEl ? winEl.value : 11) || 11));
+        if (win % 2 === 0) win += 1;
+        const poly = Math.max(1, Math.min(Math.floor(Number(polyEl ? polyEl.value : 3) || 3), win - 1, 7));
+        return {
+            method,
+            windowLength: win,
+            polyOrder: poly,
+            showRawGhost: Boolean(rawEl && rawEl.checked)
+        };
+    }
+
+    function onClusterSmoothChange() {
+        const methodEl = document.getElementById("cluster-smooth-method");
+        const paramsWrap = document.getElementById("cluster-smooth-params");
+        const polyWrap = document.getElementById("cluster-smooth-poly-wrap");
+        const method = methodEl ? methodEl.value : "none";
+        if (paramsWrap) paramsWrap.style.display = method === "none" ? "none" : "flex";
+        if (polyWrap) polyWrap.style.display = method === "savgol" ? "flex" : "none";
+        if (cachedGroupData && activeClusterLabel !== null) {
+            const cColor = pcaVis ? pcaVis.getClusterColor(activeClusterLabel) : "#0090ff";
+            renderClusterWaveformChart(cachedGroupData, cColor);
+        }
+    }
+    window.onClusterSmoothChange = onClusterSmoothChange;
+
     function renderClusterWaveformChart(data, clusterColor) {
         const stats = data.stats || {};
         document.getElementById("cluster-group-stats").innerHTML = `
@@ -1053,6 +1514,23 @@
         const seriesList = [];
         const showFaded = document.getElementById("toggle-faded-lines").checked;
         const showStd = document.getElementById("toggle-std-band").checked;
+        const smoothCfg = getClusterSmoothConfig();
+        const isSmoothed = smoothCfg.method !== "none";
+
+        const rawMean = Array.isArray(data.mean) ? data.mean : [];
+        const displayMean = isSmoothed
+            ? smoothArray1D(rawMean, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+            : rawMean;
+
+        let displayUpper = data.upper_std;
+        let displayLower = data.lower_std;
+        if (isSmoothed && Array.isArray(data.upper_std) && Array.isArray(data.lower_std)) {
+            const rawStd = data.upper_std.map((u, idx) => Math.max(0, 0.5 * (Number(u) - Number(data.lower_std[idx]))));
+            const smoothStd = smoothArray1D(rawStd, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+                .map((v) => Math.max(0, v));
+            displayUpper = displayMean.map((m, idx) => m + smoothStd[idx]);
+            displayLower = displayMean.map((m, idx) => m - smoothStd[idx]);
+        }
 
         // 1. Faded / transparent individual waveforms
         if (showFaded && data.waveforms && data.waveforms.length > 0) {
@@ -1067,49 +1545,77 @@
                     lineWidth: 1,
                     enableMouseTracking: false,
                     showInLegend: false,
-                    zIndex: 1
+                    zIndex: 1,
+                    custom: { academicRole: "faded_sample" }
                 });
             });
         }
 
         // 2. Standard deviation confidence band (±1σ)
-        if (showStd && data.upper_std && data.lower_std) {
+        if (showStd && displayUpper && displayLower) {
             const p = typeof SignalML !== "undefined" ? SignalML.getThemePalette() : null;
             const boundColor = p ? p.textMuted : "#777b84";
             seriesList.push({
                 name: "+1σ Upper Bound",
                 type: "line",
-                data: data.x.map((xv, idx) => [xv, data.upper_std[idx]]),
+                data: data.x.map((xv, idx) => [xv, displayUpper[idx]]),
                 color: boundColor,
                 dashStyle: "Dash",
                 lineWidth: 1,
                 opacity: 0.6,
                 enableMouseTracking: false,
-                zIndex: 5
+                zIndex: 5,
+                custom: { academicRole: "std_upper" }
             });
             seriesList.push({
                 name: "-1σ Lower Bound",
                 type: "line",
-                data: data.x.map((xv, idx) => [xv, data.lower_std[idx]]),
+                data: data.x.map((xv, idx) => [xv, displayLower[idx]]),
                 color: boundColor,
                 dashStyle: "Dash",
                 lineWidth: 1,
                 opacity: 0.6,
                 enableMouseTracking: false,
-                zIndex: 5
+                zIndex: 5,
+                custom: { academicRole: "std_lower" }
+            });
+        }
+
+        // Optional faint raw mean ghost when smoothing is enabled
+        if (isSmoothed && smoothCfg.showRawGhost) {
+            seriesList.push({
+                name: "Raw Mean (Unsmoothed)",
+                type: "line",
+                data: data.x.map((xVal, idx) => [xVal, rawMean[idx]]),
+                color: clusterColor,
+                opacity: 0.35,
+                lineWidth: 1,
+                enableMouseTracking: false,
+                zIndex: 50,
+                marker: { enabled: false },
+                custom: { academicRole: "faded_sample" }
             });
         }
 
         // 3. Prominent Group Average
-        const meanPoints = data.x.map((xVal, idx) => [xVal, data.mean[idx]]);
+        const smoothTag = isSmoothed
+            ? (smoothCfg.method === "savgol"
+                ? ` · SavGol w=${smoothCfg.windowLength}, p=${smoothCfg.polyOrder}`
+                : (smoothCfg.method === "gaussian"
+                    ? ` · Gaussian w=${smoothCfg.windowLength}`
+                    : ` · MA w=${smoothCfg.windowLength}`))
+            : "";
+        const meanPoints = data.x.map((xVal, idx) => [xVal, displayMean[idx]]);
         seriesList.push({
-            name: `Group Mean (N=${data.sample_count})`,
+            name: `Group Mean (N=${data.sample_count}${smoothTag})`,
             type: "line",
             data: meanPoints,
             color: clusterColor,
+            dashStyle: "Solid",
             lineWidth: 2.5,
             zIndex: 100,
-            marker: { enabled: false }
+            marker: { enabled: false },
+            custom: { academicRole: "mean" }
         });
 
         clusterGroupChart = Highcharts.chart("cluster-group-chart", {
@@ -1186,8 +1692,8 @@
         let opts = `<option value="all">All clusters (${inspectorAllPoints.length})</option>`;
         Object.entries(dist).forEach(([cid, cnt]) => {
             const cNum = Number(cid);
-            const name = cNum === -1 ? `Noise (${cnt})` : `Cluster ${cNum} (${cnt})`;
-            opts += `<option value="${cNum}">${name}</option>`;
+            const name = `${formatClusterDisplayName(cNum)} (${cnt})`;
+            opts += `<option value="${cNum}">${escapeHtmlSafe(name)}</option>`;
         });
         filterSel.innerHTML = opts;
         if (preserveFilters && Array.from(filterSel.options).some(opt => opt.value === prevFilterVal)) {
@@ -1277,7 +1783,9 @@
 
         tbody.innerHTML = pageItems.map(p => {
             const cColor = pcaVis ? pcaVis.getClusterColor(p.cluster) : "#0090ff";
-            const clusterName = p.cluster === -1 ? "Noise (-1)" : `Cluster ${p.cluster}`;
+            const clusterName = p.cluster_path
+                ? `Cluster ${p.cluster_path}`
+                : formatClusterDisplayName(p.cluster);
             const confPct = ((p.confidence || 0) * 100).toFixed(1);
             const uncVal = (p.uncertainty !== undefined && p.uncertainty !== null) ? Number(p.uncertainty).toFixed(3) : "0.000";
 
@@ -1292,16 +1800,18 @@
                             const pct = (pr * 100).toFixed(1);
                             if (pr < 0.01) return '';
                             const col = pcaVis ? pcaVis.getClusterColor(Number(c)) : '#0090ff';
-                            return `<div style="width: ${pct}%; height: 100%; background: ${col};" title="C${c}: ${pct}%"></div>`;
+                            const tag = escapeHtmlSafe(formatClusterShortTag(Number(c)));
+                            return `<div style="width: ${pct}%; height: 100%; background: ${col};" title="${tag}: ${pct}%"></div>`;
                         }).join('')}
                     </div>
                     <div class="cluster text-micro text-secondary">
                         ${probEntries.map(([c, pr]) => {
                             const pct = (pr * 100).toFixed(1);
                             const col = pcaVis ? pcaVis.getClusterColor(Number(c)) : '#0090ff';
+                            const tag = escapeHtmlSafe(formatClusterShortTag(Number(c)));
                             return `<span class="row gap-1">
                                 <span class="swatch" style="background:${col};"></span>
-                                <span class="mono">C${c}: <strong>${pct}%</strong></span>
+                                <span class="mono">${tag}: <strong>${pct}%</strong></span>
                             </span>`;
                         }).join('')}
                     </div>
@@ -1398,7 +1908,18 @@
 
             tbody.innerHTML = list.map(r => {
                 const dateStr = r.created_at ? new Date(r.created_at).toLocaleString() : "—";
-                const algoBadge = `<span class="badge badge-accent uppercase">${r.algorithm}</span>`;
+                const rk = String(r.run_kind || "standard").toLowerCase();
+                let lineageBadgeHtml = "";
+                if (rk === "subcluster") {
+                    const pref = r.label_prefix || (Array.isArray(r.parent_clusters) ? r.parent_clusters.join("+") : "");
+                    lineageBadgeHtml = ` <span class="badge text-micro">Sub: C${escapeHtmlSafe(pref)} · L${Number(r.hierarchy_depth || 1)}</span>`;
+                } else if (rk === "merged") {
+                    lineageBadgeHtml = ` <span class="badge badge-success text-micro">Merged · L${Number(r.hierarchy_depth || 1)}</span>`;
+                }
+                if (Number(r.subcluster_children_count || 0) > 0) {
+                    lineageBadgeHtml += ` <span class="badge text-micro">${Number(r.subcluster_children_count)} sub</span>`;
+                }
+                const algoBadge = `<div class="cluster gap-1"><span class="badge badge-accent uppercase">${escapeHtmlSafe(r.algorithm)}</span>${lineageBadgeHtml}</div>`;
                 const sil = r.metrics && r.metrics.silhouette_score !== null && r.metrics.silhouette_score !== undefined
                     ? Number(r.metrics.silhouette_score).toFixed(4)
                     : "—";
@@ -1588,6 +2109,747 @@
         updateSilhouetteDisplay();
     }
 
+    // =========================================================================
+    // Sub-Clustering Studio, Cluster Merge, Lineage Breadcrumbs, & Merge Controls
+    // =========================================================================
+    function toggleClusterStudio(forceExpanded) {
+        const body = document.getElementById("cluster-studio-body");
+        const toggleBtn = document.getElementById("cluster-studio-toggle-btn");
+        const toggleLabel = document.getElementById("cluster-studio-toggle-label");
+        const toggleIcon = document.getElementById("cluster-studio-toggle-icon");
+        if (!body) return;
+
+        clusterStudioExpanded = (typeof forceExpanded === "boolean") ? forceExpanded : !clusterStudioExpanded;
+        setElementVisible(body, clusterStudioExpanded);
+        if (toggleBtn) toggleBtn.setAttribute("aria-expanded", clusterStudioExpanded ? "true" : "false");
+        if (toggleLabel) toggleLabel.textContent = clusterStudioExpanded ? "Close Studio" : "Open Studio";
+        if (toggleIcon) toggleIcon.style.transform = clusterStudioExpanded ? "rotate(180deg)" : "rotate(0deg)";
+    }
+    window.toggleClusterStudio = toggleClusterStudio;
+
+    function switchClusterStudioTab(tab) {
+        const nextTab = (tab === "merge") ? "merge" : "split";
+        clusterStudioActiveTab = nextTab;
+        const splitPanel = document.getElementById("studio-panel-split");
+        const mergePanel = document.getElementById("studio-panel-merge");
+        const splitBtn = document.getElementById("studio-tab-split-btn");
+        const mergeBtn = document.getElementById("studio-tab-merge-btn");
+        const splitQuick = document.getElementById("studio-split-quick-actions");
+
+        setElementVisible(splitPanel, nextTab === "split");
+        setElementVisible(mergePanel, nextTab === "merge");
+        setElementVisible(splitQuick, nextTab === "split");
+
+        if (splitBtn) {
+            splitBtn.classList.toggle("btn-primary", nextTab === "split");
+            splitBtn.classList.toggle("btn-secondary", nextTab !== "split");
+        }
+        if (mergeBtn) {
+            mergeBtn.classList.toggle("btn-primary", nextTab === "merge");
+            mergeBtn.classList.toggle("btn-secondary", nextTab !== "merge");
+        }
+        if (nextTab === "merge") {
+            updateMergeClusterSelectionUI();
+        }
+    }
+    window.switchClusterStudioTab = switchClusterStudioTab;
+
+    function toggleSubAlgoParams(algo) {
+        setElementVisible(document.getElementById("sub-kmeans-params"), algo === "kmeans");
+        setElementVisible(document.getElementById("sub-dbscan-params"), algo === "dbscan");
+        setElementVisible(document.getElementById("sub-hdbscan-params"), algo === "hdbscan");
+        setElementVisible(document.getElementById("sub-optics-params"), algo === "optics");
+        setElementVisible(document.getElementById("sub-idec-params"), algo === "idec");
+        if (algo === "idec") {
+            populateSubIdecModels();
+        }
+    }
+    window.toggleSubAlgoParams = toggleSubAlgoParams;
+
+    async function populateSubIdecModels() {
+        const sel = document.getElementById("sub-idec-model-select");
+        if (!sel) return;
+        try {
+            const res = await fetch(`/api/models/list/${SignalML.currentProjectId}`);
+            const models = await SignalML.safeJson(res);
+            const mList = Array.isArray(models) ? models : [];
+            if (mList.length === 0) {
+                sel.innerHTML = `<option value="">No models found</option>`;
+                return;
+            }
+            sel.innerHTML = mList.map(m => `<option value="${escapeHtmlSafe(m.id)}">${escapeHtmlSafe(m.name)}</option>`).join("");
+        } catch (e) {
+            console.error("Failed to populate sub-IDEC models:", e);
+        }
+    }
+
+    function toggleSubFeatureSpace(val) {
+        const group = document.getElementById("subcluster-override-source-group");
+        const isOverride = String(val || "").toLowerCase() === "override";
+        setElementVisible(group, isOverride);
+        if (isOverride) {
+            populateSubOverrideFeatures();
+        }
+    }
+    window.toggleSubFeatureSpace = toggleSubFeatureSpace;
+
+    async function populateSubOverrideFeatures() {
+        const sel = document.getElementById("subcluster-override-feature-select");
+        if (!sel) return;
+        try {
+            const res = await fetch(`/api/features/list/${SignalML.currentProjectId}`);
+            const features = await SignalML.safeJson(res);
+            const fList = Array.isArray(features) ? features : [];
+            const curDsId = currentRunData ? currentRunData.dataset_id : null;
+            const filtered = curDsId ? fList.filter(f => !f.dataset_id || f.dataset_id === curDsId) : fList;
+            if (filtered.length === 0) {
+                sel.innerHTML = `<option value="">No matching extracted features for this dataset</option>`;
+                return;
+            }
+            sel.innerHTML = filtered.map(f =>
+                `<option value="${escapeHtmlSafe(f.id)}">Layer: ${escapeHtmlSafe(f.layer_id)} (${f.sample_count} x ${f.feature_dim || '?'})</option>`
+            ).join("");
+        } catch (e) {
+            sel.innerHTML = `<option value="">Error loading features</option>`;
+        }
+    }
+
+    function renderSubClusterStudio(data) {
+        const card = document.getElementById("subcluster-studio-card");
+        const bar = document.getElementById("subcluster-targets-bar");
+        const scopeBadge = document.getElementById("subcluster-scope-badge");
+        if (!card || !bar) return;
+
+        if (!data || !data.clustering_id) {
+            setElementVisible(card, false);
+            return;
+        }
+        setElementVisible(card, true);
+
+        const rk = String(data.run_kind || "standard").toLowerCase();
+        const depth = Number(data.hierarchy_depth || 0);
+        if (scopeBadge) {
+            if (rk === "subcluster") {
+                scopeBadge.textContent = `Level ${depth} · Sub-cluster of C${data.label_prefix || (data.parent_clusters || []).join("+")} (${Number(data.num_samples || 0).toLocaleString()} samples)`;
+            } else if (rk === "merged") {
+                scopeBadge.textContent = `Merged Hierarchy (Depth ${depth}) · ${Number(data.num_samples || 0).toLocaleString()} samples`;
+            } else {
+                scopeBadge.textContent = `Level 0 · Full Run (${Number(data.num_samples || 0).toLocaleString()} samples)`;
+            }
+        }
+
+        // Track which parent clusters already have direct sub-cluster children
+        const alreadySplitSet = new Set();
+        (data.children || []).forEach(ch => {
+            if (String(ch.run_kind || "").toLowerCase() === "subcluster" && Array.isArray(ch.parent_clusters)) {
+                ch.parent_clusters.forEach(c => alreadySplitSet.add(Number(c)));
+            }
+        });
+
+        selectedSubClusters = new Set();
+        const dist = data.cluster_distribution || {};
+        const sortedKeys = Object.keys(dist).sort((a, b) => Number(a) - Number(b));
+        bar.innerHTML = sortedKeys.map(k => {
+            const cId = Number(k);
+            const cnt = Number(dist[k] || 0);
+            const color = pcaVis ? pcaVis.getClusterColor(cId) : "#0090ff";
+            const name = formatClusterDisplayName(cId);
+            const subTag = alreadySplitSet.has(cId) ? ` <span class="badge text-micro">split</span>` : "";
+            const disabledAttr = cnt < 2 ? "disabled" : "";
+            const titleStr = cnt < 2 ? "Needs at least 2 samples to sub-cluster" : `Click to toggle ${name} (${cnt} samples)`;
+            return `
+                <button type="button" id="subtarget-btn-${cId}" class="btn btn-secondary btn-sm" data-cid="${cId}" data-count="${cnt}" ${disabledAttr} title="${escapeHtmlSafe(titleStr)}" onclick="toggleSubClusterTarget(${cId})">
+                    <span class="swatch" style="background: ${color};"></span>
+                    <span>${escapeHtmlSafe(name)}</span>
+                    <span class="mono text-muted">(${cnt})</span>${subTag}
+                </button>
+            `;
+        }).join("");
+
+        updateSubClusterSelectionUI();
+        toggleSubAlgoParams(document.getElementById("subcluster-algo")?.value || "kmeans");
+        renderMergeClusterTargets(data);
+    }
+
+    function renderMergeClusterTargets(data) {
+        const bar = document.getElementById("merge-targets-bar");
+        if (!bar) return;
+
+        selectedMergeClusters = new Set();
+        const dist = (data && data.cluster_distribution) ? data.cluster_distribution : {};
+        const sortedKeys = Object.keys(dist).sort((a, b) => Number(a) - Number(b));
+        bar.innerHTML = sortedKeys.map(k => {
+            const cId = Number(k);
+            const cnt = Number(dist[k] || 0);
+            const color = pcaVis ? pcaVis.getClusterColor(cId) : "#0090ff";
+            const name = formatClusterDisplayName(cId);
+            const titleStr = `Click to toggle ${name} (${cnt} samples) for merging`;
+            return `
+                <button type="button" id="mergetarget-btn-${cId}" class="btn btn-secondary btn-sm" data-cid="${cId}" data-count="${cnt}" title="${escapeHtmlSafe(titleStr)}" onclick="toggleMergeClusterTarget(${cId})">
+                    <span class="swatch" style="background: ${color};"></span>
+                    <span>${escapeHtmlSafe(name)}</span>
+                    <span class="mono text-muted">(${cnt})</span>
+                </button>
+            `;
+        }).join("");
+
+        updateMergeClusterSelectionUI();
+    }
+
+    function toggleMergeClusterTarget(clusterId) {
+        const cid = Number(clusterId);
+        if (selectedMergeClusters.has(cid)) {
+            selectedMergeClusters.delete(cid);
+        } else {
+            selectedMergeClusters.add(cid);
+        }
+        updateMergeClusterSelectionUI();
+    }
+    window.toggleMergeClusterTarget = toggleMergeClusterTarget;
+
+    function selectMicroClustersForMerge() {
+        const thresholdInput = document.getElementById("merge-micro-threshold");
+        const includeNoise = Boolean(document.getElementById("merge-include-noise")?.checked);
+        const threshold = Math.max(2, Number(thresholdInput?.value || 10));
+        if (thresholdInput) thresholdInput.value = String(threshold);
+
+        selectedMergeClusters.clear();
+        const dist = (currentRunData && currentRunData.cluster_distribution) ? currentRunData.cluster_distribution : {};
+        let matched = 0;
+        Object.entries(dist).forEach(([k, cnt]) => {
+            const cid = Number(k);
+            if (!includeNoise && cid === -1) return;
+            if (Number(cnt) < threshold) {
+                selectedMergeClusters.add(cid);
+                matched += 1;
+            }
+        });
+
+        updateMergeClusterSelectionUI();
+        if (matched === 0) {
+            SignalML.toast(`No clusters found with count < ${threshold}`, "warning");
+        } else {
+            SignalML.toast(`Selected ${matched} micro-cluster${matched === 1 ? "" : "s"} with count < ${threshold}`, "info");
+        }
+    }
+    window.selectMicroClustersForMerge = selectMicroClustersForMerge;
+
+    function clearMergeClusterSelection() {
+        selectedMergeClusters.clear();
+        updateMergeClusterSelectionUI();
+    }
+    window.clearMergeClusterSelection = clearMergeClusterSelection;
+
+    function updateMergeClusterSelectionUI() {
+        const dist = (currentRunData && currentRunData.cluster_distribution) ? currentRunData.cluster_distribution : {};
+        const strategy = document.getElementById("merge-cluster-strategy")?.value || "combine";
+        const customLabelGroup = document.getElementById("merge-custom-label-group");
+        const hintEl = document.getElementById("merge-strategy-hint");
+        setElementVisible(customLabelGroup, strategy === "combine");
+
+        let totalSamples = 0;
+        let remainingNonNoise = 0;
+        Object.keys(dist).forEach(k => {
+            const cid = Number(k);
+            if (cid >= 0 && !selectedMergeClusters.has(cid)) {
+                remainingNonNoise += 1;
+            }
+        });
+
+        document.querySelectorAll("#merge-targets-bar button[data-cid]").forEach(btn => {
+            const cid = Number(btn.getAttribute("data-cid"));
+            const isSel = selectedMergeClusters.has(cid);
+            btn.classList.toggle("btn-primary", isSel);
+            btn.classList.toggle("btn-secondary", !isSel);
+            if (isSel) {
+                totalSamples += Number(dist[String(cid)] ?? dist[cid] ?? 0);
+            }
+        });
+
+        const summary = document.getElementById("merge-selection-summary");
+        if (summary) {
+            summary.textContent = `Selected: ${selectedMergeClusters.size} cluster${selectedMergeClusters.size === 1 ? "" : "s"} (${totalSamples.toLocaleString()} samples)`;
+        }
+
+        let canRun = false;
+        if (currentClusteringId && selectedMergeClusters.size > 0) {
+            if (strategy === "combine") {
+                canRun = selectedMergeClusters.size >= 2;
+            } else if (strategy === "nearest") {
+                canRun = selectedMergeClusters.size >= 1 && remainingNonNoise >= 1;
+            } else if (strategy === "noise") {
+                canRun = selectedMergeClusters.size >= 1;
+            }
+        }
+
+        if (hintEl) {
+            if (strategy === "combine") {
+                hintEl.textContent = "Combines all selected clusters into a single cluster (requires at least 2 selected clusters).";
+            } else if (strategy === "nearest") {
+                hintEl.textContent = "Absorbs each selected micro-cluster into its nearest unselected non-noise cluster by centroid distance.";
+            } else {
+                hintEl.textContent = "Reassigns all samples in the selected clusters to Noise (-1).";
+            }
+        }
+
+        const runBtn = document.getElementById("run-merge-clusters-btn");
+        if (runBtn) {
+            runBtn.disabled = !canRun;
+        }
+    }
+    window.updateMergeClusterSelectionUI = updateMergeClusterSelectionUI;
+
+    async function executeMergeClusters() {
+        if (!currentClusteringId) {
+            SignalML.toast("Please load or run a clustering first", "warning");
+            return;
+        }
+        const selectedIds = Array.from(selectedMergeClusters).sort((a, b) => a - b);
+        const strategy = document.getElementById("merge-cluster-strategy")?.value || "combine";
+        if (strategy === "combine" && selectedIds.length < 2) {
+            SignalML.toast("Select at least 2 clusters to combine", "warning");
+            return;
+        }
+        if (selectedIds.length < 1) {
+            SignalML.toast("Select at least 1 cluster to merge", "warning");
+            return;
+        }
+
+        const customLabel = (document.getElementById("merge-custom-label")?.value || "").trim();
+        const runName = (document.getElementById("merge-run-name")?.value || "").trim() || null;
+        const recomputeProjection = Boolean(document.getElementById("merge-clusters-recompute-proj")?.checked);
+
+        const payload = {
+            merge_groups: [selectedIds],
+            group_labels: customLabel ? [customLabel] : null,
+            strategy: strategy,
+            recompute_projection: recomputeProjection,
+            name: runName,
+        };
+
+        const runBtn = document.getElementById("run-merge-clusters-btn");
+        if (runBtn) runBtn.disabled = true;
+        SignalML.toast(`Merging ${selectedIds.length} cluster${selectedIds.length === 1 ? "" : "s"} (${strategy})...`, "info");
+
+        try {
+            const res = await fetch(`/api/clustering/${currentClusteringId}/merge_clusters`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            const data = await SignalML.safeJson(res);
+            if (!res.ok) {
+                SignalML.toast(`Cluster merge failed: ${data.detail || data.error || res.statusText}`, "error");
+                return;
+            }
+
+            const nClust = data.metrics?.num_clusters ?? Object.keys(data.cluster_distribution || {}).filter(k => Number(k) >= 0).length;
+            SignalML.toast(`Created merged clustering run (${nClust} cluster${nClust === 1 ? "" : "s"})`, "success");
+            await applyLoadedRunData(data, { syncSettings: false, refreshTable: true });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+        } catch (e) {
+            SignalML.toast(`Network Error: ${e.message}`, "error");
+        } finally {
+            updateMergeClusterSelectionUI();
+        }
+    }
+    window.executeMergeClusters = executeMergeClusters;
+
+    function toggleSubClusterTarget(clusterId) {
+        const cid = Number(clusterId);
+        if (selectedSubClusters.has(cid)) {
+            selectedSubClusters.delete(cid);
+        } else {
+            selectedSubClusters.add(cid);
+        }
+        updateSubClusterSelectionUI();
+    }
+    window.toggleSubClusterTarget = toggleSubClusterTarget;
+
+    function selectAllSubClusterTargets(mode) {
+        selectedSubClusters.clear();
+        if (mode !== "none" && currentRunData && currentRunData.cluster_distribution) {
+            Object.entries(currentRunData.cluster_distribution).forEach(([k, cnt]) => {
+                const cid = Number(k);
+                if (Number(cnt) < 2) return;
+                if (mode === "non_noise" && cid === -1) return;
+                selectedSubClusters.add(cid);
+            });
+        }
+        updateSubClusterSelectionUI();
+    }
+    window.selectAllSubClusterTargets = selectAllSubClusterTargets;
+
+    function updateSubClusterSelectionUI() {
+        const dist = (currentRunData && currentRunData.cluster_distribution) ? currentRunData.cluster_distribution : {};
+        let totalSamples = 0;
+        document.querySelectorAll("#subcluster-targets-bar button[data-cid]").forEach(btn => {
+            const cid = Number(btn.getAttribute("data-cid"));
+            const isSel = selectedSubClusters.has(cid);
+            btn.classList.toggle("btn-primary", isSel);
+            btn.classList.toggle("btn-secondary", !isSel);
+            if (isSel) {
+                totalSamples += Number(dist[String(cid)] ?? dist[cid] ?? 0);
+            }
+        });
+        const summary = document.getElementById("subcluster-selection-summary");
+        if (summary) {
+            summary.textContent = `Selected: ${selectedSubClusters.size} cluster${selectedSubClusters.size === 1 ? "" : "s"} (${totalSamples.toLocaleString()} samples)`;
+        }
+        const runBtn = document.getElementById("run-subclustering-btn");
+        if (runBtn) {
+            runBtn.disabled = !currentClusteringId || selectedSubClusters.size === 0 || totalSamples < 2;
+        }
+    }
+
+    function subclusterActiveWaveformCluster() {
+        if (activeClusterLabel === null || activeClusterLabel === undefined) return;
+        selectedSubClusters = new Set([Number(activeClusterLabel)]);
+        updateSubClusterSelectionUI();
+        const card = document.getElementById("subcluster-studio-card");
+        if (card) {
+            setElementVisible(card, true);
+            toggleClusterStudio(true);
+            switchClusterStudioTab("split");
+            card.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+    }
+    window.subclusterActiveWaveformCluster = subclusterActiveWaveformCluster;
+
+    async function executeSubClustering() {
+        if (!currentClusteringId) {
+            SignalML.toast("Please load or run a clustering first", "warning");
+            return;
+        }
+        const parentClusters = Array.from(selectedSubClusters).sort((a, b) => a - b);
+        if (parentClusters.length === 0) {
+            SignalML.toast("Select at least one cluster to sub-cluster", "warning");
+            return;
+        }
+
+        const splitMode = document.getElementById("subcluster-split-mode")?.value || "pooled";
+        const featureSpace = document.getElementById("subcluster-feature-space")?.value || "auto";
+        const algo = document.getElementById("subcluster-algo")?.value || "kmeans";
+        const reductionMethod = document.getElementById("subcluster-reduction-method")?.value || "pca";
+        const standardize = (document.getElementById("subcluster-standardize")?.value || "true") === "true";
+        const autoMerge = Boolean(document.getElementById("subcluster-auto-merge")?.checked);
+        const runName = (document.getElementById("subcluster-name")?.value || "").trim() || null;
+
+        const payload = {
+            parent_clusters: parentClusters,
+            split_mode: splitMode,
+            feature_space: featureSpace,
+            auto_merge: autoMerge,
+            name: runName,
+            algorithm: algo,
+            standardize: standardize,
+            compute_pca: true,
+            reduction_method: reductionMethod,
+            exclude_noise_silhouette: document.getElementById("cluster-exclude-noise-silhouette")?.checked ?? true
+        };
+
+        if (featureSpace === "override") {
+            const ovId = document.getElementById("subcluster-override-feature-select")?.value || "";
+            if (!ovId) {
+                SignalML.toast("Select an extracted feature set for override feature space", "error");
+                return;
+            }
+            payload.override_source_type = "features";
+            payload.override_source_id = ovId;
+        }
+
+        if (algo === "kmeans") {
+            payload.n_clusters = Number(document.getElementById("sub-kmeans-k")?.value || 2);
+            payload.n_init = Number(document.getElementById("sub-kmeans-n-init")?.value || 10);
+        } else if (algo === "dbscan") {
+            payload.eps = Number(document.getElementById("sub-dbscan-eps")?.value || 0.5);
+            payload.min_samples = Number(document.getElementById("sub-dbscan-min-samples")?.value || 5);
+        } else if (algo === "hdbscan") {
+            payload.min_cluster_size = Number(document.getElementById("sub-hdbscan-min-cluster-size")?.value || 5);
+            payload.min_samples = Number(document.getElementById("sub-hdbscan-min-samples")?.value || 5);
+            payload.cluster_selection_epsilon = Number(document.getElementById("sub-hdbscan-epsilon")?.value || 0.0);
+            payload.cluster_selection_method = document.getElementById("sub-hdbscan-method")?.value || "eom";
+        } else if (algo === "optics") {
+            payload.min_samples = Number(document.getElementById("sub-optics-min-samples")?.value || 5);
+            const maxEpsVal = document.getElementById("sub-optics-max-eps")?.value;
+            payload.max_eps = maxEpsVal ? Number(maxEpsVal) : null;
+            payload.xi = Number(document.getElementById("sub-optics-xi")?.value || 0.05);
+        } else if (algo === "idec") {
+            payload.model_id = document.getElementById("sub-idec-model-select")?.value || null;
+            payload.n_clusters = Number(document.getElementById("sub-idec-k")?.value || 3);
+            payload.epochs = Number(document.getElementById("sub-idec-epochs")?.value || 10);
+            payload.pretrain_epochs = Number(document.getElementById("sub-idec-pretrain-epochs")?.value || 3);
+            payload.gamma = Number(document.getElementById("sub-idec-gamma")?.value || 0.1);
+        }
+
+        const runBtn = document.getElementById("run-subclustering-btn");
+        if (runBtn) runBtn.disabled = true;
+        SignalML.toast(`Running ${algo.toUpperCase()} sub-clustering (${splitMode})...`, "info");
+
+        try {
+            const res = await fetch(`/api/clustering/${currentClusteringId}/subcluster`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            const data = await SignalML.safeJson(res);
+            if (!res.ok) {
+                SignalML.toast(`Sub-clustering failed: ${data.detail || data.error || res.statusText}`, "error");
+                return;
+            }
+
+            const nCreated = Array.isArray(data.child_clustering_ids) ? data.child_clustering_ids.length : 1;
+            const mergedMsg = data.merged_clustering_id ? " + merged full-dataset view created" : "";
+            SignalML.toast(`Sub-clustering completed (${nCreated} child run${nCreated === 1 ? "" : "s"}${mergedMsg})`, "success");
+
+            await applyLoadedRunData(data, { syncSettings: false, refreshTable: true });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+        } catch (e) {
+            SignalML.toast(`Network Error: ${e.message}`, "error");
+        } finally {
+            updateSubClusterSelectionUI();
+        }
+    }
+    window.executeSubClustering = executeSubClustering;
+
+    function collectSubClusterDescendants(treeNode, baseId, foundBase = false, acc = []) {
+        if (!treeNode) return acc;
+        const isBase = String(treeNode.id || treeNode.clustering_id) === String(baseId);
+        const inside = foundBase || isBase;
+        if (foundBase && String(treeNode.run_kind || "").toLowerCase() === "subcluster") {
+            acc.push(treeNode);
+        }
+        (treeNode.children || []).forEach(ch => collectSubClusterDescendants(ch, baseId, inside, acc));
+        return acc;
+    }
+
+    function renderLineageBar(data, treeData = null) {
+        const bar = document.getElementById("subcluster-lineage-bar");
+        const kindBadge = document.getElementById("lineage-kind-badge");
+        const crumbList = document.getElementById("lineage-breadcrumbs-list");
+        const childrenRow = document.getElementById("lineage-children-row");
+        const childrenList = document.getElementById("lineage-children-list");
+        const mergeBtn = document.getElementById("merge-subclusters-btn");
+        const mergePanel = document.getElementById("merge-subclusters-panel");
+        const analysisLink = document.getElementById("open-in-analysis-link");
+
+        if (!bar || !data) return;
+        if (analysisLink && data.clustering_id) {
+            analysisLink.href = `/cluster-analysis?clustering_id=${encodeURIComponent(data.clustering_id)}`;
+        }
+
+        const rk = String(data.run_kind || "standard").toLowerCase();
+        const breadcrumbs = (treeData && Array.isArray(treeData.ancestors) && treeData.ancestors.length > 0)
+            ? treeData.ancestors
+            : (Array.isArray(data.lineage_breadcrumbs) ? data.lineage_breadcrumbs : []);
+        const directChildren = Array.isArray(data.children) ? data.children : [];
+        const descendants = treeData && treeData.tree
+            ? collectSubClusterDescendants(treeData.tree, data.clustering_id, false, [])
+            : directChildren.filter(c => String(c.run_kind || "").toLowerCase() === "subcluster");
+
+        const shouldShow = rk !== "standard" || breadcrumbs.length > 1 || directChildren.length > 0;
+        setElementVisible(bar, shouldShow);
+        if (!shouldShow) {
+            setElementVisible(mergePanel, false);
+            return;
+        }
+
+        if (kindBadge) {
+            if (rk === "subcluster") {
+                kindBadge.className = "badge badge-accent";
+                kindBadge.textContent = `Sub-Cluster · Level ${Number(data.hierarchy_depth || 1)}`;
+            } else if (rk === "merged") {
+                kindBadge.className = "badge badge-success";
+                kindBadge.textContent = `Merged Full View · Level ${Number(data.hierarchy_depth || 1)}`;
+            } else {
+                kindBadge.className = "badge";
+                kindBadge.textContent = "Root Run";
+            }
+        }
+
+        if (crumbList) {
+            crumbList.innerHTML = breadcrumbs.map((b, idx) => {
+                const sep = idx > 0 ? `<span class="text-muted mx-1">&rsaquo;</span>` : "";
+                const bKind = String(b.run_kind || "standard").toLowerCase();
+                let lbl = bKind === "subcluster"
+                    ? `Sub: C${b.label_prefix || (b.parent_clusters || []).join("+")}`
+                    : (bKind === "merged" ? "Merged" : "Root");
+                const algoTxt = b.algorithm ? String(b.algorithm).toUpperCase() : "";
+                const nTxt = b.num_samples !== null && b.num_samples !== undefined ? ` · ${Number(b.num_samples).toLocaleString()}` : "";
+                const fullLbl = `${lbl}${algoTxt ? ` (${algoTxt}${nTxt})` : ""}`;
+                if (b.current) {
+                    return `${sep}<span class="badge badge-accent fw-600">${escapeHtmlSafe(fullLbl)}</span>`;
+                }
+                if (b.deleted) {
+                    return `${sep}<span class="badge text-muted" style="font-style:italic;">${escapeHtmlSafe(fullLbl)} (Deleted)</span>`;
+                }
+                return `${sep}<button type="button" class="btn btn-ghost btn-xs" onclick="loadClusteringRun('${escapeHtmlSafe(b.clustering_id)}')">${escapeHtmlSafe(fullLbl)}</button>`;
+            }).join("");
+        }
+
+        if (directChildren.length > 0 && childrenRow && childrenList) {
+            setElementVisible(childrenRow, true);
+            childrenList.innerHTML = directChildren.map(ch => {
+                const chKind = String(ch.run_kind || "subcluster").toLowerCase();
+                const lbl = chKind === "merged"
+                    ? `Merged (${ch.label_prefix || "Full"})`
+                    : `Sub: C${ch.label_prefix || (ch.parent_clusters || []).join("+")}`;
+                const nStr = ch.num_samples !== null && ch.num_samples !== undefined ? ` (${Number(ch.num_samples).toLocaleString()})` : "";
+                const btnCls = chKind === "merged" ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs";
+                return `<button type="button" class="${btnCls}" onclick="loadClusteringRun('${escapeHtmlSafe(ch.clustering_id)}')">${escapeHtmlSafe(lbl + nStr)}</button>`;
+            }).join("");
+        } else if (childrenRow) {
+            setElementVisible(childrenRow, false);
+        }
+
+        const hasSubChildren = descendants.length > 0;
+        setElementVisible(mergeBtn, hasSubChildren);
+        if (!hasSubChildren) {
+            setElementVisible(mergePanel, false);
+        } else {
+            const boxContainer = document.getElementById("merge-children-checkboxes");
+            if (boxContainer) {
+                boxContainer.innerHTML = descendants.map(ch => {
+                    const chId = ch.clustering_id || ch.id;
+                    const pref = ch.label_prefix || (ch.parent_clusters || []).join("+");
+                    const nStr = ch.num_samples !== null && ch.num_samples !== undefined ? `${Number(ch.num_samples).toLocaleString()} pts` : "";
+                    const depthStr = `L${Number(ch.hierarchy_depth || 1)}`;
+                    return `
+                        <label class="check text-xs text-secondary" style="padding: 4px 8px; border: 1px solid var(--border-default); border-radius: var(--radius-sm);">
+                            <input type="checkbox" class="merge-child-cb" value="${escapeHtmlSafe(chId)}">
+                            <span><strong>C${escapeHtmlSafe(pref)}</strong> (${escapeHtmlSafe(String(ch.algorithm || '').toUpperCase())}, ${depthStr}${nStr ? ', ' + nStr : ''})</span>
+                        </label>
+                    `;
+                }).join("");
+            }
+        }
+    }
+
+    function toggleMergePanel(forceState = null) {
+        const panel = document.getElementById("merge-subclusters-panel");
+        if (!panel) return;
+        const currentlyHidden = panel.classList.contains("is-hidden") || panel.style.display === "none";
+        const show = forceState !== null ? Boolean(forceState) : currentlyHidden;
+        setElementVisible(panel, show);
+    }
+    window.toggleMergePanel = toggleMergePanel;
+
+    async function executeMergeSubClusters() {
+        if (!currentClusteringId) return;
+        const checked = Array.from(document.querySelectorAll(".merge-child-cb:checked")).map(cb => cb.value);
+        const recomputeProj = Boolean(document.getElementById("merge-recompute-projection")?.checked);
+
+        const payload = {
+            child_clustering_ids: checked.length > 0 ? checked : null,
+            recompute_projection: recomputeProj
+        };
+
+        const btn = document.getElementById("confirm-merge-subclusters-btn");
+        if (btn) btn.disabled = true;
+        SignalML.toast("Merging sub-clusters into full-dataset view...", "info");
+
+        try {
+            const res = await fetch(`/api/clustering/${currentClusteringId}/merge_subclusters`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            const data = await SignalML.safeJson(res);
+            if (!res.ok) {
+                SignalML.toast(`Merge failed: ${data.detail || data.error || res.statusText}`, "error");
+                return;
+            }
+            setElementVisible(document.getElementById("merge-subclusters-panel"), false);
+            SignalML.toast("Merged full-dataset hierarchical clustering created", "success");
+            await applyLoadedRunData(data, { syncSettings: false, refreshTable: true });
+        } catch (e) {
+            SignalML.toast(`Network Error: ${e.message}`, "error");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+    window.executeMergeSubClusters = executeMergeSubClusters;
+
+    async function refreshClusteringTree(clusteringId) {
+        if (!clusteringId) return;
+        try {
+            const res = await fetch(`/api/clustering/${clusteringId}/tree`);
+            if (!res.ok) return;
+            const treeData = await SignalML.safeJson(res);
+            if (clusteringId === currentClusteringId) {
+                currentTreeData = treeData;
+                renderLineageBar(currentRunData, treeData);
+            }
+        } catch (e) {
+            console.error("Failed to fetch clustering tree:", e);
+        }
+    }
+
+    async function applyLoadedRunData(data, options = {}) {
+        const syncSettings = options.syncSettings !== false;
+        const preserveQueryFeature = Boolean(options.preserveQueryFeature);
+        const refreshTable = Boolean(options.refreshTable);
+
+        currentRunData = data;
+        currentClusteringId = data.clustering_id;
+        currentClusterLabelMap = (data && data.cluster_label_map && typeof data.cluster_label_map === "object")
+            ? data.cluster_label_map
+            : {};
+        currentTreeData = null;
+        lastLoadedReductionMethod = String(data.reduction_method || data.params?.reduction_method || "pca").toLowerCase();
+        enableExportButton(true);
+        enableReprojectButton(true);
+
+        const reprojHint = document.getElementById("reproject-status-hint");
+        if (reprojHint) {
+            reprojHint.className = "form-hint";
+            reprojHint.textContent = "Switch PCA / t-SNE / UMAP or click Refresh Projection to re-project without re-clustering.";
+        }
+
+        if (syncSettings) {
+            await applyClusteringSettingsFromRun(data, preserveQueryFeature);
+        }
+
+        if (Array.isArray(data.available_extra_columns)) {
+            renderExtraColumns(data.available_extra_columns);
+        } else {
+            await updateExtraColumnsForSelectedSource();
+        }
+
+        // Update stats
+        currentMetrics = data.metrics || null;
+        updateSilhouetteDisplay();
+
+        const dist = data.cluster_distribution || {};
+        const numClusters = Object.keys(dist).length;
+        document.getElementById("metric-clusters-count").textContent = numClusters;
+        document.getElementById("metric-clusters-dist").textContent = Object.entries(dist)
+            .map(([k, v]) => `${formatClusterShortTag(Number(k))}:${v}`)
+            .join(", ");
+
+        updateProjectionStatCard(data);
+        pcaVis.loadData(data);
+
+        // Render Lineage bar & Sub-Clustering Studio
+        renderLineageBar(data, null);
+        renderSubClusterStudio(data);
+        refreshClusteringTree(data.clustering_id);
+
+        // Render Waveform pills & select first cluster
+        renderClusterPills(dist);
+        const clusterKeys = Object.keys(dist);
+        if (clusterKeys.length > 0) {
+            selectClusterGroup(Number(clusterKeys[0]));
+        }
+
+        // Populate Probability Inspector
+        updateInspectorData(data);
+
+        if (refreshTable) {
+            await loadSavedClusterings();
+        }
+    }
+
     async function loadClusteringRun(clusteringId, silent = false) {
         try {
             if (!silent) SignalML.toast("Loading clustering run...", "info");
@@ -1598,48 +2860,12 @@
                 return;
             }
 
-            currentClusteringId = data.clustering_id;
-            lastLoadedReductionMethod = String(data.reduction_method || data.params?.reduction_method || "pca").toLowerCase();
-            enableExportButton(true);
-            enableReprojectButton(true);
-            const reprojHintLoad = document.getElementById("reproject-status-hint");
-            if (reprojHintLoad) {
-                reprojHintLoad.className = "form-hint";
-                reprojHintLoad.textContent = "Switch PCA / t-SNE / UMAP or click Refresh Projection to re-project without re-clustering.";
-            }
-
-            // Populate Clustering settings panel from saved run configuration before fallback extra-col lookup
             const hasQueryFeature = silent && new URLSearchParams(window.location.search).has("feature_id");
-            await applyClusteringSettingsFromRun(data, hasQueryFeature);
-
-            if (Array.isArray(data.available_extra_columns)) {
-                renderExtraColumns(data.available_extra_columns);
-            } else {
-                await updateExtraColumnsForSelectedSource();
-            }
-
-            // Update stats
-            currentMetrics = data.metrics || null;
-            updateSilhouetteDisplay();
-
-            const dist = data.cluster_distribution || {};
-            const numClusters = Object.keys(dist).length;
-            document.getElementById("metric-clusters-count").textContent = numClusters;
-            document.getElementById("metric-clusters-dist").textContent = Object.entries(dist).map(([k, v]) => `C${k}:${v}`).join(", ");
-
-            updateProjectionStatCard(data);
-
-            pcaVis.loadData(data);
-
-            // Render Waveform pills & select first cluster
-            renderClusterPills(dist);
-            const clusterKeys = Object.keys(dist);
-            if (clusterKeys.length > 0) {
-                selectClusterGroup(Number(clusterKeys[0]));
-            }
-
-            // Populate Probability Inspector
-            updateInspectorData(data);
+            await applyLoadedRunData(data, {
+                syncSettings: true,
+                preserveQueryFeature: hasQueryFeature,
+                refreshTable: false
+            });
 
             if (!silent) {
                 SignalML.toast("Clustering and probability results loaded", "success");
@@ -1666,8 +2892,15 @@
             SignalML.toast("Clustering run deleted", "success");
             if (currentClusteringId === clusteringId) {
                 currentClusteringId = null;
+                currentRunData = null;
+                currentClusterLabelMap = {};
+                currentTreeData = null;
+                selectedSubClusters.clear();
+                selectedMergeClusters.clear();
                 enableExportButton(false);
                 enableReprojectButton(false);
+                setElementVisible(document.getElementById("subcluster-lineage-bar"), false);
+                setElementVisible(document.getElementById("subcluster-studio-card"), false);
                 const inspectorCard = document.getElementById("cluster-inspector-card");
                 if (inspectorCard) {
                     inspectorCard.classList.add("is-hidden");

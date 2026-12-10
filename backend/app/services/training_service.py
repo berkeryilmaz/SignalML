@@ -22,6 +22,11 @@ from sklearn.metrics import (
 from app.core.config import MODELS_DIR, CHECKPOINTS_DIR, DATASETS_DIR, resolve_storage_path
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
+from app.services.split_utils import (
+    apply_random_seed,
+    compute_train_val_test_split,
+    slice_array_or_list as _slice_data,
+)
 from app.services.keras_model_builder import (
     KerasModelBuilder,
     ClusteringLayer,
@@ -677,12 +682,69 @@ class TrainingService:
         prep.output_targets = output_tensors
         return prep
 
+    @staticmethod
+    def _dataset_sample_count(X_data: Any) -> int:
+        if X_data is None:
+            return 0
+        if isinstance(X_data, list):
+            return int(len(X_data[0])) if X_data and X_data[0] is not None else 0
+        return int(len(X_data))
+
+    @classmethod
+    def _load_external_split_dataset(
+        cls,
+        model: keras.Model,
+        dataset_id: str,
+        model_record: Optional[Dict[str, Any]] = None,
+        is_idec: bool = False,
+        label: str = "External",
+    ):
+        """Loads and aligns an external validation or test dataset using the same input/target coercion as training."""
+        X_ext, y_ext, _ = cls.prepare_model_inputs(model, dataset_id, model_record=model_record)
+        if cls._dataset_sample_count(X_ext) == 0:
+            raise ValueError(f"{label} dataset ({dataset_id}) is empty")
+        if not is_idec and y_ext is None:
+            y_ext = X_ext.copy() if not isinstance(X_ext, list) else X_ext[0].copy()
+        return X_ext, y_ext
+
+    @staticmethod
+    def _finalize_split_info(
+        split_info: Dict[str, Any],
+        val_count: int,
+        test_count: int,
+        val_dataset_id: Optional[str],
+        test_dataset_id: Optional[str],
+        has_val: bool,
+        has_test: bool,
+    ) -> Dict[str, Any]:
+        train_count = int(split_info.get("train_count", 0))
+        val_count = int(val_count)
+        test_count = int(test_count)
+        total_used = train_count + val_count + test_count
+        split_info["train_count"] = train_count
+        split_info["val_count"] = val_count
+        split_info["test_count"] = test_count
+        split_info["total_samples"] = total_used
+        if total_used > 0:
+            split_info["train_ratio"] = round(train_count / total_used, 4)
+            split_info["val_ratio"] = round(val_count / total_used, 4)
+            split_info["test_ratio"] = round(test_count / total_used, 4)
+        split_info["val_dataset_id"] = val_dataset_id
+        split_info["test_dataset_id"] = test_dataset_id
+        split_info["external_val"] = bool(val_dataset_id)
+        split_info["external_test"] = bool(test_dataset_id)
+        split_info["evaluated_on"] = "test" if has_test else ("val" if has_val else "train")
+        return split_info
+
     @classmethod
     def _run_training_worker(cls, job: TrainingJob):
         job.status = "running"
         job.start_time = time.time()
 
         try:
+            # Apply deterministic PRNG seeds across Python, NumPy, TensorFlow, and Keras
+            seed = apply_random_seed(job.config.get("seed", 42))
+
             # Load model record
             with get_db_connection() as conn:
                 row = conn.execute("SELECT * FROM models WHERE id = ?", (job.model_id,)).fetchone()
@@ -812,9 +874,14 @@ class TrainingService:
                             clustering_layer = layer
                             break
 
+            val_dataset_id = (str(job.config.get("val_dataset_id") or "").strip()) or None
+            test_dataset_id = (str(job.config.get("test_dataset_id") or "").strip()) or None
             val_split = float(job.config.get("val_split", 0.2))
+            test_split = float(job.config.get("test_split", 0.0))
+            effective_val_split = 0.0 if val_dataset_id else val_split
+            effective_test_split = 0.0 if test_dataset_id else test_split
             shuffle = bool(job.config.get("shuffle", True))
-            seed = job.config.get("seed", 42)
+            stratify = bool(job.config.get("stratify", False))
             batch_size = int(job.config.get("batch_size", 32))
             epochs = int(job.config.get("epochs", 20))
             opt_name = job.config.get("optimizer", "adam")
@@ -830,18 +897,42 @@ class TrainingService:
                 k = getattr(clustering_layer, "n_clusters", n_clusters)
 
                 n_samples = len(X[0]) if isinstance(X, list) else len(X)
-                if val_split > 0.0 and n_samples > 4:
-                    idx_train, idx_val = train_test_split(
-                        np.arange(n_samples), test_size=val_split, shuffle=shuffle, random_state=seed
+                idx_train, idx_val, idx_test, split_info = compute_train_val_test_split(
+                    n_samples=n_samples,
+                    val_split=effective_val_split,
+                    test_split=effective_test_split,
+                    shuffle=shuffle,
+                    seed=seed,
+                    stratify=False,
+                )
+                X_train = _slice_data(X, idx_train)
+                if val_dataset_id:
+                    X_val, _ = cls._load_external_split_dataset(
+                        model, val_dataset_id, model_record=model_record, is_idec=True, label="Validation"
                     )
-                    if isinstance(X, list):
-                        X_train = [arr[idx_train] for arr in X]
-                        X_val = [arr[idx_val] for arr in X]
-                    else:
-                        X_train, X_val = X[idx_train], X[idx_val]
+                    val_count = cls._dataset_sample_count(X_val)
                 else:
-                    X_train = X
-                    X_val = None
+                    X_val = _slice_data(X, idx_val) if idx_val is not None else None
+                    val_count = int(split_info.get("val_count", 0))
+
+                if test_dataset_id:
+                    X_test, _ = cls._load_external_split_dataset(
+                        model, test_dataset_id, model_record=model_record, is_idec=True, label="Test"
+                    )
+                    test_count = cls._dataset_sample_count(X_test)
+                else:
+                    X_test = _slice_data(X, idx_test) if idx_test is not None else None
+                    test_count = int(split_info.get("test_count", 0))
+
+                split_info = cls._finalize_split_info(
+                    split_info=split_info,
+                    val_count=val_count,
+                    test_count=test_count,
+                    val_dataset_id=val_dataset_id,
+                    test_dataset_id=test_dataset_id,
+                    has_val=X_val is not None,
+                    has_test=X_test is not None,
+                )
 
                 recon_target = X_train[0] if isinstance(X_train, list) else X_train
                 recon_val_target = (X_val[0] if isinstance(X_val, list) else X_val) if X_val is not None else None
@@ -864,6 +955,7 @@ class TrainingService:
                             batch_size=batch_size,
                             epochs=pretrain_epochs,
                             validation_data=ae_val,
+                            shuffle=shuffle,
                             verbose=0
                         )
                     except Exception:
@@ -949,6 +1041,7 @@ class TrainingService:
                         epochs=next_epoch,
                         initial_epoch=current_epoch,
                         validation_data=val_data,
+                        shuffle=shuffle,
                         callbacks=callbacks,
                         verbose=0
                     )
@@ -990,8 +1083,8 @@ class TrainingService:
                 if job.status == "failed":
                     return
 
-                # 5. Rich IDEC Evaluation Metrics
-                eval_X = X_val if X_val is not None else X_train
+                # 5. Rich IDEC Evaluation Metrics (prefer held-out test set, then val, then train)
+                eval_X = X_test if X_test is not None else (X_val if X_val is not None else X_train)
                 y_pred = model.predict(eval_X, verbose=0)
                 q_eval = y_pred[clustering_out_idx] if isinstance(y_pred, list) else y_pred
                 recon_eval = y_pred[recon_out_idx] if isinstance(y_pred, list) else y_pred
@@ -1023,7 +1116,9 @@ class TrainingService:
                     "mean_cluster_confidence": round(cluster_conf, 4),
                     "cluster_distribution": {str(k): int(v) for k, v in zip(unique_c, counts_c)},
                     "reconstruction_mse": round(rec_mse, 6),
-                    "reconstruction_mae": round(rec_mae, 6)
+                    "reconstruction_mae": round(rec_mae, 6),
+                    "evaluated_on": split_info["evaluated_on"],
+                    "split_info": split_info,
                 }
                 if sil_score is not None:
                     evaluation_results["silhouette_score"] = round(sil_score, 4)
@@ -1036,33 +1131,50 @@ class TrainingService:
                     if task_type not in ("reconstruction", "regression"):
                         task_type = "regression"
 
-                X_val = None
-                y_train = None
-                y_val = None
-                validation_data = None
-
                 n_samples = len(X[0]) if isinstance(X, list) else len(X)
-                if val_split > 0.0 and n_samples > 4:
-                    indices = np.arange(n_samples)
-                    train_idx, val_idx = train_test_split(
-                        indices, test_size=val_split, shuffle=shuffle, random_state=seed
-                    )
-                    if isinstance(X, list):
-                        X_train = [arr[train_idx] for arr in X]
-                        X_val = [arr[val_idx] for arr in X]
-                    else:
-                        X_train = X[train_idx]
-                        X_val = X[val_idx]
+                strat_labels = y if (stratify and task_type == "classification") else None
+                train_idx, val_idx, test_idx, split_info = compute_train_val_test_split(
+                    n_samples=n_samples,
+                    val_split=effective_val_split,
+                    test_split=effective_test_split,
+                    shuffle=shuffle,
+                    seed=seed,
+                    stratify=stratify,
+                    labels=strat_labels,
+                )
 
-                    if isinstance(y, list):
-                        y_train = [arr[train_idx] if arr is not None else None for arr in y]
-                        y_val = [arr[val_idx] if arr is not None else None for arr in y]
-                    else:
-                        y_train = y[train_idx] if y is not None else None
-                        y_val = y[val_idx] if y is not None else None
-                    validation_data = (X_val, y_val)
+                X_train = _slice_data(X, train_idx)
+                y_train = _slice_data(y, train_idx)
+                if val_dataset_id:
+                    X_val, y_val = cls._load_external_split_dataset(
+                        model, val_dataset_id, model_record=model_record, is_idec=False, label="Validation"
+                    )
+                    val_count = cls._dataset_sample_count(X_val)
                 else:
-                    X_train, y_train = X, y
+                    X_val = _slice_data(X, val_idx) if val_idx is not None else None
+                    y_val = _slice_data(y, val_idx) if val_idx is not None else None
+                    val_count = int(split_info.get("val_count", 0))
+
+                if test_dataset_id:
+                    X_test, y_test = cls._load_external_split_dataset(
+                        model, test_dataset_id, model_record=model_record, is_idec=False, label="Test"
+                    )
+                    test_count = cls._dataset_sample_count(X_test)
+                else:
+                    X_test = _slice_data(X, test_idx) if test_idx is not None else None
+                    y_test = _slice_data(y, test_idx) if test_idx is not None else None
+                    test_count = int(split_info.get("test_count", 0))
+
+                split_info = cls._finalize_split_info(
+                    split_info=split_info,
+                    val_count=val_count,
+                    test_count=test_count,
+                    val_dataset_id=val_dataset_id,
+                    test_dataset_id=test_dataset_id,
+                    has_val=X_val is not None,
+                    has_test=X_test is not None,
+                )
+                validation_data = (X_val, y_val) if X_val is not None else None
 
                 if y_train is not None:
                     y_tr_arr = (
@@ -1169,6 +1281,7 @@ class TrainingService:
                     batch_size=batch_size,
                     epochs=epochs,
                     validation_data=validation_data,
+                    shuffle=shuffle,
                     callbacks=callbacks,
                     verbose=0
                 )
@@ -1176,9 +1289,13 @@ class TrainingService:
                 if job.status == "failed":
                     return
 
-                # Run evaluation on validation set or training set
-                eval_X = X_val if validation_data is not None else X_train
-                eval_y = y_val if validation_data is not None else y_train
+                # Run evaluation on held-out test set if present, else validation set, else training set
+                if X_test is not None:
+                    eval_X, eval_y = X_test, y_test
+                elif validation_data is not None:
+                    eval_X, eval_y = X_val, y_val
+                else:
+                    eval_X, eval_y = X_train, y_train
 
                 y_pred = model.predict(eval_X, verbose=0)
                 eval_task_type = "regression" if is_recon_or_reg else task_type
@@ -1186,6 +1303,8 @@ class TrainingService:
                     evaluation_results = cls._compute_evaluation_metrics(eval_y, y_pred, eval_task_type)
                 except Exception as e:
                     evaluation_results = {"info": f"Multi-output evaluation completed: {str(e)}"}
+                evaluation_results["evaluated_on"] = split_info["evaluated_on"]
+                evaluation_results["split_info"] = split_info
                 job.evaluation = evaluation_results
 
             # Save updated trained model weights as long as weights are finite

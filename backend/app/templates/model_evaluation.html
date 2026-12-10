@@ -49,6 +49,712 @@
 
 {% block scripts %}
 <script>
+    let allModelRuns = [];
+    let allLoadedModels = [];
+    let currentModelMeta = null;
+    let selectedRunIndex = 0;
+    let evalLossChart = null;
+    let evalMetricChart = null;
+
+    const EVAL_SERIES_PALETTE = [
+        "#0090ff", "#e5484d", "#30a46c", "#8e4ec6",
+        "#ffc53d", "#00b8d9", "#f76b15", "#e93d82"
+    ];
+
+    function escapeHtml(value) {
+        return String(value == null ? "" : value)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
+    function sanitizeNum(v) {
+        return (typeof v === "number" && !isNaN(v) && isFinite(v)) ? v : null;
+    }
+
+    function destroyEvalCharts() {
+        if (evalLossChart) {
+            try { evalLossChart.destroy(); } catch (e) { /* ignore */ }
+            evalLossChart = null;
+        }
+        if (evalMetricChart) {
+            try { evalMetricChart.destroy(); } catch (e) { /* ignore */ }
+            evalMetricChart = null;
+        }
+    }
+
+    function isLossKey(key) {
+        const lk = String(key || "").toLowerCase();
+        return lk.includes("loss") || lk === "kld" || lk.includes("kld_");
+    }
+
+    function formatHistoryKeyLabel(key) {
+        const raw = String(key || "");
+        const isVal = raw.toLowerCase().startsWith("val_");
+        const base = isVal ? raw.slice(4) : raw;
+        const prefix = isVal ? "Validation" : "Training";
+        const upperMap = {
+            mae: "MAE",
+            mse: "MSE",
+            rmse: "RMSE",
+            r2: "R²",
+            kld: "KLD",
+            auc: "AUC",
+            acc: "Accuracy",
+            accuracy: "Accuracy",
+            loss: "Loss"
+        };
+        const lb = base.toLowerCase();
+        if (upperMap[lb]) {
+            return `${prefix} ${upperMap[lb]}`;
+        }
+        const pretty = base
+            .split("_")
+            .filter(Boolean)
+            .map(part => {
+                const lp = part.toLowerCase();
+                if (upperMap[lp]) return upperMap[lp];
+                return lp.charAt(0).toUpperCase() + lp.slice(1);
+            })
+            .join(" ");
+        return `${prefix} ${pretty || raw}`;
+    }
+
+    function splitHistorySeries(historyObj) {
+        const hist = (historyObj && typeof historyObj === "object") ? historyObj : {};
+        const lossKeys = [];
+        const metricKeys = [];
+
+        Object.entries(hist).forEach(([key, arr]) => {
+            if (!Array.isArray(arr) || arr.length === 0) return;
+            const hasFinite = arr.some(v => typeof v === "number" && isFinite(v));
+            if (!hasFinite) return;
+            if (isLossKey(key)) {
+                lossKeys.push(key);
+            } else {
+                metricKeys.push(key);
+            }
+        });
+
+        const lossPriority = { loss: 0, val_loss: 1 };
+        lossKeys.sort((a, b) => {
+            const pa = lossPriority[a] !== undefined ? lossPriority[a] : 10;
+            const pb = lossPriority[b] !== undefined ? lossPriority[b] : 10;
+            if (pa !== pb) return pa - pb;
+            return a.localeCompare(b);
+        });
+
+        const metricPriority = {
+            accuracy: 0, val_accuracy: 1, acc: 2, val_acc: 3,
+            mae: 4, val_mae: 5, mse: 6, val_mse: 7, r2: 8, val_r2: 9
+        };
+        metricKeys.sort((a, b) => {
+            const pa = metricPriority[a] !== undefined ? metricPriority[a] : 20;
+            const pb = metricPriority[b] !== undefined ? metricPriority[b] : 20;
+            if (pa !== pb) return pa - pb;
+            return a.localeCompare(b);
+        });
+
+        return { lossKeys, metricKeys };
+    }
+
+    function getRunEpochCount(run) {
+        const hist = (run && run.history && typeof run.history === "object") ? run.history : {};
+        let maxLen = 0;
+        Object.values(hist).forEach(arr => {
+            if (Array.isArray(arr) && arr.length > maxLen) {
+                maxLen = arr.length;
+            }
+        });
+        if (maxLen > 0) return maxLen;
+        const cfgEpochs = run && run.config ? Number(run.config.epochs) : 0;
+        return (isFinite(cfgEpochs) && cfgEpochs > 0) ? cfgEpochs : 0;
+    }
+
+    function getRunKeyMetricLabel(run) {
+        const ev = (run && run.evaluation && typeof run.evaluation === "object") ? run.evaluation : {};
+        if (ev.accuracy !== undefined && ev.accuracy !== null && isFinite(Number(ev.accuracy))) {
+            return `Acc: ${(Number(ev.accuracy) * 100).toFixed(2)}%`;
+        }
+        if (ev.rmse !== undefined && ev.rmse !== null && isFinite(Number(ev.rmse))) {
+            return `RMSE: ${Number(ev.rmse).toFixed(4)}`;
+        }
+        if (ev.silhouette_score !== undefined && ev.silhouette_score !== null && isFinite(Number(ev.silhouette_score))) {
+            return `Silhouette: ${Number(ev.silhouette_score).toFixed(4)}`;
+        }
+        const hist = (run && run.history && typeof run.history === "object") ? run.history : {};
+        const valLoss = Array.isArray(hist.val_loss) ? hist.val_loss : [];
+        const loss = Array.isArray(hist.loss) ? hist.loss : [];
+        if (valLoss.length > 0 && isFinite(Number(valLoss[valLoss.length - 1]))) {
+            return `Val Loss: ${Number(valLoss[valLoss.length - 1]).toFixed(4)}`;
+        }
+        if (loss.length > 0 && isFinite(Number(loss[loss.length - 1]))) {
+            return `Final Loss: ${Number(loss[loss.length - 1]).toFixed(4)}`;
+        }
+        return "";
+    }
+
+    function openAcademicExportForChart(chart, titleText, subtitleText) {
+        if (!chart) {
+            SignalML.toast("Chart is not ready for export.", "error");
+            return;
+        }
+        if (!window.SignalML || !SignalML.ChartExport || typeof SignalML.ChartExport.openAcademic !== "function") {
+            SignalML.toast("Academic Chart Export module is unavailable.", "error");
+            return;
+        }
+        const prevTitle = chart.title;
+        const prevSubtitle = chart.subtitle;
+        try {
+            chart.title = { textStr: titleText };
+            chart.subtitle = { textStr: subtitleText || "" };
+            SignalML.ChartExport.openAcademic(chart);
+        } finally {
+            chart.title = prevTitle;
+            chart.subtitle = prevSubtitle;
+        }
+    }
+
+    function renderHistoryCharts(run) {
+        destroyEvalCharts();
+        const hist = (run && run.history && typeof run.history === "object") ? run.history : {};
+        const { lossKeys, metricKeys } = splitHistorySeries(hist);
+
+        if (lossKeys.length === 0 && metricKeys.length === 0) {
+            return;
+        }
+
+        if (window.SignalML && typeof window.SignalML.chartTheme === "function") {
+            window.SignalML.chartTheme();
+        }
+
+        const modelName = (currentModelMeta && currentModelMeta.name) ? currentModelMeta.name : "Model";
+        const shortId = run && run.id ? String(run.id).slice(0, 8) : "run";
+        const epochCount = getRunEpochCount(run);
+        const subtitleText = `Run ${shortId}${epochCount > 0 ? ` · ${epochCount} epochs` : ""}`;
+
+        if (lossKeys.length > 0 && document.getElementById("eval-loss-chart")) {
+            const lossSeries = lossKeys.map((key, idx) => {
+                const isVal = key.toLowerCase().startsWith("val_");
+                const arr = hist[key] || [];
+                return {
+                    name: formatHistoryKeyLabel(key),
+                    data: arr.map((v, i) => [i + 1, sanitizeNum(v)]),
+                    color: EVAL_SERIES_PALETTE[idx % EVAL_SERIES_PALETTE.length],
+                    dashStyle: isVal ? "ShortDash" : "Solid",
+                    lineWidth: 2,
+                    marker: { enabled: arr.length <= 25, radius: 3 }
+                };
+            });
+
+            evalLossChart = Highcharts.chart("eval-loss-chart", {
+                chart: {
+                    type: "spline",
+                    backgroundColor: "transparent",
+                    height: 320
+                },
+                title: { text: null },
+                credits: { enabled: false },
+                xAxis: {
+                    title: { text: "Epoch" },
+                    allowDecimals: false
+                },
+                yAxis: {
+                    title: { text: "Loss" },
+                    labels: {
+                        formatter: function () {
+                            return (typeof this.value === "number") ? this.value.toFixed(4) : this.value;
+                        }
+                    }
+                },
+                tooltip: {
+                    shared: true,
+                    crosshairs: true,
+                    valueDecimals: 4,
+                    headerFormat: '<span style="font-size: 11px;">Epoch <b>{point.key}</b></span><br/>'
+                },
+                legend: { enabled: true },
+                series: lossSeries
+            });
+
+            const lossBtn = document.getElementById("eval-export-loss-btn");
+            if (lossBtn) {
+                lossBtn.onclick = () => {
+                    openAcademicExportForChart(
+                        evalLossChart,
+                        `${modelName} Run ${shortId} Loss Curve`,
+                        subtitleText
+                    );
+                };
+            }
+        }
+
+        if (metricKeys.length > 0 && document.getElementById("eval-metric-chart")) {
+            const allAccuracy = metricKeys.every(k => {
+                const lk = k.toLowerCase();
+                return lk.includes("accuracy") || lk === "acc" || lk === "val_acc";
+            });
+            const allMae = metricKeys.every(k => k.toLowerCase().includes("mae"));
+            const yAxisTitle = allAccuracy ? "Accuracy" : (allMae ? "MAE" : "Metric");
+
+            const metricSeries = metricKeys.map((key, idx) => {
+                const isVal = key.toLowerCase().startsWith("val_");
+                const arr = hist[key] || [];
+                return {
+                    name: formatHistoryKeyLabel(key),
+                    data: arr.map((v, i) => [i + 1, sanitizeNum(v)]),
+                    color: EVAL_SERIES_PALETTE[(idx + 2) % EVAL_SERIES_PALETTE.length],
+                    dashStyle: isVal ? "ShortDash" : "Solid",
+                    lineWidth: 2,
+                    marker: { enabled: arr.length <= 25, radius: 3 }
+                };
+            });
+
+            const yAxisConfig = {
+                title: { text: yAxisTitle },
+                labels: {
+                    formatter: function () {
+                        if (typeof this.value !== "number") return this.value;
+                        if (allAccuracy && this.value >= 0 && this.value <= 1.0) {
+                            return (this.value * 100).toFixed(0) + "%";
+                        }
+                        return this.value.toFixed(4);
+                    }
+                }
+            };
+            if (allAccuracy) {
+                yAxisConfig.min = 0;
+                yAxisConfig.max = 1.0;
+            }
+
+            evalMetricChart = Highcharts.chart("eval-metric-chart", {
+                chart: {
+                    type: "spline",
+                    backgroundColor: "transparent",
+                    height: 320
+                },
+                title: { text: null },
+                credits: { enabled: false },
+                xAxis: {
+                    title: { text: "Epoch" },
+                    allowDecimals: false
+                },
+                yAxis: yAxisConfig,
+                tooltip: {
+                    shared: true,
+                    crosshairs: true,
+                    headerFormat: '<span style="font-size: 11px;">Epoch <b>{point.key}</b></span><br/>',
+                    pointFormatter: function () {
+                        const isAcc = this.series.name.toLowerCase().includes("accur");
+                        let valStr = (typeof this.y === "number") ? this.y.toFixed(4) : this.y;
+                        if (isAcc && typeof this.y === "number" && this.y >= 0 && this.y <= 1.0) {
+                            valStr += ` (${(this.y * 100).toFixed(2)}%)`;
+                        }
+                        return `<span style="color:${this.color}">\u25CF</span> ${this.series.name}: <b>${valStr}</b><br/>`;
+                    }
+                },
+                legend: { enabled: true },
+                series: metricSeries
+            });
+
+            const metricBtn = document.getElementById("eval-export-metric-btn");
+            if (metricBtn) {
+                metricBtn.onclick = () => {
+                    openAcademicExportForChart(
+                        evalMetricChart,
+                        `${modelName} Run ${shortId} Metrics Curve`,
+                        subtitleText
+                    );
+                };
+            }
+        }
+    }
+
+    function renderSelectedRun(runIdx) {
+        const container = document.getElementById("eval-content-area");
+        if (!container) return;
+
+        destroyEvalCharts();
+
+        if (!Array.isArray(allModelRuns) || allModelRuns.length === 0) {
+            container.innerHTML = `
+                <div class="card">
+                    <div class="empty-state">
+                        ${SignalML.icon('flask-conical', 'icon-xl')}
+                        <div class="empty-state-title">No completed training runs recorded</div>
+                        <div class="empty-state-hint">Go to <a href="/training" class="text-accent">Training</a> to run an experiment.</div>
+                    </div>
+                </div>
+            `;
+            return;
+        }
+
+        const safeIdx = Math.max(0, Math.min(allModelRuns.length - 1, Number(runIdx) || 0));
+        selectedRunIndex = safeIdx;
+        const selectedRun = allModelRuns[safeIdx];
+        const evalData = selectedRun.evaluation || {};
+        const isCompleted = selectedRun.status === "completed";
+        const statusBadgeClass = isCompleted ? "status-badge success" : "status-badge error";
+
+        let html = "";
+
+        // 1. Past Training Run Selector Bar
+        html += `
+            <div class="card mb-6" id="eval-run-selector-card">
+                <div class="row-between flex-wrap gap-3">
+                    <div class="row gap-2 align-items-center">
+                        ${SignalML.icon('history')}
+                        <span class="fw-600">Training Run Selector</span>
+                        <span class="badge badge-mono">${allModelRuns.length} run${allModelRuns.length === 1 ? "" : "s"}</span>
+                        ${safeIdx === 0 ? `<span class="badge badge-info">Latest</span>` : `<span class="badge badge-warning">Historical Run</span>`}
+                    </div>
+                    <div style="flex: 1; min-width: 280px; max-width: 640px;">
+                        <select id="eval-run-select" class="form-control" aria-label="Select training run">
+                            ${allModelRuns.map((r, idx) => {
+                                const runNum = allModelRuns.length - idx;
+                                const shortId = r.id ? String(r.id).slice(0, 8) : "unknown";
+                                const dateStr = r.created_at ? new Date(r.created_at).toLocaleString() : "Unknown date";
+                                const epochs = getRunEpochCount(r);
+                                const epochTxt = epochs > 0 ? `${epochs} ep` : "— ep";
+                                const metricTxt = getRunKeyMetricLabel(r);
+                                const latestTag = idx === 0 ? " (Latest)" : "";
+                                const label = `#${runNum}${latestTag} · ${dateStr} · ${shortId} · ${String(r.status || "unknown").toUpperCase()} · ${epochTxt}${metricTxt ? ` · ${metricTxt}` : ""}`;
+                                return `<option value="${idx}"${idx === safeIdx ? " selected" : ""}>${escapeHtml(label)}</option>`;
+                            }).join("")}
+                        </select>
+                    </div>
+                </div>
+            </div>
+        `;
+
+        // Error / Warning Banner
+        if (selectedRun.error_message || evalData.error) {
+            html += `
+                <div class="alert alert-danger mb-6">
+                    ${SignalML.icon('triangle-alert', 'icon-sm')}
+                    <div class="alert-body">
+                        <span class="alert-title">Evaluation Warning / Training Error</span>
+                        <div>${escapeHtml(selectedRun.error_message || evalData.error)}</div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // 2. Stat Cards
+        const splitInfo = evalData.split_info || null;
+        const runCfg = selectedRun.config || {};
+        const evalTargetLabel = (evalData.evaluated_on || (splitInfo && splitInfo.evaluated_on))
+            ? `${String(evalData.evaluated_on || splitInfo.evaluated_on).toUpperCase()} Split`
+            : "Validation / Test Set";
+        const runSeed = runCfg.seed !== undefined
+            ? (runCfg.seed === null ? "Random" : runCfg.seed)
+            : (runCfg.random_state !== undefined ? runCfg.random_state : "—");
+        const runEpochCount = getRunEpochCount(selectedRun);
+
+        html += `
+            <div class="stat-grid mb-6">
+                <div class="stat">
+                    <div class="stat-label">Run Status</div>
+                    <div class="stat-value"><span class="${statusBadgeClass}">${escapeHtml(String(selectedRun.status || "unknown").toUpperCase())}</span></div>
+                    <div class="stat-meta">Run ID: <span class="mono">${escapeHtml(String(selectedRun.id || "").slice(0, 8))}</span> · Seed: <span class="mono">${escapeHtml(runSeed)}</span>${runEpochCount > 0 ? ` · ${runEpochCount} ep` : ""}</div>
+                </div>
+        `;
+
+        if (evalData.task_type === "idec_clustering" || evalData.n_clusters !== undefined) {
+            const confStr = evalData.mean_cluster_confidence != null
+                ? `${(Number(evalData.mean_cluster_confidence) * 100).toFixed(1)}%`
+                : "—";
+            html += `
+                <div class="stat">
+                    <div class="stat-label">Clusters (K)</div>
+                    <div class="stat-value num">${escapeHtml(evalData.n_clusters)}</div>
+                    <div class="stat-meta">Mean Confidence: ${escapeHtml(confStr)}</div>
+                </div>
+            `;
+            if (evalData.silhouette_score != null) {
+                html += `
+                    <div class="stat">
+                        <div class="stat-label">Silhouette Score</div>
+                        <div class="stat-value num">${typeof evalData.silhouette_score === "number" ? evalData.silhouette_score.toFixed(4) : escapeHtml(evalData.silhouette_score)}</div>
+                        <div class="stat-meta">Cluster Separation</div>
+                    </div>
+                `;
+            }
+            if (evalData.reconstruction_mse !== undefined && evalData.reconstruction_mse !== null) {
+                html += `
+                    <div class="stat">
+                        <div class="stat-label">Reconstruction MSE</div>
+                        <div class="stat-value num">${escapeHtml(evalData.reconstruction_mse)}</div>
+                        <div class="stat-meta">MAE: ${evalData.reconstruction_mae !== undefined && evalData.reconstruction_mae !== null ? escapeHtml(evalData.reconstruction_mae) : "—"}</div>
+                    </div>
+                `;
+            }
+        } else if (evalData.accuracy !== undefined && evalData.accuracy !== null) {
+            html += `
+                <div class="stat">
+                    <div class="stat-label">Accuracy</div>
+                    <div class="stat-value num">${(Number(evalData.accuracy) * 100).toFixed(2)}%</div>
+                    <div class="stat-meta">${escapeHtml(evalTargetLabel)}</div>
+                </div>
+            `;
+        } else if (evalData.rmse !== undefined && evalData.rmse !== null) {
+            html += `
+                <div class="stat">
+                    <div class="stat-label">RMSE</div>
+                    <div class="stat-value num">${escapeHtml(evalData.rmse)}</div>
+                </div>
+                <div class="stat">
+                    <div class="stat-label">MAE</div>
+                    <div class="stat-value num">${evalData.mae !== undefined && evalData.mae !== null ? escapeHtml(evalData.mae) : "—"}</div>
+                </div>
+                <div class="stat">
+                    <div class="stat-label">R² Score</div>
+                    <div class="stat-value num">${escapeHtml(evalData.r2)}</div>
+                </div>
+            `;
+        }
+
+        if (splitInfo) {
+            const hasExtVal = Boolean(splitInfo.external_val || splitInfo.val_dataset_id || runCfg.val_dataset_id);
+            const hasExtTest = Boolean(splitInfo.external_test || splitInfo.test_dataset_id || runCfg.test_dataset_id);
+            const extBadges = [];
+            if (hasExtVal && hasExtTest) {
+                extBadges.push(`<span class="badge badge-info" title="External Validation and Test datasets were used">External Val &amp; Test</span>`);
+            } else if (hasExtVal) {
+                extBadges.push(`<span class="badge badge-info" title="External Validation dataset was used">External Val</span>`);
+            } else if (hasExtTest) {
+                extBadges.push(`<span class="badge badge-info" title="External Test dataset was used">External Test</span>`);
+            }
+            if (splitInfo.stratify_applied) {
+                extBadges.push(`<span class="badge badge-success">Stratified</span>`);
+            }
+
+            html += `
+                <div class="stat">
+                    <div class="stat-label">Split (Tr / Va / Te)</div>
+                    <div class="stat-value num mono text-sm">${splitInfo.train_count ?? 0} / ${splitInfo.val_count ?? 0} / ${splitInfo.test_count ?? 0}</div>
+                    <div class="stat-meta">
+                        ${Math.round((splitInfo.train_ratio || 0) * 100)}% / ${Math.round((splitInfo.val_ratio || 0) * 100)}% / ${Math.round((splitInfo.test_ratio || 0) * 100)}%
+                        ${extBadges.length > 0 ? `<div class="row gap-1 flex-wrap mt-1">${extBadges.join("")}</div>` : ""}
+                    </div>
+                </div>
+            `;
+        }
+
+        html += `</div>`;
+
+        // 3. Epoch-Based Training History Charts
+        const { lossKeys, metricKeys } = splitHistorySeries(selectedRun.history);
+        const hasLoss = lossKeys.length > 0;
+        const hasMetrics = metricKeys.length > 0;
+
+        html += `
+            <div class="card mb-6" id="eval-history-card">
+                <div class="card-title row-between flex-wrap gap-2">
+                    <span class="row gap-2 align-items-center">
+                        ${SignalML.icon('line-chart')}
+                        <span>Training History (Epoch-by-Epoch Curves)</span>
+                    </span>
+                    ${(hasLoss || hasMetrics) ? `<span class="text-xs text-muted mono">Run ${escapeHtml(String(selectedRun.id || "").slice(0, 8))} · ${runEpochCount} epochs</span>` : ""}
+                </div>
+        `;
+
+        if (!hasLoss && !hasMetrics) {
+            html += `
+                <div class="tile p-4 text-center text-secondary text-sm">
+                    No epoch-by-epoch training history was recorded for this run.
+                </div>
+            `;
+        } else {
+            const gridClass = (hasLoss && hasMetrics) ? "grid-2" : "";
+            html += `<div class="${gridClass}">`;
+
+            if (hasLoss) {
+                html += `
+                    <div class="tile p-3">
+                        <div class="row-between flex-wrap gap-2 mb-2">
+                            <span class="fw-600 text-sm">Loss Curves</span>
+                            <button type="button" id="eval-export-loss-btn" class="btn btn-secondary btn-sm" title="Open publication-ready Academic Chart Export modal for Loss curves">
+                                ${SignalML.icon('download', 'icon-xs')} <span>Academic Export</span>
+                            </button>
+                        </div>
+                        <div id="eval-loss-chart" style="width: 100%; height: 320px;"></div>
+                    </div>
+                `;
+            }
+
+            if (hasMetrics) {
+                html += `
+                    <div class="tile p-3">
+                        <div class="row-between flex-wrap gap-2 mb-2">
+                            <span class="fw-600 text-sm">Accuracy &amp; Metrics Curves</span>
+                            <button type="button" id="eval-export-metric-btn" class="btn btn-secondary btn-sm" title="Open publication-ready Academic Chart Export modal for Metrics curves">
+                                ${SignalML.icon('download', 'icon-xs')} <span>Academic Export</span>
+                            </button>
+                        </div>
+                        <div id="eval-metric-chart" style="width: 100%; height: 320px;"></div>
+                    </div>
+                `;
+            }
+
+            html += `</div>`;
+        }
+
+        html += `</div>`;
+
+        // 4. Confusion Matrix
+        if (evalData.confusion_matrix && Array.isArray(evalData.confusion_matrix) && Array.isArray(evalData.class_labels)) {
+            html += `
+                <div class="card mb-6">
+                    <div class="card-title">${SignalML.icon('grid')} <span>Confusion Matrix</span></div>
+                    <div class="table-wrap">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>True \\ Predicted</th>
+                                    ${evalData.class_labels.map(l => `<th class="num">Class ${escapeHtml(l)}</th>`).join("")}
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${evalData.confusion_matrix.map((row, i) => `
+                                    <tr>
+                                        <td><strong>Class ${escapeHtml(evalData.class_labels[i])}</strong></td>
+                                        ${row.map(v => `<td class="num mono fw-600">${escapeHtml(v)}</td>`).join("")}
+                                    </tr>
+                                `).join("")}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            `;
+        }
+
+        // 5. Classification Report (if present)
+        if (evalData.classification_report && typeof evalData.classification_report === "object") {
+            const reportEntries = Object.entries(evalData.classification_report)
+                .filter(([, val]) => val && typeof val === "object" && val.precision !== undefined);
+            if (reportEntries.length > 0) {
+                html += `
+                    <div class="card mb-6">
+                        <div class="card-title">${SignalML.icon('table-2')} <span>Classification Report</span></div>
+                        <div class="table-wrap">
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th>Class / Average</th>
+                                        <th class="num">Precision</th>
+                                        <th class="num">Recall</th>
+                                        <th class="num">F1-Score</th>
+                                        <th class="num">Support</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${reportEntries.map(([label, metrics]) => {
+                                        const isSummary = label === "macro avg" || label === "weighted avg";
+                                        const displayLabel = isSummary ? label.replace(/\b\w/g, c => c.toUpperCase()) : `Class ${label}`;
+                                        const fmt = (v) => (typeof v === "number" && isFinite(v)) ? v.toFixed(4) : "—";
+                                        const sup = (typeof metrics.support === "number" && isFinite(metrics.support)) ? Math.round(metrics.support) : "—";
+                                        return `
+                                            <tr${isSummary ? ' style="font-weight: 600;"' : ""}>
+                                                <td>${escapeHtml(displayLabel)}</td>
+                                                <td class="num mono">${fmt(metrics.precision)}</td>
+                                                <td class="num mono">${fmt(metrics.recall)}</td>
+                                                <td class="num mono">${fmt(metrics["f1-score"])}</td>
+                                                <td class="num mono">${sup}</td>
+                                            </tr>
+                                        `;
+                                    }).join("")}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                `;
+            }
+        }
+
+        // 6. Training Run History Table
+        html += `
+            <div class="card">
+                <div class="card-title">${SignalML.icon('history')} <span>Training History Runs</span></div>
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead>
+                            <tr>
+                                <th>Run ID</th>
+                                <th>Status</th>
+                                <th class="num">Epochs</th>
+                                <th class="num">Learning Rate</th>
+                                <th class="num">Split (Tr/Va/Te)</th>
+                                <th class="num">Seed</th>
+                                <th>Key Metric</th>
+                                <th>Started At</th>
+                                <th class="num">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${allModelRuns.map((r, idx) => {
+                                const cfg = r.config || {};
+                                const va = Number(cfg.val_split ?? cfg.validation_split ?? 0);
+                                const te = Number(cfg.test_split ?? 0);
+                                const tr = Math.max(0, 1 - va - te);
+                                const splitLabel = `${Math.round(tr * 100)}/${Math.round(va * 100)}/${Math.round(te * 100)}%`;
+                                const seedDisp = cfg.seed !== undefined
+                                    ? (cfg.seed === null ? "Random" : cfg.seed)
+                                    : (cfg.random_state !== undefined ? cfg.random_state : "—");
+                                const epochs = getRunEpochCount(r) || cfg.epochs || "—";
+                                const metricTxt = getRunKeyMetricLabel(r) || "—";
+                                const isSelected = idx === safeIdx;
+                                return `
+                                <tr class="eval-run-row${isSelected ? " is-selected" : ""}" data-run-index="${idx}" style="cursor: pointer;${isSelected ? " background: var(--accent-subtle);" : ""}">
+                                    <td class="mono">${escapeHtml(String(r.id || "").slice(0, 8))}...</td>
+                                    <td><span class="status-badge ${r.status === 'completed' ? 'success' : 'error'}">${escapeHtml(r.status)}</span></td>
+                                    <td class="num">${escapeHtml(epochs)}</td>
+                                    <td class="num">${escapeHtml(cfg.learning_rate || '—')}</td>
+                                    <td class="num mono text-xs">${escapeHtml(splitLabel)}</td>
+                                    <td class="num mono text-xs">${escapeHtml(seedDisp)}</td>
+                                    <td class="mono text-xs">${escapeHtml(metricTxt)}</td>
+                                    <td class="text-sm text-secondary">${r.created_at ? escapeHtml(new Date(r.created_at).toLocaleString()) : "—"}</td>
+                                    <td class="num">
+                                        ${isSelected
+                                            ? `<span class="badge badge-accent">Viewing</span>`
+                                            : `<button type="button" class="btn btn-secondary btn-xs eval-view-run-btn" data-run-index="${idx}">Inspect</button>`
+                                        }
+                                    </td>
+                                </tr>
+                            `;
+                            }).join("")}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        `;
+
+        container.innerHTML = html;
+
+        // Bind run selector dropdown
+        const runSel = document.getElementById("eval-run-select");
+        if (runSel) {
+            runSel.onchange = (e) => {
+                renderSelectedRun(Number(e.target.value));
+            };
+        }
+
+        // Bind clickable rows / Inspect buttons in history table
+        container.querySelectorAll(".eval-run-row").forEach(row => {
+            row.addEventListener("click", () => {
+                const idx = Number(row.getAttribute("data-run-index"));
+                if (isFinite(idx) && idx !== selectedRunIndex) {
+                    renderSelectedRun(idx);
+                }
+            });
+        });
+
+        // Render Highcharts epoch curves after DOM is mounted
+        renderHistoryCharts(selectedRun);
+    }
+
     async function loadBatchExtraColumns(datasetId) {
         const container = document.getElementById("batch-extra-cols-container");
         const list = document.getElementById("batch-extra-cols-list");
@@ -66,9 +772,9 @@
                 if (cols.length > 0) {
                     container.style.display = "block";
                     list.innerHTML = cols.map(c => `
-                        <label class="check text-xs text-secondary mr-2" title="Include column '${c}' from main table in CSV export">
-                            <input type="checkbox" class="batch-extra-col-cb" value="${c}" checked>
-                            <span>${c}</span>
+                        <label class="check text-xs text-secondary mr-2" title="Include column '${escapeHtml(c)}' from main table in CSV export">
+                            <input type="checkbox" class="batch-extra-col-cb" value="${escapeHtml(c)}" checked>
+                            <span>${escapeHtml(c)}</span>
                         </label>
                     `).join("");
                 } else {
@@ -93,7 +799,7 @@
             if (res.ok) {
                 const data = await SignalML.safeJson(res);
                 const datasets = Array.isArray(data) ? data : [];
-                dSel.innerHTML = datasets.map(d => `<option value="${d.id}">${d.name} (${d.row_count} samples)</option>`).join("");
+                dSel.innerHTML = datasets.map(d => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)} (${d.row_count} samples)</option>`).join("");
                 if (dSel.value) {
                     await loadBatchExtraColumns(dSel.value);
                 }
@@ -111,11 +817,18 @@
             if (res.ok) {
                 const data = await SignalML.safeJson(res);
                 const models = Array.isArray(data) ? data : [];
+                allLoadedModels = models;
                 sel.innerHTML = `<option value="">Select Model...</option>` +
-                    models.map(m => `<option value="${m.id}">${m.name} (${m.task_type})</option>`).join("");
+                    models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)} (${escapeHtml(m.task_type)})</option>`).join("");
 
                 sel.onchange = (e) => {
-                    if (e.target.value) loadEvaluation(e.target.value);
+                    if (e.target.value) {
+                        loadEvaluation(e.target.value);
+                    } else {
+                        allModelRuns = [];
+                        currentModelMeta = null;
+                        destroyEvalCharts();
+                    }
                 };
 
                 if (models.length > 0) {
@@ -129,160 +842,40 @@
     }
 
     async function loadEvaluation(modelId) {
-        const container = document.getElementById("eval-content-area");
+        currentModelMeta = allLoadedModels.find(m => String(m.id) === String(modelId)) || null;
         try {
             const res = await fetch(`/api/training/history/${modelId}`);
             if (!res.ok) return;
 
             const runsData = await SignalML.safeJson(res);
-            const runs = Array.isArray(runsData) ? runsData : [];
-            if (runs.length === 0) {
-                container.innerHTML = `
-                    <div class="card">
-                        <div class="empty-state">
-                            ${SignalML.icon('flask-conical', 'icon-xl')}
-                            <div class="empty-state-title">No completed training runs recorded</div>
-                            <div class="empty-state-hint">Go to <a href="/training" class="text-accent">Training</a> to run an experiment.</div>
-                        </div>
-                    </div>
-                `;
-                return;
-            }
-
-            const latest = runs[0];
-            const evalData = latest.evaluation || {};
-            const isCompleted = latest.status === "completed";
-            const statusBadgeClass = isCompleted ? "status-badge success" : "status-badge error";
-
-            let html = "";
-            if (latest.error_message || evalData.error) {
-                html += `
-                    <div class="alert alert-danger mb-6">
-                        ${SignalML.icon('triangle-alert', 'icon-sm')}
-                        <div class="alert-body">
-                            <span class="alert-title">Evaluation Warning / Training Error</span>
-                            <div>${latest.error_message || evalData.error}</div>
-                        </div>
-                    </div>
-                `;
-            }
-
-            html += `
-                <div class="stat-grid mb-6">
-                    <div class="stat">
-                        <div class="stat-label">Run Status</div>
-                        <div class="stat-value"><span class="${statusBadgeClass}">${latest.status.toUpperCase()}</span></div>
-                        <div class="stat-meta">Run ID: <span class="mono">${latest.id.slice(0, 8)}</span></div>
-                    </div>
-            `;
-
-            if (evalData.accuracy !== undefined && evalData.accuracy !== null) {
-                html += `
-                    <div class="stat">
-                        <div class="stat-label">Accuracy</div>
-                        <div class="stat-value num">${(evalData.accuracy * 100).toFixed(2)}%</div>
-                        <div class="stat-meta">Validation / Test Set</div>
-                    </div>
-                `;
-            } else if (evalData.rmse !== undefined && evalData.rmse !== null) {
-                html += `
-                    <div class="stat">
-                        <div class="stat-label">RMSE</div>
-                        <div class="stat-value num">${evalData.rmse}</div>
-                    </div>
-                    <div class="stat">
-                        <div class="stat-label">MAE</div>
-                        <div class="stat-value num">${evalData.mae !== undefined && evalData.mae !== null ? evalData.mae : "—"}</div>
-                    </div>
-                    <div class="stat">
-                        <div class="stat-label">R² Score</div>
-                        <div class="stat-value num">${evalData.r2}</div>
-                    </div>
-                `;
-            }
-
-            html += `</div>`;
-
-            if (evalData.confusion_matrix) {
-                html += `
-                    <div class="card mb-6">
-                        <div class="card-title">${SignalML.icon('grid')} <span>Confusion Matrix</span></div>
-                        <div class="table-wrap">
-                            <table class="data-table">
-                                <thead>
-                                    <tr>
-                                        <th>True \\ Predicted</th>
-                                        ${evalData.class_labels.map(l => `<th class="num">Class ${l}</th>`).join("")}
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    ${evalData.confusion_matrix.map((row, i) => `
-                                        <tr>
-                                            <td><strong>Class ${evalData.class_labels[i]}</strong></td>
-                                            ${row.map(v => `<td class="num mono fw-600">${v}</td>`).join("")}
-                                        </tr>
-                                    `).join("")}
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                `;
-            }
-
-            // Training Run History
-            html += `
-                <div class="card">
-                    <div class="card-title">${SignalML.icon('history')} <span>Training History Runs</span></div>
-                    <div class="table-wrap">
-                        <table class="data-table">
-                            <thead>
-                                <tr>
-                                    <th>Run ID</th>
-                                    <th>Status</th>
-                                    <th class="num">Epochs</th>
-                                    <th class="num">Learning Rate</th>
-                                    <th>Started At</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                ${runs.map(r => `
-                                    <tr>
-                                        <td class="mono">${r.id.slice(0, 8)}...</td>
-                                        <td><span class="status-badge ${r.status === 'completed' ? 'success' : 'error'}">${r.status}</span></td>
-                                        <td class="num">${r.config.epochs || '—'}</td>
-                                        <td class="num">${r.config.learning_rate || '—'}</td>
-                                        <td class="text-sm text-secondary">${new Date(r.created_at).toLocaleString()}</td>
-                                    </tr>
-                                `).join("")}
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            `;
-
-            container.innerHTML = html;
+            allModelRuns = Array.isArray(runsData) ? runsData : [];
+            selectedRunIndex = 0;
+            renderSelectedRun(0);
         } catch (e) {
             console.error(e);
         }
-        document.getElementById("download-predict-csv-btn").onclick = () => {
-            const modelId = document.getElementById("eval-model-select").value;
-            const datasetId = document.getElementById("batch-eval-dataset-select").value;
-            if (!modelId) {
-                SignalML.toast("Please select a model first", "error");
-                return;
-            }
-            if (!datasetId) {
-                SignalML.toast("Please select an evaluation dataset", "error");
-                return;
-            }
-            const checkedCols = Array.from(document.querySelectorAll('.batch-extra-col-cb:checked')).map(cb => cb.value);
-            let url = `/api/training/predict_csv/${modelId}/${datasetId}`;
-            if (checkedCols.length > 0) {
-                url += `?extra_cols=${encodeURIComponent(checkedCols.join(','))}`;
-            }
-            SignalML.toast("Generating batch prediction CSV export...", "info");
-            window.location.href = url;
-        };
+        const dlBtn = document.getElementById("download-predict-csv-btn");
+        if (dlBtn) {
+            dlBtn.onclick = () => {
+                const selectedModelId = document.getElementById("eval-model-select").value;
+                const datasetId = document.getElementById("batch-eval-dataset-select").value;
+                if (!selectedModelId) {
+                    SignalML.toast("Please select a model first", "error");
+                    return;
+                }
+                if (!datasetId) {
+                    SignalML.toast("Please select an evaluation dataset", "error");
+                    return;
+                }
+                const checkedCols = Array.from(document.querySelectorAll('.batch-extra-col-cb:checked')).map(cb => cb.value);
+                let url = `/api/training/predict_csv/${selectedModelId}/${datasetId}`;
+                if (checkedCols.length > 0) {
+                    url += `?extra_cols=${encodeURIComponent(checkedCols.join(','))}`;
+                }
+                SignalML.toast("Generating batch prediction CSV export...", "info");
+                window.location.href = url;
+            };
+        }
     }
 
     document.addEventListener("DOMContentLoaded", loadModels);

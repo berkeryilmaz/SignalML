@@ -19,6 +19,7 @@ class PivotRequest(BaseModel):
     value_col: Optional[str] = None
     agg: str = Field(default="count")
     filters: Optional[Dict[str, List[Any]]] = None
+    exclude_filters: Optional[Dict[str, List[Any]]] = None
 
 
 @router.get("/clusterings/{project_id}", response_class=SafeJSONResponse)
@@ -46,6 +47,14 @@ def get_clustering_analysis_schema(clustering_id: str):
             "dataset_id": table["dataset_id"],
             "dataset_name": table["dataset_name"],
             "algorithm": table["algorithm"],
+            "run_kind": table.get("run_kind", "standard"),
+            "parent_clustering_id": table.get("parent_clustering_id"),
+            "root_clustering_id": table.get("root_clustering_id"),
+            "parent_clusters": table.get("parent_clusters", []),
+            "hierarchy_depth": table.get("hierarchy_depth", 0),
+            "label_prefix": table.get("label_prefix"),
+            "cluster_label_map": table.get("cluster_label_map", {}),
+            "lineage": table.get("lineage", {}),
             "reduction_method": table["reduction_method"],
             "created_at": table["created_at"],
             "num_samples": table["num_samples"],
@@ -131,6 +140,7 @@ def compute_clustering_pivot(clustering_id: str, payload: PivotRequest):
             value_col=payload.value_col,
             agg=payload.agg,
             filters=payload.filters,
+            exclude_filters=payload.exclude_filters,
         )
     except HTTPException:
         raise
