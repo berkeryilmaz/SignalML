@@ -267,9 +267,9 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
         }
     },
     "saved_pipeline": {
-        "display_name": "Apply Saved Pipeline",
+        "display_name": "Load Processing Pipeline",
         "category": "Signal Preprocessing",
-        "description": "Applies a saved multi-step signal preprocessing pipeline preset",
+        "description": "Loads and applies a saved Signal Processing & Preprocessing Pipeline preset",
         "inputs": [{"name": "signals", "type": PortType.SIGNAL}],
         "outputs": [{"name": "signals", "type": PortType.SIGNAL}],
         "parameters": {

@@ -170,7 +170,7 @@ class WorkflowEditor {
         registerWfNode("gaussian_filter", "Gaussian Filter", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { sigma: 2.0, truncate: 4.0, mode: "nearest" }, "Signal Preprocessing");
         registerWfNode("round_precision", "Precision / Rounding", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { decimals: 4, mode: "round" }, "Signal Preprocessing");
         registerWfNode("handle_missing", "Missing Value Handler", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { strategy: "interpolate", fill_value: 0.0 }, "Signal Preprocessing");
-        registerWfNode("saved_pipeline", "Apply Saved Pipeline", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { pipeline_id: "" }, "Signal Preprocessing");
+        registerWfNode("saved_pipeline", "Load Processing Pipeline", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { pipeline_id: "" }, "Signal Preprocessing");
         registerWfNode("scale_min", "Min Scaler", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { mode: "divide_abs_min", scope: "row" }, "Signal Preprocessing");
         registerWfNode("scale_max", "Max Scaler", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { mode: "divide_max", scope: "row" }, "Signal Preprocessing");
         registerWfNode("normalize_l1", "L1 Normalization", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { scope: "row" }, "Signal Preprocessing");
@@ -583,7 +583,7 @@ class WorkflowEditor {
                         `;
                     } else if (k === "pipeline_id") {
                         const curPipe = String(v || "");
-                        let opts = `<option value="">Select Saved Pipeline...</option>`;
+                        let opts = `<option value="">Select Saved Processing Pipeline...</option>`;
                         for (const p of this.savedPipelines || []) {
                             const sel = p.id === curPipe ? "selected" : "";
                             opts += `<option value="${this._esc(p.id)}" ${sel}>${this._esc(p.name)} (${p.step_count ?? (p.steps ? p.steps.length : 0)} steps)</option>`;
@@ -593,7 +593,7 @@ class WorkflowEditor {
                         }
                         html += `
                             <div class="form-group">
-                                <label class="form-label">Saved Pipeline Preset</label>
+                                <label class="form-label">Saved Processing Pipeline</label>
                                 <select class="form-control wf-prop-input" data-prop="pipeline_id">${opts}</select>
                             </div>
                         `;
@@ -870,6 +870,71 @@ class WorkflowEditor {
         }
     }
 
+    loadGraphIntoCanvas(graphData) {
+        const raw = graphData || { nodes: [], links: [] };
+        const rawNodes = Array.isArray(raw.nodes) ? raw.nodes : [];
+        const rawLinks = Array.isArray(raw.links) ? raw.links : [];
+
+        // Detect whether graph is already native LiteGraph format (numeric IDs + pos)
+        const isNativeLiteGraph = rawNodes.every(
+            (n) => typeof n.id === "number" && Array.isArray(n.pos) && n.pos.length >= 2
+        ) && rawLinks.every(
+            (l) => Array.isArray(l) && typeof l[0] === "number" && typeof l[1] === "number" && typeof l[3] === "number"
+        );
+
+        if (isNativeLiteGraph) {
+            this.graph.configure(raw);
+            return;
+        }
+
+        // Rebuild cleanly for MCP / LLM-authored graphs (supports string IDs & missing pos)
+        this.graph.clear();
+        const nodeMap = {};
+        const spacingX = 270;
+        const startX = 60;
+        const startY = 140;
+
+        rawNodes.forEach((nDef, idx) => {
+            const node = LiteGraph.createNode(nDef.type);
+            if (!node) return;
+            if (Array.isArray(nDef.pos) && nDef.pos.length >= 2) {
+                node.pos = [Number(nDef.pos[0]) || 0, Number(nDef.pos[1]) || 0];
+            } else {
+                const col = idx % 4;
+                const row = Math.floor(idx / 4);
+                node.pos = [startX + col * spacingX, startY + row * 170];
+            }
+            if (nDef.title) node.title = String(nDef.title);
+            if (nDef.properties && typeof nDef.properties === "object") {
+                node.properties = { ...(node.properties || {}), ...nDef.properties };
+            }
+            this.graph.add(node);
+            nodeMap[String(nDef.id)] = node;
+        });
+
+        rawLinks.forEach((lnk) => {
+            let originId, originSlot, targetId, targetSlot;
+            if (Array.isArray(lnk) && lnk.length >= 5) {
+                originId = String(lnk[1]);
+                originSlot = Number(lnk[2]) || 0;
+                targetId = String(lnk[3]);
+                targetSlot = Number(lnk[4]) || 0;
+            } else if (lnk && typeof lnk === "object") {
+                originId = String(lnk.origin_id ?? "");
+                originSlot = Number(lnk.origin_slot ?? 0) || 0;
+                targetId = String(lnk.target_id ?? "");
+                targetSlot = Number(lnk.target_slot ?? 0) || 0;
+            } else {
+                return;
+            }
+            const srcNode = nodeMap[originId];
+            const dstNode = nodeMap[targetId];
+            if (srcNode && dstNode) {
+                srcNode.connect(originSlot, dstNode, targetSlot);
+            }
+        });
+    }
+
     async loadSelectedWorkflow() {
         const sel = document.getElementById("wf-saved-select");
         const wfId = sel ? sel.value : "";
@@ -888,7 +953,7 @@ class WorkflowEditor {
             const nameEl = document.getElementById("wf-name-input");
             if (nameEl) nameEl.value = data.name || "Saved Workflow";
 
-            this.graph.configure(data.graph || { nodes: [], links: [] });
+            this.loadGraphIntoCanvas(data.graph || { nodes: [], links: [] });
             const lastRun = data.last_run_results || {};
             this.lastRunResults = lastRun.node_results || {};
             if (lastRun.node_results) {
