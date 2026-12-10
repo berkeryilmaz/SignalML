@@ -254,6 +254,161 @@ class WorkflowEngine:
                         f"(seed={split_info['seed']})"
                     )
 
+                # 2c. Balance Classes Node
+                elif ntype in ("balance_classes", "BalanceClasses"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Balance Classes node requires input signals on slot 0.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    if signals.ndim == 1:
+                        signals = signals.reshape(-1, 1)
+                    n_total = int(signals.shape[0])
+                    if n_total < 1:
+                        raise ValueError("Balance Classes requires at least 1 sample.")
+
+                    raw_labels = get_input(1)
+                    if raw_labels is None:
+                        raw_labels = src_meta.get("labels")
+                    labels_arr = model_ops.coerce_labels(raw_labels, expected=n_total)
+
+                    raw_bcols = props.get("balance_columns", "")
+                    if isinstance(raw_bcols, (list, tuple)):
+                        bal_cols = [str(c).strip() for c in raw_bcols if str(c).strip()]
+                    else:
+                        bal_cols = [c.strip() for c in str(raw_bcols or "").split(",") if c.strip()]
+
+                    from app.services.balance_utils import (
+                        compute_group_keys,
+                        balance_samples,
+                        make_unique_sample_ids,
+                    )
+
+                    src_sids = src_meta.get("sample_ids")
+                    if not bal_cols or [c.lower() for c in bal_cols] == ["label"]:
+                        if labels_arr is None:
+                            raise ValueError(
+                                "Balance Classes requires connected labels on slot 1 (or specify extra balance_columns from the source dataset)."
+                            )
+                        group_keys, _ = compute_group_keys(
+                            {"label": labels_arr.tolist()},
+                            ["label"],
+                            n_samples=n_total,
+                        )
+                        effective_bal_cols = ["label"]
+                    else:
+                        columns_data: Dict[str, List[Any]] = {}
+                        need_extra = [c for c in bal_cols if c.lower() != "label"]
+                        for col in bal_cols:
+                            if col.lower() == "label":
+                                if labels_arr is None:
+                                    raise ValueError(
+                                        "Balance Classes column 'label' was requested, but no labels are available."
+                                    )
+                                columns_data[col] = labels_arr.tolist()
+
+                        if need_extra:
+                            src_ds_id = src_meta.get("source_dataset_id")
+                            if not src_ds_id:
+                                raise ValueError(
+                                    "Balance Classes requires a source dataset to load extra balance_columns."
+                                )
+                            ds_extra = DataManager.load_extra_columns(
+                                src_ds_id,
+                                selected_columns=need_extra,
+                            )
+                            sid_to_idx: Optional[Dict[str, int]] = None
+                            if isinstance(src_sids, list) and len(src_sids) == n_total and ds_extra:
+                                ds_len = len(next(iter(ds_extra.values())))
+                                try:
+                                    ds_sids = DataManager.load_sample_ids(src_ds_id, expected_count=ds_len)
+                                except Exception:
+                                    ds_sids = [str(i) for i in range(ds_len)]
+                                tmp_map: Dict[str, int] = {}
+                                for idx_i, sid_val in enumerate(ds_sids):
+                                    tmp_map.setdefault(str(sid_val), idx_i)
+                                if all(str(s) in tmp_map for s in src_sids):
+                                    sid_to_idx = tmp_map
+
+                            for col in need_extra:
+                                if col not in ds_extra:
+                                    continue
+                                vals = ds_extra[col]
+                                if sid_to_idx is not None and all(sid_to_idx[str(s)] < len(vals) for s in src_sids):
+                                    columns_data[col] = [vals[sid_to_idx[str(s)]] for s in src_sids]
+                                elif len(vals) >= n_total:
+                                    columns_data[col] = vals[:n_total]
+                                else:
+                                    columns_data[col] = vals + [""] * (n_total - len(vals))
+
+                        group_keys, _ = compute_group_keys(columns_data, bal_cols, n_samples=n_total)
+                        effective_bal_cols = bal_cols
+
+                    strategy = str(props.get("strategy", "undersample") or "undersample").strip().lower()
+                    target_count_raw = model_ops.to_int(props.get("target_count"), 0)
+                    target_count = target_count_raw if target_count_raw > 0 else None
+                    raw_seed = props.get("seed", props.get("random_state", 42))
+                    seed_val = None if (raw_seed is None or raw_seed == "") else model_ops.to_int(raw_seed, 42)
+                    noise_std = max(0.0, model_ops.to_float(props.get("noise_std"), 0.01))
+                    k_neighbors = max(1, model_ops.to_int(props.get("k_neighbors"), 5))
+                    shuffle_val = model_ops.to_bool(props.get("shuffle"), True)
+
+                    bal_res = balance_samples(
+                        signals,
+                        group_keys,
+                        strategy=strategy,
+                        target_count=target_count,
+                        seed=seed_val,
+                        noise_std=noise_std,
+                        k_neighbors=k_neighbors,
+                        shuffle=shuffle_val,
+                    )
+
+                    bal_signals = bal_res["X_balanced"]
+                    source_indices = bal_res["source_indices"]
+                    is_synthetic = bal_res["is_synthetic"]
+                    bal_labels = labels_arr[source_indices] if labels_arr is not None else None
+
+                    if isinstance(src_sids, list) and len(src_sids) >= n_total:
+                        base_sids = [str(s) for s in src_sids[:n_total]]
+                    else:
+                        base_sids = [str(i) for i in range(n_total)]
+                    bal_sids = make_unique_sample_ids(base_sids, source_indices, is_synthetic)
+
+                    balance_info = {
+                        "strategy": bal_res["strategy"],
+                        "balance_columns": effective_bal_cols,
+                        "target_count": bal_res["target_count"],
+                        "n_before": bal_res["n_before"],
+                        "n_after": bal_res["n_after"],
+                        "n_synthetic": bal_res["n_synthetic"],
+                        "n_duplicated": bal_res["n_duplicated"],
+                        "before_distribution": bal_res["before_distribution"],
+                        "after_distribution": bal_res["after_distribution"],
+                        "seed": bal_res["seed"],
+                    }
+
+                    runtime_outputs[nid][0] = bal_signals
+                    runtime_outputs[nid][1] = bal_labels
+
+                    bal_meta = {
+                        "source_dataset_id": src_meta.get("source_dataset_id"),
+                        "labels": bal_labels,
+                        "sample_ids": bal_sids,
+                        "balance_info": balance_info,
+                    }
+                    runtime_meta[nid] = bal_meta
+                    runtime_slot_meta[(nid, 0)] = bal_meta
+                    runtime_slot_meta[(nid, 1)] = bal_meta
+
+                    status_entry["metrics"] = sanitize_for_json({
+                        **balance_info,
+                        "output_shape": list(bal_signals.shape),
+                    })
+                    status_entry["preview"] = (
+                        f"Balanced {bal_res['n_before']} -> {bal_res['n_after']} samples "
+                        f"({bal_res['strategy']}, target={bal_res['target_count']})"
+                    )
+
                 # 3. Fixed Length / Signal Pad / Truncate / Preprocessing
                 elif ntype in ("fixed_length", "to_fixed_length"):
                     raw_sig = get_input(0)

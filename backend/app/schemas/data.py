@@ -65,6 +65,32 @@ class DatasetSplitRequest(BaseModel):
         return self
 
 
+class DatasetBalanceRequest(BaseModel):
+    balance_columns: List[str] = Field(..., min_length=1)
+    strategy: str = Field(default="undersample")
+    target_count: Optional[int] = Field(default=None, ge=1)
+    seed: Optional[int] = Field(default=42, ge=0)
+    noise_std: float = Field(default=0.01, ge=0.0, le=1.0)
+    k_neighbors: int = Field(default=5, ge=1, le=50)
+    shuffle: bool = Field(default=True)
+    name: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_balance_request(self) -> "DatasetBalanceRequest":
+        valid_strategies = ("undersample", "oversample", "hybrid", "signal_jitter", "smote")
+        strat = (self.strategy or "").strip().lower()
+        if strat not in valid_strategies:
+            raise ValueError(
+                f"Invalid balance strategy '{self.strategy}'. Must be one of: {', '.join(valid_strategies)}."
+            )
+        self.strategy = strat
+        cleaned_cols = [str(c).strip() for c in self.balance_columns if str(c).strip()]
+        if not cleaned_cols:
+            raise ValueError("At least one non-empty balance column must be specified.")
+        self.balance_columns = cleaned_cols
+        return self
+
+
 class SequenceGroupSuggestion(BaseModel):
     name: str
     pattern: str

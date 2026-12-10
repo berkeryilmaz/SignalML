@@ -153,6 +153,22 @@ class WorkflowEditor {
             { test_size: 0.2, random_state: 42, shuffle: true, stratify: false },
             "Data & I/O"
         );
+        registerWfNode(
+            "balance_classes",
+            "Balance Classes",
+            [{ name: "signals", type: "Signal" }, { name: "labels", type: "Label Array" }],
+            [{ name: "signals", type: "Signal" }, { name: "labels", type: "Label Array" }],
+            {
+                balance_columns: "",
+                strategy: "undersample",
+                target_count: 0,
+                random_state: 42,
+                noise_std: 0.01,
+                k_neighbors: 5,
+                shuffle: true
+            },
+            "Data & I/O"
+        );
 
         // 2. Preprocessing
         registerWfNode("fixed_length", "To Fixed Length", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { target_length: 512, pad_mode: "constant", truncate_pos: "end" }, "Signal Preprocessing");
@@ -437,6 +453,15 @@ class WorkflowEditor {
         }
         if (propKey === "method" && nodeType === "subtract_rolling_baseline") {
             return [{ value: "median", label: "Median" }, { value: "mean", label: "Mean" }, { value: "min_opening", label: "Min Opening" }];
+        }
+        if (propKey === "strategy" && nodeType === "balance_classes") {
+            return [
+                { value: "undersample", label: "Undersample (reduce majority)" },
+                { value: "oversample", label: "Oversample (duplicate minority)" },
+                { value: "hybrid", label: "Hybrid (median target)" },
+                { value: "signal_jitter", label: "Signal Jitter (noise + scale)" },
+                { value: "smote", label: "SMOTE (k-NN interpolation)" }
+            ];
         }
         return table[propKey] || null;
     }

@@ -57,6 +57,32 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
             "stratify": {"type": "boolean", "default": False}
         }
     },
+    "balance_classes": {
+        "display_name": "Balance Classes",
+        "category": "Data & I/O",
+        "description": "Balances signal class/group distribution (undersample, oversample, hybrid, signal_jitter, or SMOTE) using labels or dataset extra columns",
+        "inputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "outputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "parameters": {
+            "balance_columns": {"type": "string", "default": ""},
+            "strategy": {
+                "type": "select",
+                "options": ["undersample", "oversample", "hybrid", "signal_jitter", "smote"],
+                "default": "undersample"
+            },
+            "target_count": {"type": "int", "default": 0, "min": 0},
+            "random_state": {"type": "int", "default": 42, "min": 0},
+            "noise_std": {"type": "float", "default": 0.01, "min": 0.0, "max": 1.0},
+            "k_neighbors": {"type": "int", "default": 5, "min": 1, "max": 50},
+            "shuffle": {"type": "boolean", "default": True}
+        }
+    },
     # Signal Preprocessing
     "signal_truncate": {
         "display_name": "Signal Truncate",

@@ -405,6 +405,116 @@
     </div>
 </div>
 
+<!-- Balance Dataset Modal -->
+<div id="balance-dataset-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="balance-ds-modal-title">
+    <div class="modal">
+        <div class="modal-header">
+            <h3 class="modal-title" id="balance-ds-modal-title">
+                {{ icon('scale') }}
+                <span>Balance Dataset (Class / Group)</span>
+            </h3>
+            <button type="button" class="btn btn-ghost btn-sm btn-icon modal-close" data-close-modal="balance-dataset-modal" aria-label="Close modal">
+                {{ icon('x') }}
+            </button>
+        </div>
+        <div class="modal-body stack">
+            <div class="text-xs text-secondary">
+                Source: <strong id="balance-ds-source-name" class="text-primary"></strong>
+                (<span id="balance-ds-source-rows" class="mono">0</span> samples)
+            </div>
+
+            <!-- Data-Leakage Guidance Banner -->
+            <div id="balance-leakage-banner" class="alert alert-warning text-xs" role="status">
+                {{ icon('triangle-exclamation-point', 'icon-sm') }}
+                <div class="alert-body">
+                    <span class="alert-title">Avoid Data Leakage</span>
+                    <span>Apply balancing only on a <strong>Train</strong> split so synthetic or resampled rows do not leak into Validation or Test evaluation.</span>
+                </div>
+            </div>
+
+            <!-- Balance By Column(s) -->
+            <div class="form-group m-0">
+                <label class="form-label">Balance By Column(s)</label>
+                <div id="balance-columns-chips" class="row flex-wrap gap-2">
+                    <span class="text-xs text-muted">Loading available columns...</span>
+                </div>
+                <div class="text-xs text-muted mt-1">Select one or more columns (e.g. label or extracted metadata) for single or composite group balancing.</div>
+            </div>
+
+            <!-- Live Group Distribution Preview -->
+            <div id="balance-dist-preview" class="tile p-2 stack" style="gap: 8px;">
+                <div class="row-between flex-wrap gap-2 text-xs">
+                    <span class="fw-600 text-secondary">Group Distribution Preview</span>
+                    <div id="balance-dist-badges" class="row flex-wrap gap-1">
+                        <span class="badge badge-mono">Groups: 0</span>
+                        <span class="badge badge-mono">Min: 0</span>
+                        <span class="badge badge-mono">Median: 0</span>
+                        <span class="badge badge-mono">Max: 0</span>
+                    </div>
+                </div>
+                <div id="balance-dist-groups" class="row flex-wrap gap-1" style="max-height: 120px; overflow-y: auto;">
+                    <span class="text-xs text-muted">Select at least one column to preview group counts.</span>
+                </div>
+            </div>
+
+            <!-- Strategy -->
+            <div class="form-group m-0">
+                <label class="form-label" for="balance-strategy">Balancing Strategy</label>
+                <select id="balance-strategy" class="form-control">
+                    <option value="undersample" selected>Undersample (reduce majority to Min / Target N)</option>
+                    <option value="oversample">Oversample (duplicate minority to Max / Target N)</option>
+                    <option value="hybrid">Hybrid (reduce &gt; N and duplicate &lt; N)</option>
+                    <option value="signal_jitter">Signal Jitter (synthetic minority noise + scale)</option>
+                    <option value="smote">SMOTE (k-NN interpolation for minority)</option>
+                </select>
+            </div>
+
+            <!-- Target Count & Seed -->
+            <div class="form-row">
+                <div class="form-group m-0">
+                    <label class="form-label" for="balance-target-count">Target Count per Group (optional)</label>
+                    <input type="number" id="balance-target-count" class="form-control mono" min="1" step="1" placeholder="Auto (Min / Max / Median)">
+                </div>
+                <div class="form-group m-0">
+                    <label class="form-label" for="balance-seed">Random Seed</label>
+                    <div class="row gap-1">
+                        <input type="number" id="balance-seed" class="form-control mono" value="42" min="0" step="1" placeholder="Random (empty)">
+                        <button type="button" id="balance-seed-random-btn" class="btn btn-secondary btn-sm btn-icon" title="Generate random seed" aria-label="Generate random seed">{{ icon('shuffle', 'icon-xs') }}</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Strategy-Specific Parameters -->
+            <div id="balance-noise-std-group" class="form-group m-0" hidden>
+                <label class="form-label" for="balance-noise-std">Noise Std (Signal Jitter)</label>
+                <input type="number" id="balance-noise-std" class="form-control mono" value="0.01" min="0" step="0.001">
+            </div>
+
+            <div id="balance-k-neighbors-group" class="form-group m-0" hidden>
+                <label class="form-label" for="balance-k-neighbors">k-Neighbors (SMOTE)</label>
+                <input type="number" id="balance-k-neighbors" class="form-control mono" value="5" min="1" step="1">
+            </div>
+
+            <!-- Output Name & Shuffle -->
+            <div class="form-group m-0">
+                <label class="form-label" for="balance-output-name">Output Dataset Name (optional)</label>
+                <input type="text" id="balance-output-name" class="form-control" placeholder="Auto-generated if empty">
+            </div>
+
+            <div class="row gap-4 text-xs">
+                <label class="check m-0">
+                    <input type="checkbox" id="balance-shuffle" checked>
+                    <span>Shuffle output rows</span>
+                </label>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary btn-sm" data-close-modal="balance-dataset-modal">Cancel</button>
+            <button type="button" id="balance-submit-btn" class="btn btn-primary btn-sm" onclick="submitBalanceDataset()">Create Balanced Dataset</button>
+        </div>
+    </div>
+</div>
+
 <!-- Rename Dataset Modal -->
 <div id="rename-dataset-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
     <div class="modal modal-sm">
@@ -2667,7 +2777,7 @@
         btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
 
-    ["rename-dataset-modal", "delete-dataset-modal", "split-dataset-modal"].forEach(modalId => {
+    ["rename-dataset-modal", "delete-dataset-modal", "split-dataset-modal", "balance-dataset-modal"].forEach(modalId => {
         const modal = document.getElementById(modalId);
         if (modal) {
             modal.addEventListener("click", (e) => {
@@ -2681,6 +2791,7 @@
             closeModal("rename-dataset-modal");
             closeModal("delete-dataset-modal");
             closeModal("split-dataset-modal");
+            closeModal("balance-dataset-modal");
         }
     });
 
@@ -2793,6 +2904,322 @@
         if (seedEl) seedEl.value = String(Math.floor(Math.random() * 100000));
     });
     document.getElementById("confirm-split-ds-btn")?.addEventListener("click", submitSplitDatasetModal);
+
+    // Balance Dataset Modal state & handlers
+    const balanceState = {
+        datasetId: null,
+        datasetName: "",
+        totalSamples: 0,
+        availableColumns: [],
+        selectedColumns: [],
+        previewRequestSeq: 0,
+        submitting: false
+    };
+
+    function updateBalanceStrategyFields() {
+        const strategy = document.getElementById("balance-strategy")?.value || "undersample";
+        const noiseGroup = document.getElementById("balance-noise-std-group");
+        const knnGroup = document.getElementById("balance-k-neighbors-group");
+        if (noiseGroup) noiseGroup.hidden = strategy !== "signal_jitter";
+        if (knnGroup) knnGroup.hidden = strategy !== "smote";
+    }
+
+    function updateBalanceLeakageBanner(splitRole) {
+        const banner = document.getElementById("balance-leakage-banner");
+        if (!banner) return;
+        const isTrain = String(splitRole || "").toLowerCase() === "train";
+        if (isTrain) {
+            banner.className = "alert alert-success text-xs";
+            banner.innerHTML = `
+                ${SignalML.icon('circle-check', 'icon-sm')}
+                <div class="alert-body">
+                    <span class="alert-title">Train Split Detected</span>
+                    <span>This dataset is a <strong>Train</strong> split. Balancing it will not leak into Validation or Test sets.</span>
+                </div>
+            `;
+        } else {
+            const roleNote = splitRole
+                ? `This dataset is marked as a <strong>${SignalML.escapeHtml(splitRole)}</strong> split.`
+                : "This dataset is not marked as a <strong>Train</strong> split.";
+            banner.className = "alert alert-warning text-xs";
+            banner.innerHTML = `
+                ${SignalML.icon('triangle-exclamation-point', 'icon-sm')}
+                <div class="alert-body">
+                    <span class="alert-title">Avoid Data Leakage</span>
+                    <span>${roleNote} Apply balancing only on a <strong>Train</strong> split so resampled or synthetic rows do not leak into Validation or Test evaluation.</span>
+                </div>
+            `;
+        }
+    }
+
+    function updateBalanceSubmitState() {
+        const submitBtn = document.getElementById("balance-submit-btn");
+        if (!submitBtn) return;
+        submitBtn.disabled = balanceState.submitting || balanceState.selectedColumns.length === 0;
+    }
+
+    function renderBalanceColumns() {
+        const container = document.getElementById("balance-columns-chips");
+        if (!container) return;
+        const cols = balanceState.availableColumns || [];
+        if (cols.length === 0) {
+            container.innerHTML = `<span class="text-xs text-muted">No label or metadata columns available. Configure a label column or use Column Split first.</span>`;
+            updateBalanceSubmitState();
+            return;
+        }
+        const selectedSet = new Set(balanceState.selectedColumns);
+        container.innerHTML = cols.map(col => {
+            const name = String(col.name || "");
+            const escName = SignalML.escapeHtml(name);
+            const isSelected = selectedSet.has(name);
+            const sourceLabel = col.source === "label" ? "label" : "extra";
+            const uniqueCount = Number(col.unique_count || 0);
+            const btnClass = isSelected ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
+            return `<button type="button" class="${btnClass}" data-balance-col="${escName}" aria-pressed="${isSelected ? "true" : "false"}" title="${escName} (${SignalML.escapeHtml(col.source || "column")}, ${uniqueCount} unique)"><span>${escName}</span> <span class="badge badge-mono" style="margin-left:4px;">${sourceLabel} &middot; ${uniqueCount}</span></button>`;
+        }).join("");
+        updateBalanceSubmitState();
+    }
+
+    function renderBalanceDistribution(previewData) {
+        const badgesEl = document.getElementById("balance-dist-badges");
+        const groupsEl = document.getElementById("balance-dist-groups");
+        if (!badgesEl || !groupsEl) return;
+
+        if (!previewData || balanceState.selectedColumns.length === 0) {
+            badgesEl.innerHTML = `
+                <span class="badge badge-mono">Groups: 0</span>
+                <span class="badge badge-mono">Min: 0</span>
+                <span class="badge badge-mono">Median: 0</span>
+                <span class="badge badge-mono">Max: 0</span>
+            `;
+            groupsEl.innerHTML = `<span class="text-xs text-muted">Select at least one column to preview group counts.</span>`;
+            return;
+        }
+
+        const numGroups = Number(previewData.num_groups ?? 0);
+        const minCount = Number(previewData.min_count ?? 0);
+        const medianCount = Number(previewData.median_count ?? 0);
+        const maxCount = Number(previewData.max_count ?? 0);
+
+        badgesEl.innerHTML = `
+            <span class="badge badge-accent badge-mono">Groups: ${numGroups}</span>
+            <span class="badge badge-mono">Min: ${minCount}</span>
+            <span class="badge badge-mono">Median: ${medianCount}</span>
+            <span class="badge badge-mono">Max: ${maxCount}</span>
+        `;
+
+        const dist = previewData.distribution && typeof previewData.distribution === "object"
+            ? previewData.distribution
+            : {};
+        const entries = Object.entries(dist);
+        if (entries.length === 0) {
+            groupsEl.innerHTML = `<span class="text-xs text-muted">No groups found for the selected column(s).</span>`;
+            return;
+        }
+        groupsEl.innerHTML = entries.map(([groupKey, count]) => {
+            return `<span class="badge badge-mono">${SignalML.escapeHtml(String(groupKey))}: <strong>${Number(count || 0)}</strong></span>`;
+        }).join("");
+    }
+
+    async function fetchBalancePreview(selectedCols = null) {
+        const datasetId = balanceState.datasetId;
+        if (!datasetId) return;
+
+        const reqSeq = ++balanceState.previewRequestSeq;
+        const groupsEl = document.getElementById("balance-dist-groups");
+        if (groupsEl) {
+            groupsEl.innerHTML = `<span class="text-xs text-muted">Loading group distribution...</span>`;
+        }
+
+        let url = `/api/data/${encodeURIComponent(datasetId)}/balance_preview`;
+        if (Array.isArray(selectedCols) && selectedCols.length > 0) {
+            url += `?columns=${encodeURIComponent(selectedCols.join(","))}`;
+        }
+
+        try {
+            const res = await fetch(url);
+            const data = await SignalML.safeJson(res);
+            if (reqSeq !== balanceState.previewRequestSeq) return;
+            if (!res.ok) {
+                SignalML.toast(`Balance preview failed: ${SignalML.escapeHtml(data.detail || res.statusText)}`, "error");
+                if (groupsEl) {
+                    groupsEl.innerHTML = `<span class="text-xs text-danger">Failed to load preview: ${SignalML.escapeHtml(data.detail || res.statusText)}</span>`;
+                }
+                return;
+            }
+
+            balanceState.totalSamples = Number(data.total_samples ?? balanceState.totalSamples ?? 0);
+            balanceState.availableColumns = Array.isArray(data.available_columns) ? data.available_columns : [];
+            if (Array.isArray(data.selected_columns)) {
+                balanceState.selectedColumns = data.selected_columns.slice();
+            } else if (Array.isArray(selectedCols)) {
+                balanceState.selectedColumns = selectedCols.slice();
+            }
+
+            const nameEl = document.getElementById("balance-ds-source-name");
+            const rowsEl = document.getElementById("balance-ds-source-rows");
+            if (nameEl && data.dataset_name) nameEl.textContent = data.dataset_name;
+            if (rowsEl) rowsEl.textContent = String(balanceState.totalSamples);
+
+            updateBalanceLeakageBanner(data.split_role);
+            renderBalanceColumns();
+            renderBalanceDistribution(data);
+        } catch (e) {
+            if (reqSeq !== balanceState.previewRequestSeq) return;
+            SignalML.toast(`Preview error: ${SignalML.escapeHtml(e.message)}`, "error");
+            if (groupsEl) {
+                groupsEl.innerHTML = `<span class="text-xs text-danger">Error: ${SignalML.escapeHtml(e.message)}</span>`;
+            }
+        }
+    }
+
+    function openBalanceDatasetModal(datasetId, name, rowCount) {
+        balanceState.datasetId = datasetId;
+        balanceState.datasetName = name || "";
+        balanceState.totalSamples = Number(rowCount) || 0;
+        balanceState.availableColumns = [];
+        balanceState.selectedColumns = [];
+        balanceState.submitting = false;
+
+        const nameEl = document.getElementById("balance-ds-source-name");
+        const rowsEl = document.getElementById("balance-ds-source-rows");
+        const strategyEl = document.getElementById("balance-strategy");
+        const targetEl = document.getElementById("balance-target-count");
+        const seedEl = document.getElementById("balance-seed");
+        const noiseEl = document.getElementById("balance-noise-std");
+        const knnEl = document.getElementById("balance-k-neighbors");
+        const shuffleEl = document.getElementById("balance-shuffle");
+        const outNameEl = document.getElementById("balance-output-name");
+        const colsEl = document.getElementById("balance-columns-chips");
+
+        if (nameEl) nameEl.textContent = balanceState.datasetName;
+        if (rowsEl) rowsEl.textContent = String(balanceState.totalSamples);
+        if (strategyEl) strategyEl.value = "undersample";
+        if (targetEl) targetEl.value = "";
+        if (seedEl) seedEl.value = "42";
+        if (noiseEl) noiseEl.value = "0.01";
+        if (knnEl) knnEl.value = "5";
+        if (shuffleEl) shuffleEl.checked = true;
+        if (outNameEl) outNameEl.value = "";
+        if (colsEl) colsEl.innerHTML = `<span class="text-xs text-muted">Loading available columns...</span>`;
+
+        updateBalanceStrategyFields();
+        updateBalanceLeakageBanner(null);
+        renderBalanceDistribution(null);
+        updateBalanceSubmitState();
+        openModal("balance-dataset-modal");
+        fetchBalancePreview();
+    }
+
+    async function submitBalanceDataset() {
+        const datasetId = balanceState.datasetId;
+        if (!datasetId) return;
+
+        if (!balanceState.selectedColumns || balanceState.selectedColumns.length === 0) {
+            SignalML.toast("Select at least one column to balance by.", "error");
+            return;
+        }
+
+        const strategy = document.getElementById("balance-strategy")?.value || "undersample";
+        const rawTarget = (document.getElementById("balance-target-count")?.value ?? "").trim();
+        const targetCount = rawTarget === "" ? null : parseInt(rawTarget, 10);
+        if (rawTarget !== "" && (!Number.isFinite(targetCount) || targetCount < 1)) {
+            SignalML.toast("Target count must be a positive integer (or empty for Auto).", "error");
+            return;
+        }
+
+        const rawSeed = (document.getElementById("balance-seed")?.value ?? "").trim();
+        const seedVal = rawSeed === "" ? null : parseInt(rawSeed, 10);
+        if (rawSeed !== "" && (!Number.isFinite(seedVal) || seedVal < 0)) {
+            SignalML.toast("Random seed must be a non-negative integer (or empty for random).", "error");
+            return;
+        }
+
+        const noiseStd = Number(document.getElementById("balance-noise-std")?.value ?? 0.01);
+        if (strategy === "signal_jitter" && (!Number.isFinite(noiseStd) || noiseStd < 0)) {
+            SignalML.toast("Noise std must be a non-negative number.", "error");
+            return;
+        }
+
+        const kNeighbors = parseInt(document.getElementById("balance-k-neighbors")?.value ?? "5", 10);
+        if (strategy === "smote" && (!Number.isFinite(kNeighbors) || kNeighbors < 1)) {
+            SignalML.toast("k-Neighbors must be a positive integer.", "error");
+            return;
+        }
+
+        const shuffleVal = document.getElementById("balance-shuffle")?.checked ?? true;
+        const outputName = (document.getElementById("balance-output-name")?.value || "").trim() || null;
+
+        balanceState.submitting = true;
+        updateBalanceSubmitState();
+
+        try {
+            const res = await fetch(`/api/data/${encodeURIComponent(datasetId)}/balance`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    balance_columns: balanceState.selectedColumns.slice(),
+                    strategy: strategy,
+                    target_count: targetCount,
+                    seed: seedVal,
+                    noise_std: Number.isFinite(noiseStd) ? noiseStd : 0.01,
+                    k_neighbors: Number.isFinite(kNeighbors) ? kNeighbors : 5,
+                    shuffle: shuffleVal,
+                    name: outputName
+                })
+            });
+            const data = await SignalML.safeJson(res);
+            if (res.ok) {
+                const sumDist = (dist) => dist && typeof dist === "object"
+                    ? Object.values(dist).reduce((acc, v) => acc + (Number(v) || 0), 0)
+                    : null;
+                const beforeCount = sumDist(data.before_distribution) ?? balanceState.totalSamples;
+                const afterCount = sumDist(data.after_distribution)
+                    ?? data.row_count
+                    ?? data.dataset?.row_count
+                    ?? 0;
+                const createdName = data.name || data.dataset?.name || "Balanced dataset";
+                SignalML.toast(
+                    `Created balanced dataset "${SignalML.escapeHtml(createdName)}" (${beforeCount} → ${afterCount} samples)`,
+                    "success"
+                );
+                closeModal("balance-dataset-modal");
+                loadProjectDatasets();
+            } else {
+                SignalML.toast(`Balance failed: ${SignalML.escapeHtml(data.detail || res.statusText)}`, "error");
+            }
+        } catch (e) {
+            SignalML.toast(`Error: ${SignalML.escapeHtml(e.message)}`, "error");
+        } finally {
+            balanceState.submitting = false;
+            updateBalanceSubmitState();
+        }
+    }
+
+    document.getElementById("balance-strategy")?.addEventListener("change", updateBalanceStrategyFields);
+    document.getElementById("balance-seed-random-btn")?.addEventListener("click", () => {
+        const seedEl = document.getElementById("balance-seed");
+        if (seedEl) seedEl.value = String(Math.floor(Math.random() * 100000));
+    });
+    document.getElementById("balance-columns-chips")?.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-balance-col]");
+        if (!btn) return;
+        const colName = btn.dataset.balanceCol;
+        if (!colName) return;
+        const idx = balanceState.selectedColumns.indexOf(colName);
+        if (idx >= 0) {
+            balanceState.selectedColumns.splice(idx, 1);
+        } else {
+            balanceState.selectedColumns.push(colName);
+        }
+        renderBalanceColumns();
+        if (balanceState.selectedColumns.length > 0) {
+            fetchBalancePreview(balanceState.selectedColumns);
+        } else {
+            balanceState.previewRequestSeq += 1;
+            renderBalanceDistribution(null);
+        }
+    });
 
     function renameDataset(datasetId, currentName) {
         activeModalDatasetId = datasetId;
@@ -2941,6 +3368,7 @@
                             <div class="row">
                                 <button type="button" class="btn btn-secondary btn-sm" data-ds-action="inspect" data-id="${escId}">Inspect</button>
                                 <button type="button" class="btn btn-secondary btn-sm" data-ds-action="split" data-id="${escId}" data-name="${escName}" data-rows="${Number(d.row_count || 0)}" title="Split dataset into Train / Val / Test datasets with seed">${SignalML.icon('scissors', 'icon-xs')} <span>Split</span></button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-ds-action="balance" data-id="${escId}" data-name="${escName}" data-rows="${Number(d.row_count || 0)}" title="Balance class or metadata group distribution">${SignalML.icon('scale', 'icon-xs')} <span>Balance</span></button>
                                 <a href="/api/data/${encodeURIComponent(d.id)}/export_csv" class="btn btn-secondary btn-sm" title="Download dataset as CSV (includes Export Only columns)">${SignalML.icon('download', 'icon-xs')} <span>CSV</span></a>
                                 <a href="/signal-tagger?dataset_id=${encodeURIComponent(d.id)}" class="btn btn-primary btn-sm">Waveform</a>
                                 <button type="button" class="btn btn-secondary btn-sm btn-icon" data-ds-action="rename" data-id="${escId}" data-name="${escName}" title="Rename dataset" aria-label="Rename dataset">${SignalML.icon('pencil', 'icon-xs')}</button>
@@ -2969,6 +3397,8 @@
             loadPreview(id, 0, { scrollIntoView: true });
         } else if (action === "split") {
             openSplitDatasetModal(id, name, btn.dataset.rows || 0);
+        } else if (action === "balance") {
+            openBalanceDatasetModal(id, name, btn.dataset.rows || 0);
         } else if (action === "rename") {
             renameDataset(id, name);
         } else if (action === "delete") {
@@ -2978,6 +3408,8 @@
 
     window.detectColumnPrefixGroups = detectColumnPrefixGroups;
     window.autoGroupAllChannelsForCNN = autoGroupAllChannelsForCNN;
+    window.openBalanceDatasetModal = openBalanceDatasetModal;
+    window.submitBalanceDataset = submitBalanceDataset;
 
     document.addEventListener("DOMContentLoaded", async () => {
         await ensureProjectReady();
