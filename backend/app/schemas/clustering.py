@@ -143,3 +143,20 @@ class MergeSubClustersRequest(BaseModel):
     reduction_metric: str = Field(default="euclidean")
     random_state: Optional[int] = Field(default=None)
     name: Optional[str] = Field(default=None)
+
+
+class MergeClustersRequest(BaseModel):
+    merge_groups: Optional[List[List[int]]] = Field(default=None)
+    group_labels: Optional[List[Optional[str]]] = Field(default=None)
+    min_cluster_size: Optional[int] = Field(default=None, ge=2)
+    include_noise: bool = Field(default=False)
+    strategy: str = Field(default="combine")  # "combine", "nearest", "noise"
+    recompute_projection: bool = Field(default=False)
+    reduction_method: Optional[str] = Field(default=None)
+    tsne_perplexity: float = Field(default=30.0, ge=2.0, le=100.0)
+    tsne_max_iter: int = Field(default=500, ge=250, le=2000)
+    umap_n_neighbors: int = Field(default=15, ge=2, le=200)
+    umap_min_dist: float = Field(default=0.1, ge=0.0, le=0.99)
+    reduction_metric: str = Field(default="euclidean")
+    random_state: Optional[int] = Field(default=None)
+    name: Optional[str] = Field(default=None)

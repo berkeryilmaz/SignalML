@@ -23,6 +23,7 @@ from app.mcp.helpers import (
 from app.schemas.clustering import (
     ClusteringReprojectRequest,
     ClusteringRequest,
+    MergeClustersRequest,
     MergeSubClustersRequest,
     SubClusteringRequest,
 )
@@ -299,6 +300,49 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
 
         return await run_sync(_run)
 
+    async def merge_clusters(
+        clustering_id: str,
+        merge_groups: Optional[List[List[int]]] = None,
+        group_labels: Optional[List[Optional[str]]] = None,
+        min_cluster_size: Optional[int] = None,
+        include_noise: bool = False,
+        strategy: str = "combine",
+        recompute_projection: bool = False,
+        reduction_method: Optional[str] = None,
+        tsne_perplexity: float = 30.0,
+        tsne_max_iter: int = 500,
+        umap_n_neighbors: int = 15,
+        umap_min_dist: float = 0.1,
+        reduction_metric: str = "euclidean",
+        random_state: Optional[int] = None,
+        name: Optional[str] = None,
+        include_points: bool = False,
+        max_points_preview: int = 100,
+    ) -> Dict[str, Any]:
+        """Merges selected cluster groups (or micro-clusters with count < min_cluster_size) using strategy='combine', 'nearest', or 'noise'."""
+
+        def _run() -> Dict[str, Any]:
+            req = MergeClustersRequest(
+                merge_groups=merge_groups,
+                group_labels=group_labels,
+                min_cluster_size=min_cluster_size,
+                include_noise=include_noise,
+                strategy=strategy,
+                recompute_projection=recompute_projection,
+                reduction_method=reduction_method,
+                tsne_perplexity=tsne_perplexity,
+                tsne_max_iter=tsne_max_iter,
+                umap_n_neighbors=umap_n_neighbors,
+                umap_min_dist=umap_min_dist,
+                reduction_metric=reduction_metric,
+                random_state=random_state,
+                name=name,
+            )
+            data = unwrap_response_data(api_clustering.merge_clusters(clustering_id, req))
+            return _trim_clustering_payload(data, include_points=include_points, max_points_preview=max_points_preview)
+
+        return await run_sync(_run)
+
     async def list_clusterings(project_id: str) -> List[Dict[str, Any]]:
         """Lists saved clustering runs for a project."""
         return await run_sync(lambda: unwrap_response_data(api_clustering.list_clusterings(project_id)))
@@ -416,6 +460,7 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
     register_tool(mcp, run_subclustering, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, get_clustering_tree, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, merge_subclusters, annotations=CREATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, merge_clusters, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, reproject_clustering, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, list_clusterings, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_clustering_detail, annotations=READ_ONLY_ANNOTATIONS, mutating=False)

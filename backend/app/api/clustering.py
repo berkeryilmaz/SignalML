@@ -10,6 +10,7 @@ from app.schemas.clustering import (
     ClusteringReprojectRequest,
     SubClusteringRequest,
     MergeSubClustersRequest,
+    MergeClustersRequest,
 )
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
@@ -347,6 +348,57 @@ def merge_subclusters(clustering_id: str, payload: MergeSubClustersRequest):
         raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Merging sub-clusters failed: {str(e)}")
+
+
+@router.post("/{clustering_id}/merge_clusters", response_class=SafeJSONResponse)
+def merge_clusters(clustering_id: str, payload: MergeClustersRequest):
+    """
+    Merges selected cluster groups (or automatically merges micro-clusters with count < min_cluster_size)
+    into a new persistent clustering run with recomputed evaluation metrics and preserved lineage.
+    Supports strategy='combine', 'nearest', or 'noise'.
+    """
+    try:
+        result = ClusteringService.merge_clusters(
+            base_clustering_id=clustering_id,
+            merge_groups=payload.merge_groups,
+            group_labels=payload.group_labels,
+            min_cluster_size=payload.min_cluster_size,
+            include_noise=payload.include_noise,
+            strategy=payload.strategy,
+            recompute_projection=payload.recompute_projection,
+            reduction_method=payload.reduction_method,
+            tsne_perplexity=payload.tsne_perplexity,
+            tsne_max_iter=payload.tsne_max_iter,
+            umap_n_neighbors=payload.umap_n_neighbors,
+            umap_min_dist=payload.umap_min_dist,
+            reduction_metric=payload.reduction_metric,
+            random_state=payload.random_state,
+            name=payload.name,
+        )
+        with get_db_connection() as conn:
+            meta = _resolve_clustering_source_metadata(
+                conn=conn,
+                source_type=result.get("source_type"),
+                source_id=result.get("source_id"),
+                metrics=result.get("metrics"),
+                project_id=result.get("project_id"),
+                clustering_id=result.get("clustering_id"),
+                existing_num_samples=result.get("num_samples"),
+            )
+        result["dataset_id"] = meta["dataset_id"]
+        result["dataset_name"] = meta["dataset_name"]
+        result["source_name"] = meta["source_name"]
+        result["num_samples"] = meta["num_samples"]
+        return result
+    except HTTPException:
+        raise
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Merging clusters failed: {str(e)}")
 
 
 @router.post("/{clustering_id}/reproject", response_class=SafeJSONResponse)

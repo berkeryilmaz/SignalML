@@ -2939,6 +2939,431 @@ class ClusteringService:
         return ClusteringService.get_clustering_detail(merged_id)
 
     @staticmethod
+    def merge_clusters(
+        base_clustering_id: str,
+        merge_groups: Optional[List[List[int]]] = None,
+        group_labels: Optional[List[Optional[str]]] = None,
+        min_cluster_size: Optional[int] = None,
+        include_noise: bool = False,
+        strategy: str = "combine",
+        recompute_projection: bool = False,
+        reduction_method: Optional[str] = None,
+        tsne_perplexity: float = 30.0,
+        tsne_max_iter: int = 500,
+        umap_n_neighbors: int = 15,
+        umap_min_dist: float = 0.1,
+        reduction_metric: str = "euclidean",
+        random_state: Optional[int] = None,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Manually merges selected cluster groups (or automatically merges micro-clusters with
+        count < min_cluster_size) within an existing clustering run, producing a new persistent
+        clustering run (`run_kind='merged'`) with recomputed metrics and preserved lineage.
+
+        Supported strategies:
+        - "combine": merge all clusters in each group (or all micro-clusters) into one cluster.
+        - "nearest": absorb each selected/micro cluster into its nearest remaining non-noise cluster.
+        - "noise": reassign all selected/micro clusters to Noise (-1).
+        """
+        strategy_norm = str(strategy or "combine").strip().lower()
+        if strategy_norm not in ("combine", "nearest", "noise"):
+            raise ValueError(f"Unsupported merge strategy '{strategy}'. Expected 'combine', 'nearest', or 'noise'.")
+
+        with get_db_connection() as conn:
+            base_row = conn.execute(
+                "SELECT * FROM clusterings WHERE id = ?", (str(base_clustering_id),)
+            ).fetchone()
+            if not base_row:
+                raise ValueError(f"Base clustering run {base_clustering_id} not found")
+            base_data = dict(base_row)
+            project_id = str(base_data["project_id"])
+
+        base_path = ClusteringService._extract_npz_path(base_data, str(base_clustering_id))
+        base_params: Dict[str, Any] = {}
+        try:
+            base_params = json.loads(base_data.get("params_json") or "{}")
+        except Exception:
+            base_params = {}
+
+        base_arrays: Dict[str, np.ndarray] = {}
+        with np.load(str(base_path), allow_pickle=False) as bnpz:
+            for k in bnpz.files:
+                base_arrays[k] = bnpz[k]
+
+        if "cluster_labels" not in base_arrays:
+            raise ValueError(f"Base clustering run {base_clustering_id} is missing cluster_labels.")
+
+        base_labels = np.asarray(base_arrays["cluster_labels"], dtype=int).reshape(-1)
+        base_n = len(base_labels)
+        base_lin_meta = ClusteringService._parse_lineage_metadata(base_data, base_arrays, base_params)
+        base_label_map = base_lin_meta["cluster_label_map"]
+        base_root_id = base_lin_meta["root_clustering_id"] or str(base_clustering_id)
+        base_depth = int(base_lin_meta["hierarchy_depth"])
+        base_algo = str(base_data.get("algorithm") or "kmeans").strip().lower()
+        base_src_type = str(base_data.get("source_type") or "dataset")
+        base_src_id = str(base_data.get("source_id") or "")
+
+        if "source_row_indices" in base_arrays and len(base_arrays["source_row_indices"]) == base_n:
+            base_row_indices = np.asarray(base_arrays["source_row_indices"], dtype=np.int64).reshape(-1)
+        else:
+            base_row_indices = np.arange(base_n, dtype=np.int64)
+
+        if "sample_ids" in base_arrays and len(base_arrays["sample_ids"]) == base_n:
+            base_sample_ids = ClusteringService._decode_str_array(base_arrays["sample_ids"])
+        else:
+            base_sample_ids = [str(i) for i in range(base_n)]
+
+        base_gt = base_arrays.get("ground_truth")
+        if base_gt is not None:
+            base_gt = ClusteringService._sanitize_ground_truth(base_gt, base_n, include_ground_truth=True)
+
+        if "cluster_path_labels" in base_arrays and len(base_arrays["cluster_path_labels"]) == base_n:
+            base_paths = ClusteringService._decode_str_array(base_arrays["cluster_path_labels"])
+        else:
+            base_paths = [
+                ClusteringService._resolve_cluster_display_token(int(c), base_label_map)
+                for c in base_labels
+            ]
+
+        if "root_cluster_labels" in base_arrays and len(base_arrays["root_cluster_labels"]) == base_n:
+            base_root_labels = ClusteringService._decode_str_array(base_arrays["root_cluster_labels"])
+        else:
+            base_root_labels = [ClusteringService._format_cluster_token(int(c)) for c in base_labels]
+
+        base_unique, base_counts = np.unique(base_labels, return_counts=True)
+        base_dist: Dict[int, int] = {int(k): int(v) for k, v in zip(base_unique, base_counts)}
+
+        # Resolve target merge groups from explicit merge_groups or min_cluster_size shortcut
+        resolved_groups: List[List[int]] = []
+        used_min_size_shortcut = False
+        if merge_groups is not None and len(merge_groups) > 0:
+            seen_cids: set = set()
+            for g_idx, raw_grp in enumerate(merge_groups):
+                cleaned: List[int] = []
+                for c in raw_grp:
+                    ci = int(c)
+                    if ci not in base_dist:
+                        raise ValueError(f"Cluster {ci} does not exist in clustering run {base_clustering_id}.")
+                    if ci not in cleaned:
+                        cleaned.append(ci)
+                if strategy_norm == "combine" and len(cleaned) < 2:
+                    raise ValueError(
+                        f"Merge group #{g_idx + 1} must contain at least 2 distinct clusters for strategy='combine'."
+                    )
+                if len(cleaned) < 1:
+                    raise ValueError(f"Merge group #{g_idx + 1} cannot be empty.")
+                overlap = [c for c in cleaned if c in seen_cids]
+                if overlap:
+                    raise ValueError(f"Cluster(s) {overlap} appear in multiple merge groups.")
+                seen_cids.update(cleaned)
+                resolved_groups.append(cleaned)
+        elif min_cluster_size is not None:
+            used_min_size_shortcut = True
+            threshold = int(min_cluster_size)
+            if threshold < 2:
+                raise ValueError("min_cluster_size must be at least 2.")
+            micro_ids = sorted(
+                cid for cid, cnt in base_dist.items()
+                if cnt < threshold and (include_noise or cid != -1)
+            )
+            if not micro_ids:
+                raise ValueError(f"No clusters found with count < {threshold}.")
+            if strategy_norm == "combine" and len(micro_ids) < 2:
+                raise ValueError(
+                    f"Only 1 cluster (Cluster {micro_ids[0]}) has count < {threshold}. "
+                    "Use strategy='nearest' or 'noise', or increase min_cluster_size."
+                )
+            resolved_groups = [micro_ids]
+        else:
+            raise ValueError("Provide either merge_groups or min_cluster_size to merge clusters.")
+
+        # Resolve representation matrix for nearest-centroid distance, probabilities, metrics, and projection
+        if "proj_input_matrix" in base_arrays and len(base_arrays["proj_input_matrix"]) == base_n:
+            proj_input_matrix = np.asarray(base_arrays["proj_input_matrix"], dtype=np.float64)
+            if proj_input_matrix.ndim == 1:
+                proj_input_matrix = proj_input_matrix.reshape(-1, 1)
+            elif proj_input_matrix.ndim > 2:
+                proj_input_matrix = proj_input_matrix.reshape(proj_input_matrix.shape[0], -1)
+        else:
+            X_src, _, _ = ClusteringService.load_source_matrix(base_src_type, base_src_id)
+            X_sub = np.asarray(X_src[base_row_indices], dtype=np.float64)
+            X_sub = np.nan_to_num(X_sub, nan=0.0, posinf=0.0, neginf=0.0)
+            if bool(base_params.get("standardize", True)):
+                X_sub = np.nan_to_num(StandardScaler().fit_transform(X_sub), nan=0.0, posinf=0.0, neginf=0.0)
+            proj_input_matrix = X_sub
+
+        merged_paths = list(base_paths)
+        all_selected_cids = sorted({cid for grp in resolved_groups for cid in grp})
+        all_selected_set = set(all_selected_cids)
+        absorbed_map: Dict[str, int] = {}
+        applied_group_labels: List[str] = []
+
+        if strategy_norm == "combine":
+            for g_idx, grp in enumerate(resolved_groups):
+                custom_lbl = None
+                if group_labels and g_idx < len(group_labels) and group_labels[g_idx]:
+                    custom_lbl = str(group_labels[g_idx]).strip()
+                if custom_lbl:
+                    target_label = custom_lbl
+                elif used_min_size_shortcut and len(grp) > 4:
+                    target_label = f"Micro(<{min_cluster_size})"
+                else:
+                    disp_tokens = [
+                        ClusteringService._resolve_cluster_display_token(cid, base_label_map)
+                        for cid in grp
+                    ]
+                    target_label = "+".join(disp_tokens)
+                applied_group_labels.append(target_label)
+                grp_set = set(grp)
+                for pos in range(base_n):
+                    if int(base_labels[pos]) in grp_set:
+                        merged_paths[pos] = target_label
+
+        elif strategy_norm == "noise":
+            applied_group_labels.append("Noise")
+            for pos in range(base_n):
+                if int(base_labels[pos]) in all_selected_set:
+                    merged_paths[pos] = "Noise"
+
+        elif strategy_norm == "nearest":
+            candidate_targets = sorted(
+                cid for cid in base_dist.keys()
+                if cid >= 0 and cid not in all_selected_set
+            )
+            if not candidate_targets:
+                raise ValueError(
+                    "No remaining non-noise clusters available to absorb selected clusters into."
+                )
+            target_centroids: Dict[int, np.ndarray] = {
+                tid: np.mean(proj_input_matrix[base_labels == tid], axis=0)
+                for tid in candidate_targets
+            }
+            cid_to_target_display: Dict[int, str] = {}
+            for sid in all_selected_cids:
+                s_centroid = np.mean(proj_input_matrix[base_labels == sid], axis=0)
+                best_tid = min(
+                    candidate_targets,
+                    key=lambda tid: float(np.linalg.norm(s_centroid - target_centroids[tid])),
+                )
+                absorbed_map[str(sid)] = int(best_tid)
+                cid_to_target_display[sid] = ClusteringService._resolve_cluster_display_token(
+                    best_tid, base_label_map
+                )
+            for pos in range(base_n):
+                cid = int(base_labels[pos])
+                if cid in cid_to_target_display:
+                    merged_paths[pos] = cid_to_target_display[cid]
+
+        # Deterministically assign canonical integer cluster_labels from merged paths
+        unique_paths = sorted(set(merged_paths), key=ClusteringService._hierarchical_path_sort_key)
+        path_to_int: Dict[str, int] = {}
+        cluster_label_map: Dict[str, str] = {}
+        next_int = 0
+        for p_str in unique_paths:
+            if p_str == "Noise":
+                path_to_int[p_str] = -1
+                cluster_label_map["-1"] = "Noise"
+            else:
+                path_to_int[p_str] = next_int
+                cluster_label_map[str(next_int)] = p_str
+                next_int += 1
+
+        merged_cluster_labels = np.array([path_to_int[p] for p in merged_paths], dtype=int)
+        unique_labels, counts = np.unique(merged_cluster_labels, return_counts=True)
+        distribution = {int(k): int(v) for k, v in zip(unique_labels, counts)}
+        unique_valid = sorted([int(c) for c in unique_labels if c >= 0])
+
+        probabilities, confidence, uncertainty = ClusteringService._compute_soft_probabilities(
+            proj_input_matrix, merged_cluster_labels, unique_valid
+        )
+        exclude_noise_sil = bool(base_params.get("exclude_noise_silhouette", True))
+        metrics = ClusteringService._compute_clustering_metrics(
+            eval_features=proj_input_matrix,
+            cluster_labels=merged_cluster_labels,
+            ground_truth=base_gt,
+            algo_lower="merged",
+            confidence=confidence,
+            exclude_noise_silhouette=exclude_noise_sil,
+        )
+
+        # Preserve parent's global coordinates unless recompute_projection=True
+        base_red_method = (
+            str(base_arrays["reduction_method"].item()).strip().lower()
+            if "reduction_method" in base_arrays
+            else str(base_params.get("reduction_method", "pca")).strip().lower()
+        )
+        method_norm = str(reduction_method or base_red_method or "pca").strip().lower()
+        if method_norm not in ("pca", "tsne", "umap"):
+            raise ValueError(f"Unsupported reduction_method '{method_norm}'.")
+        metric_norm = str(reduction_metric or base_params.get("reduction_metric") or "euclidean").strip().lower() or "euclidean"
+
+        if (
+            not recompute_projection
+            and "pca_2d" in base_arrays
+            and "pca_3d" in base_arrays
+            and len(base_arrays["pca_2d"]) == base_n
+            and len(base_arrays["pca_3d"]) == base_n
+        ):
+            pca_2d_coords = np.asarray(base_arrays["pca_2d"], dtype=np.float32)
+            pca_3d_coords = np.asarray(base_arrays["pca_3d"], dtype=np.float32)
+            explained_variance_2d = (
+                [float(v) for v in base_arrays["explained_variance_2d"]]
+                if "explained_variance_2d" in base_arrays
+                else []
+            )
+            explained_variance_3d = (
+                [float(v) for v in base_arrays["explained_variance_3d"]]
+                if "explained_variance_3d" in base_arrays
+                else []
+            )
+            method_norm = base_red_method
+            if "reduction_info_json" in base_arrays:
+                try:
+                    reduction_info = json.loads(str(base_arrays["reduction_info_json"].item()))
+                except Exception:
+                    reduction_info = {"method": method_norm}
+            else:
+                reduction_info = {"method": method_norm}
+        else:
+            seed = int(random_state) if random_state is not None else int(base_params.get("random_state") or 42)
+            pca_2d_coords, pca_3d_coords, explained_variance_2d, explained_variance_3d, reduction_info = (
+                ClusteringService._compute_projection(
+                    proj_input_matrix,
+                    method=method_norm,
+                    random_state=seed,
+                    tsne_perplexity=float(tsne_perplexity),
+                    tsne_max_iter=int(tsne_max_iter),
+                    umap_n_neighbors=int(umap_n_neighbors),
+                    umap_min_dist=float(umap_min_dist),
+                    reduction_metric=metric_norm,
+                )
+            )
+
+        selected_display = [
+            ClusteringService._resolve_cluster_display_token(c, base_label_map)
+            for c in all_selected_cids
+        ]
+        if used_min_size_shortcut:
+            label_prefix = f"MergeMicro(<{min_cluster_size},{strategy_norm})"
+        elif strategy_norm == "nearest":
+            label_prefix = f"Absorb({','.join(selected_display[:4])}{'...' if len(selected_display) > 4 else ''})"
+        elif strategy_norm == "noise":
+            label_prefix = f"ToNoise({','.join(selected_display[:4])}{'...' if len(selected_display) > 4 else ''})"
+        else:
+            label_prefix = f"Merged({','.join(applied_group_labels[:3])}{'...' if len(applied_group_labels) > 3 else ''})"
+
+        prev_ancestors = list(base_lin_meta.get("lineage", {}).get("ancestors") or [])
+        base_snapshot = {
+            "clustering_id": str(base_clustering_id),
+            "algorithm": base_algo,
+            "run_kind": base_lin_meta["run_kind"],
+            "hierarchy_depth": base_depth,
+            "label_prefix": base_lin_meta["label_prefix"],
+            "num_samples": base_n,
+        }
+        merged_lineage: Dict[str, Any] = {
+            "run_kind": "merged",
+            "merge_type": "cluster_merge",
+            "strategy": strategy_norm,
+            "hierarchy_depth": int(base_depth),
+            "parent_clustering_id": str(base_clustering_id),
+            "root_clustering_id": str(base_root_id),
+            "base_clustering_id": str(base_clustering_id),
+            "parent_clusters": all_selected_cids,
+            "parent_cluster_display": selected_display,
+            "merge_groups": resolved_groups,
+            "label_prefix": label_prefix,
+            "ancestors": prev_ancestors + [base_snapshot],
+        }
+        if used_min_size_shortcut:
+            merged_lineage["min_cluster_size"] = int(min_cluster_size)
+        if absorbed_map:
+            merged_lineage["absorbed_map"] = absorbed_map
+        if name and str(name).strip():
+            merged_lineage["name"] = str(name).strip()
+
+        merged_params: Dict[str, Any] = {
+            "merged_from": str(base_clustering_id),
+            "merge_type": "cluster_merge",
+            "strategy": strategy_norm,
+            "merge_groups": resolved_groups,
+            "standardize": bool(base_params.get("standardize", True)),
+            "exclude_noise_silhouette": exclude_noise_sil,
+            "random_state": int(random_state) if random_state is not None else int(base_params.get("random_state") or 42),
+            "reduction_method": method_norm,
+            "reduction_metric": metric_norm,
+        }
+        if used_min_size_shortcut:
+            merged_params["min_cluster_size"] = int(min_cluster_size)
+        if absorbed_map:
+            merged_params["absorbed_map"] = absorbed_map
+        if name and str(name).strip():
+            merged_params["name"] = str(name).strip()
+
+        merged_id = str(uuid.uuid4())
+        dest_dir = CLUSTERS_DIR / project_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        result_file = dest_dir / f"{merged_id}.npz"
+
+        save_dict: Dict[str, Any] = {
+            "cluster_labels": merged_cluster_labels,
+            "distribution": np.array(list(distribution.items())),
+            "probabilities": probabilities,
+            "confidence": confidence,
+            "uncertainty": uncertainty,
+            "cluster_ids": np.array(unique_valid, dtype=int),
+            "sample_ids": np.array(base_sample_ids, dtype=str),
+            "source_row_indices": base_row_indices,
+            "parent_cluster_labels": base_labels,
+            "parent_cluster_paths": np.array(base_paths, dtype=str),
+            "root_cluster_labels": np.array(base_root_labels, dtype=str),
+            "cluster_path_labels": np.array(merged_paths, dtype=str),
+            "cluster_label_map_json": np.array(json.dumps(sanitize_for_json(cluster_label_map))),
+            "lineage_json": np.array(json.dumps(sanitize_for_json(merged_lineage))),
+            "reduction_method": np.array(method_norm),
+            "reduction_info_json": np.array(json.dumps(sanitize_for_json(reduction_info))),
+            "proj_input_matrix": np.asarray(proj_input_matrix, dtype=np.float64),
+            "pca_2d": pca_2d_coords,
+            "pca_3d": pca_3d_coords,
+            "explained_variance_2d": np.array(explained_variance_2d, dtype=np.float64),
+            "explained_variance_3d": np.array(explained_variance_3d, dtype=np.float64),
+        }
+        if base_gt is not None:
+            save_dict["ground_truth"] = base_gt
+
+        np.savez_compressed(str(result_file), **save_dict)
+
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO clusterings (
+                    id, project_id, source_type, source_id, algorithm,
+                    params_json, result_path, pca_path, metrics_json, created_at,
+                    parent_clustering_id, root_clustering_id, parent_clusters_json,
+                    hierarchy_depth, run_kind
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    merged_id, project_id, base_src_type, base_src_id, base_algo,
+                    json.dumps(sanitize_for_json(merged_params)),
+                    str(result_file),
+                    str(result_file),
+                    json.dumps(sanitize_for_json(metrics)),
+                    now,
+                    str(base_clustering_id),
+                    str(base_root_id),
+                    json.dumps(all_selected_cids),
+                    int(base_depth),
+                    "merged",
+                ),
+            )
+            conn.commit()
+
+        return ClusteringService.get_clustering_detail(merged_id)
+
+    @staticmethod
     def get_clustering_tree(clustering_id: str) -> Dict[str, Any]:
         """
         Returns the full parent/child sub-clustering hierarchy containing `clustering_id`,

@@ -917,3 +917,123 @@ def test_subclustering_api_endpoints_errors_and_ui_assets(tmp_path):
         tf.flush()
         chk_inline = subprocess.run([node_bin, "--check", tf.name], capture_output=True, text=True)
         assert chk_inline.returncode == 0, f"Syntax error in clustering.html script: {chk_inline.stderr}"
+
+
+def test_manual_and_micro_cluster_merge(setup_db, tmp_path):
+    """Tests manual cluster merging, micro-cluster count < N shortcuts (combine/nearest/noise), validation, and UI markers."""
+    from app.services.clustering_service import ClusteringService
+    from app.services.data_manager import DataManager
+    from app.main import app
+
+    client = TestClient(app)
+    proj_id = _create_project("ClusterMergeProject")
+
+    # Build synthetic dataset with 2 large clusters (20 each) + 2 small micro-clusters (4 each)
+    rng = np.random.default_rng(7)
+    big_a = rng.normal(loc=0.0, scale=0.15, size=(20, 6))
+    big_b = rng.normal(loc=10.0, scale=0.15, size=(20, 6))
+    micro_a = rng.normal(loc=1.2, scale=0.1, size=(4, 6))   # close to big_a
+    micro_b = rng.normal(loc=8.8, scale=0.1, size=(4, 6))   # close to big_b
+    X = np.vstack([big_a, big_b, micro_a, micro_b]).astype(np.float32)
+
+    csv_path = tmp_path / "micro_clusters.csv"
+    pd.DataFrame(X).to_csv(csv_path, header=False, index=False)
+    ds = DataManager.register_dataset(proj_id, "MicroDS", csv_path)
+
+    base = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds["id"],
+        algorithm="kmeans",
+        n_clusters=4,
+        random_state=42,
+    )
+    base_id = base["clustering_id"]
+    base_dist = {int(k): int(v) for k, v in base["cluster_distribution"].items()}
+    assert sum(base_dist.values()) == 48
+    micro_ids = sorted(c for c, cnt in base_dist.items() if cnt < 10)
+    large_ids = sorted(c for c, cnt in base_dist.items() if cnt >= 10)
+    assert len(micro_ids) == 2
+    assert len(large_ids) == 2
+
+    # 1. Manual combine merge with custom label
+    r_comb = client.post(
+        f"/api/clustering/{base_id}/merge_clusters",
+        json={
+            "merge_groups": [micro_ids],
+            "group_labels": ["SmallSignals"],
+            "strategy": "combine",
+            "name": "Manual micro combine",
+        },
+    )
+    assert r_comb.status_code == 200, r_comb.text
+    comb = r_comb.json()
+    assert comb["run_kind"] == "merged"
+    assert comb["parent_clustering_id"] == base_id
+    assert len([k for k in comb["cluster_distribution"] if int(k) >= 0]) == 3
+    assert sum(comb["cluster_distribution"].values()) == 48
+    assert "SmallSignals" in (comb.get("cluster_label_map") or {}).values()
+    assert comb["metrics"]["silhouette_score"] is not None
+
+    # 2. Micro-cluster shortcut (min_cluster_size=10) with strategy='combine'
+    r_micro_comb = client.post(
+        f"/api/clustering/{base_id}/merge_clusters",
+        json={"min_cluster_size": 10, "strategy": "combine"},
+    )
+    assert r_micro_comb.status_code == 200, r_micro_comb.text
+    mc = r_micro_comb.json()
+    assert len([k for k in mc["cluster_distribution"] if int(k) >= 0]) == 3
+    assert sum(mc["cluster_distribution"].values()) == 48
+
+    # 3. Micro-cluster shortcut (min_cluster_size=10) with strategy='nearest'
+    r_nearest = client.post(
+        f"/api/clustering/{base_id}/merge_clusters",
+        json={"min_cluster_size": 10, "strategy": "nearest"},
+    )
+    assert r_nearest.status_code == 200, r_nearest.text
+    nr = r_nearest.json()
+    assert len([k for k in nr["cluster_distribution"] if int(k) >= 0]) == 2
+    assert sorted(nr["cluster_distribution"].values()) == [24, 24]
+
+    # 4. Micro-cluster shortcut (min_cluster_size=10) with strategy='noise'
+    r_noise = client.post(
+        f"/api/clustering/{base_id}/merge_clusters",
+        json={"min_cluster_size": 10, "strategy": "noise"},
+    )
+    assert r_noise.status_code == 200, r_noise.text
+    ns = r_noise.json()
+    assert len([k for k in ns["cluster_distribution"] if int(k) >= 0]) == 2
+    ns_dist = {int(k): int(v) for k, v in ns["cluster_distribution"].items()}
+    assert ns_dist[-1] == 8
+    assert sorted(v for k, v in ns_dist.items() if k >= 0) == [20, 20]
+
+    # 5. Validation errors
+    assert client.post(
+        f"/api/clustering/{base_id}/merge_clusters",
+        json={"merge_groups": [[micro_ids[0]]], "strategy": "combine"},
+    ).status_code == 400
+    assert client.post(
+        f"/api/clustering/{base_id}/merge_clusters",
+        json={"min_cluster_size": 2, "strategy": "combine"},
+    ).status_code == 400
+    assert client.post(
+        f"/api/clustering/{base_id}/merge_clusters",
+        json={"merge_groups": [[999, 1000]], "strategy": "combine"},
+    ).status_code == 400
+
+    # 6. Collapsible Cluster Studio & Merge UI markers
+    cl_html = client.get("/clustering")
+    assert cl_html.status_code == 200
+    for marker in (
+        "cluster-studio-body",
+        "cluster-studio-toggle-btn",
+        "toggleClusterStudio",
+        "switchClusterStudioTab",
+        "studio-panel-merge",
+        "merge-micro-threshold",
+        "selectMicroClustersForMerge",
+        "merge-cluster-strategy",
+        "executeMergeClusters",
+        "/merge_clusters",
+    ):
+        assert marker in cl_html.text, f"Missing UI marker '{marker}'"

@@ -297,177 +297,268 @@
     </div>
 </div>
 
-<!-- Sub-Clustering Studio Card (Split Selected Clusters Within Themselves) -->
+<!-- Collapsible Cluster Studio Card (Split / Sub-Cluster & Merge Clusters) -->
 <div class="card is-hidden mb-6" id="subcluster-studio-card">
-    <div class="card-header row-between flex-wrap gap-2 mb-4">
+    <div class="card-header row-between flex-wrap gap-2" id="cluster-studio-header" style="cursor: pointer;" onclick="toggleClusterStudio()">
         <div class="row gap-2 align-items-center flex-wrap">
-            <span class="text-subhead">{{ icon('git-branch') }} Sub-Clustering Studio</span>
+            <span class="text-subhead">{{ icon('git-branch') }} Sub-Clustering &amp; Merge Studio</span>
             <span id="subcluster-scope-badge" class="badge badge-accent">Level 0 · Full Run</span>
         </div>
-        <div class="row gap-2 flex-wrap">
-            <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('non_noise')">Select Non-Noise</button>
-            <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('all')">Select All</button>
-            <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('none')">Clear</button>
+        <div class="row gap-2 align-items-center" onclick="event.stopPropagation()">
+            <button type="button" class="btn btn-secondary btn-xs" id="cluster-studio-toggle-btn" onclick="toggleClusterStudio()" aria-expanded="false">
+                <span id="cluster-studio-toggle-label">Open Studio</span>
+                <span id="cluster-studio-toggle-icon">{{ icon('chevron-down', 'icon-xs') }}</span>
+            </button>
         </div>
     </div>
 
-    <!-- Step 1: Select Parent Cluster(s) -->
-    <div class="mb-4">
-        <div class="row-between flex-wrap gap-2 mb-2">
-            <span class="text-caption text-muted">1. Select one or more clusters (including Noise -1) to split into sub-clusters:</span>
-            <span id="subcluster-selection-summary" class="text-xs mono text-secondary">Selected: 0 clusters (0 samples)</span>
-        </div>
-        <div id="subcluster-targets-bar" class="cluster gap-2"></div>
-    </div>
-
-    <!-- Step 2: Sub-Clustering Configuration -->
-    <div class="tile mb-4">
-        <div class="form-row" style="grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));">
-            <div class="form-group">
-                <label class="form-label" for="subcluster-split-mode">Multi-Cluster Mode</label>
-                <select id="subcluster-split-mode" class="form-control form-control-sm">
-                    <option value="pooled">Pooled (cluster selected together)</option>
-                    <option value="separate">Separate (split each cluster independently)</option>
-                </select>
+    <div id="cluster-studio-body" class="is-hidden mt-4">
+        <!-- Mode Switcher Tabs: Split vs Merge -->
+        <div class="row-between flex-wrap gap-2 mb-4" style="border-bottom: 1px solid var(--border-subtle, rgba(255,255,255,0.08)); padding-bottom: 0.75rem;">
+            <div class="row gap-2 flex-wrap">
+                <button type="button" class="btn btn-primary btn-sm" id="studio-tab-split-btn" onclick="switchClusterStudioTab('split')">
+                    {{ icon('git-branch', 'icon-xs') }} <span>Split (Sub-Cluster)</span>
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" id="studio-tab-merge-btn" onclick="switchClusterStudioTab('merge')">
+                    {{ icon('git-merge', 'icon-xs') }} <span>Merge Clusters</span>
+                </button>
             </div>
-            <div class="form-group">
-                <label class="form-label" for="subcluster-feature-space">Feature Space</label>
-                <select id="subcluster-feature-space" class="form-control form-control-sm" onchange="toggleSubFeatureSpace(this.value)">
-                    <option value="auto">Auto (Source / IDEC Latent Z)</option>
-                    <option value="source">Source Data (re-standardized within cluster)</option>
-                    <option value="parent_representation">Parent Representation (reuse parent matrix)</option>
-                    <option value="override">Different Extracted Feature Set...</option>
-                </select>
-            </div>
-            <div class="form-group is-hidden" id="subcluster-override-source-group">
-                <label class="form-label" for="subcluster-override-feature-select">Override Feature Set</label>
-                <select id="subcluster-override-feature-select" class="form-control form-control-sm">
-                    <option value="">Loading features...</option>
-                </select>
-            </div>
-            <div class="form-group">
-                <label class="form-label" for="subcluster-algo">Sub-Clustering Algorithm</label>
-                <select id="subcluster-algo" class="form-control form-control-sm" onchange="toggleSubAlgoParams(this.value)">
-                    <option value="kmeans">K-Means</option>
-                    <option value="dbscan">DBSCAN</option>
-                    <option value="hdbscan">HDBSCAN</option>
-                    <option value="optics">OPTICS</option>
-                    <option value="idec">IDEC</option>
-                </select>
-            </div>
-            <div class="form-group">
-                <label class="form-label" for="subcluster-standardize">Standardize Within Cluster</label>
-                <select id="subcluster-standardize" class="form-control form-control-sm">
-                    <option value="true">StandardScaler (Zero mean, unit var)</option>
-                    <option value="false">Raw scales</option>
-                </select>
-            </div>
-            <div class="form-group">
-                <label class="form-label" for="subcluster-reduction-method">Local Projection</label>
-                <select id="subcluster-reduction-method" class="form-control form-control-sm">
-                    <option value="pca">PCA</option>
-                    <option value="tsne">t-SNE</option>
-                    <option value="umap">UMAP</option>
-                </select>
-            </div>
-            <div class="form-group">
-                <label class="form-label" for="subcluster-name">Label / Note (Optional)</label>
-                <input type="text" id="subcluster-name" class="form-control form-control-sm" placeholder="e.g. Fine split of C0">
+            <div id="studio-split-quick-actions" class="row gap-2 flex-wrap">
+                <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('non_noise')">Select Non-Noise</button>
+                <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('all')">Select All</button>
+                <button type="button" class="btn btn-ghost btn-xs" onclick="selectAllSubClusterTargets('none')">Clear</button>
             </div>
         </div>
 
-        <!-- Algorithm-specific sub-clustering parameters -->
-        <div id="sub-kmeans-params" class="form-row mt-2" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-kmeans-k">Sub-Clusters (k)</label>
-                <input type="number" id="sub-kmeans-k" class="form-control form-control-sm mono" value="2" min="2" max="50">
+        <!-- TAB 1: SPLIT / SUB-CLUSTERING -->
+        <div id="studio-panel-split">
+            <!-- Step 1: Select Parent Cluster(s) -->
+            <div class="mb-4">
+                <div class="row-between flex-wrap gap-2 mb-2">
+                    <span class="text-caption text-muted">1. Select one or more clusters (including Noise -1) to split into sub-clusters:</span>
+                    <span id="subcluster-selection-summary" class="text-xs mono text-secondary">Selected: 0 clusters (0 samples)</span>
+                </div>
+                <div id="subcluster-targets-bar" class="cluster gap-2"></div>
             </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-kmeans-n-init">Initialization (n_init)</label>
-                <input type="number" id="sub-kmeans-n-init" class="form-control form-control-sm mono" value="10" min="1" max="50">
+
+            <!-- Step 2: Sub-Clustering Configuration -->
+            <div class="tile mb-4">
+                <div class="form-row" style="grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));">
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-split-mode">Multi-Cluster Mode</label>
+                        <select id="subcluster-split-mode" class="form-control form-control-sm">
+                            <option value="pooled">Pooled (cluster selected together)</option>
+                            <option value="separate">Separate (split each cluster independently)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-feature-space">Feature Space</label>
+                        <select id="subcluster-feature-space" class="form-control form-control-sm" onchange="toggleSubFeatureSpace(this.value)">
+                            <option value="auto">Auto (Source / IDEC Latent Z)</option>
+                            <option value="source">Source Data (re-standardized within cluster)</option>
+                            <option value="parent_representation">Parent Representation (reuse parent matrix)</option>
+                            <option value="override">Different Extracted Feature Set...</option>
+                        </select>
+                    </div>
+                    <div class="form-group is-hidden" id="subcluster-override-source-group">
+                        <label class="form-label" for="subcluster-override-feature-select">Override Feature Set</label>
+                        <select id="subcluster-override-feature-select" class="form-control form-control-sm">
+                            <option value="">Loading features...</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-algo">Sub-Clustering Algorithm</label>
+                        <select id="subcluster-algo" class="form-control form-control-sm" onchange="toggleSubAlgoParams(this.value)">
+                            <option value="kmeans">K-Means</option>
+                            <option value="dbscan">DBSCAN</option>
+                            <option value="hdbscan">HDBSCAN</option>
+                            <option value="optics">OPTICS</option>
+                            <option value="idec">IDEC</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-standardize">Standardize Within Cluster</label>
+                        <select id="subcluster-standardize" class="form-control form-control-sm">
+                            <option value="true">StandardScaler (Zero mean, unit var)</option>
+                            <option value="false">Raw scales</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-reduction-method">Local Projection</label>
+                        <select id="subcluster-reduction-method" class="form-control form-control-sm">
+                            <option value="pca">PCA</option>
+                            <option value="tsne">t-SNE</option>
+                            <option value="umap">UMAP</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="subcluster-name">Label / Note (Optional)</label>
+                        <input type="text" id="subcluster-name" class="form-control form-control-sm" placeholder="e.g. Fine split of C0">
+                    </div>
+                </div>
+
+                <!-- Algorithm-specific sub-clustering parameters -->
+                <div id="sub-kmeans-params" class="form-row mt-2" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-kmeans-k">Sub-Clusters (k)</label>
+                        <input type="number" id="sub-kmeans-k" class="form-control form-control-sm mono" value="2" min="2" max="50">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-kmeans-n-init">Initialization (n_init)</label>
+                        <input type="number" id="sub-kmeans-n-init" class="form-control form-control-sm mono" value="10" min="1" max="50">
+                    </div>
+                </div>
+
+                <div id="sub-dbscan-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-dbscan-eps">Epsilon (eps)</label>
+                        <input type="number" id="sub-dbscan-eps" class="form-control form-control-sm mono" value="0.5" step="0.05" min="0.01">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-dbscan-min-samples">Min Samples</label>
+                        <input type="number" id="sub-dbscan-min-samples" class="form-control form-control-sm mono" value="5" min="1">
+                    </div>
+                </div>
+
+                <div id="sub-hdbscan-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-hdbscan-min-cluster-size">Min Cluster Size</label>
+                        <input type="number" id="sub-hdbscan-min-cluster-size" class="form-control form-control-sm mono" value="5" min="2">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-hdbscan-min-samples">Min Samples</label>
+                        <input type="number" id="sub-hdbscan-min-samples" class="form-control form-control-sm mono" value="5" min="1">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-hdbscan-epsilon">Selection Epsilon</label>
+                        <input type="number" id="sub-hdbscan-epsilon" class="form-control form-control-sm mono" value="0.0" step="0.05" min="0.0">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-hdbscan-method">Selection Method</label>
+                        <select id="sub-hdbscan-method" class="form-control form-control-sm">
+                            <option value="eom">Excess of Mass (EOM)</option>
+                            <option value="leaf">Leaf</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div id="sub-optics-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-optics-min-samples">Min Samples</label>
+                        <input type="number" id="sub-optics-min-samples" class="form-control form-control-sm mono" value="5" min="2">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-optics-max-eps">Max Eps (optional)</label>
+                        <input type="number" id="sub-optics-max-eps" class="form-control form-control-sm mono" placeholder="Infinity" step="0.05" min="0.01">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-optics-xi">Xi</label>
+                        <input type="number" id="sub-optics-xi" class="form-control form-control-sm mono" value="0.05" step="0.01" min="0.01" max="0.99">
+                    </div>
+                </div>
+
+                <div id="sub-idec-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-model-select">Target Model</label>
+                        <select id="sub-idec-model-select" class="form-control form-control-sm"></select>
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-k">Sub-Clusters (k)</label>
+                        <input type="number" id="sub-idec-k" class="form-control form-control-sm mono" value="3" min="2" max="50">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-epochs">Epochs</label>
+                        <input type="number" id="sub-idec-epochs" class="form-control form-control-sm mono" value="10" min="0" max="200">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-pretrain-epochs">Pre-train</label>
+                        <input type="number" id="sub-idec-pretrain-epochs" class="form-control form-control-sm mono" value="3" min="0" max="100">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="sub-idec-gamma">Gamma (&gamma;)</label>
+                        <input type="number" id="sub-idec-gamma" class="form-control form-control-sm mono" value="0.1" step="0.05" min="0.01">
+                    </div>
+                </div>
+            </div>
+
+            <div class="row-between flex-wrap gap-3">
+                <label class="check text-sm text-secondary" title="Automatically create a full-dataset merged clustering run combining the split sub-clusters with unsplit clusters">
+                    <input type="checkbox" id="subcluster-auto-merge">
+                    <span>Also create merged full-dataset run (e.g. 0.0, 0.1, 1, 2)</span>
+                </label>
+                <button type="button" class="btn btn-primary" id="run-subclustering-btn" disabled onclick="executeSubClustering()">
+                    {{ icon('git-branch') }} <span>Run Sub-Clustering</span>
+                </button>
             </div>
         </div>
 
-        <div id="sub-dbscan-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-dbscan-eps">Epsilon (eps)</label>
-                <input type="number" id="sub-dbscan-eps" class="form-control form-control-sm mono" value="0.5" step="0.05" min="0.01">
+        <!-- TAB 2: MERGE CLUSTERS & MICRO-CLUSTER SHORTCUT -->
+        <div id="studio-panel-merge" class="is-hidden">
+            <!-- Quick Micro-Cluster Selection Shortcut -->
+            <div class="tile mb-4">
+                <div class="row-between flex-wrap gap-3 align-items-center">
+                    <div class="row gap-2 align-items-center flex-wrap">
+                        <span class="text-xs fw-600 text-secondary">Micro-Cluster Shortcut:</span>
+                        <label class="text-xs text-muted" for="merge-micro-threshold">count &lt;</label>
+                        <input type="number" id="merge-micro-threshold" class="form-control form-control-sm mono" value="10" min="2" step="1" style="width: 78px;">
+                        <button type="button" class="btn btn-secondary btn-xs" id="merge-select-micro-btn" onclick="selectMicroClustersForMerge()" title="Automatically select all clusters with fewer than N samples">
+                            <span>Select count &lt; N</span>
+                        </button>
+                        <label class="check text-xs text-secondary ml-1" title="Include Noise (-1) when selecting micro-clusters">
+                            <input type="checkbox" id="merge-include-noise">
+                            <span>Include Noise (-1)</span>
+                        </label>
+                    </div>
+                    <div class="row gap-2">
+                        <button type="button" class="btn btn-ghost btn-xs" onclick="clearMergeClusterSelection()">Clear</button>
+                    </div>
+                </div>
             </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-dbscan-min-samples">Min Samples</label>
-                <input type="number" id="sub-dbscan-min-samples" class="form-control form-control-sm mono" value="5" min="1">
+
+            <!-- Step 1: Select Clusters to Merge -->
+            <div class="mb-4">
+                <div class="row-between flex-wrap gap-2 mb-2">
+                    <span class="text-caption text-muted">1. Select clusters to merge (or use the <code>count &lt; N</code> shortcut above):</span>
+                    <span id="merge-selection-summary" class="text-xs mono text-secondary">Selected: 0 clusters (0 samples)</span>
+                </div>
+                <div id="merge-targets-bar" class="cluster gap-2"></div>
+            </div>
+
+            <!-- Step 2: Merge Strategy & Options -->
+            <div class="tile mb-4">
+                <div class="form-row" style="grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));">
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="merge-cluster-strategy">Merge Strategy</label>
+                        <select id="merge-cluster-strategy" class="form-control form-control-sm" onchange="updateMergeClusterSelectionUI()">
+                            <option value="combine">Combine selected into 1 cluster</option>
+                            <option value="nearest">Absorb each into nearest unselected cluster</option>
+                            <option value="noise">Reassign selected to Noise (-1)</option>
+                        </select>
+                    </div>
+                    <div class="form-group mb-0" id="merge-custom-label-group">
+                        <label class="form-label" for="merge-custom-label">Merged Cluster Label (Optional)</label>
+                        <input type="text" id="merge-custom-label" class="form-control form-control-sm" placeholder="Auto (e.g. 2+5 or Micro(&lt;10))">
+                    </div>
+                    <div class="form-group mb-0">
+                        <label class="form-label" for="merge-run-name">Run Note / Name (Optional)</label>
+                        <input type="text" id="merge-run-name" class="form-control form-control-sm" placeholder="e.g. Merged micro-clusters &lt; 10">
+                    </div>
+                </div>
+                <div id="merge-strategy-hint" class="text-xs text-muted mt-2">
+                    Creates a new non-destructive merged run with recomputed Silhouette, Davies-Bouldin, Calinski-Harabasz, and ground-truth metrics.
+                </div>
+            </div>
+
+            <div class="row-between flex-wrap gap-3">
+                <label class="check text-sm text-secondary" title="Re-run 2D/3D projection instead of preserving the parent run's coordinates">
+                    <input type="checkbox" id="merge-clusters-recompute-proj">
+                    <span>Recompute 2D/3D projection</span>
+                </label>
+                <button type="button" class="btn btn-primary" id="run-merge-clusters-btn" disabled onclick="executeMergeClusters()">
+                    {{ icon('git-merge') }} <span>Merge Selected Clusters</span>
+                </button>
             </div>
         </div>
-
-        <div id="sub-hdbscan-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-hdbscan-min-cluster-size">Min Cluster Size</label>
-                <input type="number" id="sub-hdbscan-min-cluster-size" class="form-control form-control-sm mono" value="5" min="2">
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-hdbscan-min-samples">Min Samples</label>
-                <input type="number" id="sub-hdbscan-min-samples" class="form-control form-control-sm mono" value="5" min="1">
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-hdbscan-epsilon">Selection Epsilon</label>
-                <input type="number" id="sub-hdbscan-epsilon" class="form-control form-control-sm mono" value="0.0" step="0.05" min="0.0">
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-hdbscan-method">Selection Method</label>
-                <select id="sub-hdbscan-method" class="form-control form-control-sm">
-                    <option value="eom">Excess of Mass (EOM)</option>
-                    <option value="leaf">Leaf</option>
-                </select>
-            </div>
-        </div>
-
-        <div id="sub-optics-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-optics-min-samples">Min Samples</label>
-                <input type="number" id="sub-optics-min-samples" class="form-control form-control-sm mono" value="5" min="2">
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-optics-max-eps">Max Eps (optional)</label>
-                <input type="number" id="sub-optics-max-eps" class="form-control form-control-sm mono" placeholder="Infinity" step="0.05" min="0.01">
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-optics-xi">Xi</label>
-                <input type="number" id="sub-optics-xi" class="form-control form-control-sm mono" value="0.05" step="0.01" min="0.01" max="0.99">
-            </div>
-        </div>
-
-        <div id="sub-idec-params" class="form-row mt-2 is-hidden" style="grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));">
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-idec-model-select">Target Model</label>
-                <select id="sub-idec-model-select" class="form-control form-control-sm"></select>
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-idec-k">Sub-Clusters (k)</label>
-                <input type="number" id="sub-idec-k" class="form-control form-control-sm mono" value="3" min="2" max="50">
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-idec-epochs">Epochs</label>
-                <input type="number" id="sub-idec-epochs" class="form-control form-control-sm mono" value="10" min="0" max="200">
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-idec-pretrain-epochs">Pre-train</label>
-                <input type="number" id="sub-idec-pretrain-epochs" class="form-control form-control-sm mono" value="3" min="0" max="100">
-            </div>
-            <div class="form-group mb-0">
-                <label class="form-label" for="sub-idec-gamma">Gamma (&gamma;)</label>
-                <input type="number" id="sub-idec-gamma" class="form-control form-control-sm mono" value="0.1" step="0.05" min="0.01">
-            </div>
-        </div>
-    </div>
-
-    <div class="row-between flex-wrap gap-3">
-        <label class="check text-sm text-secondary" title="Automatically create a full-dataset merged clustering run combining the split sub-clusters with unsplit clusters">
-            <input type="checkbox" id="subcluster-auto-merge">
-            <span>Also create merged full-dataset run (e.g. 0.0, 0.1, 1, 2)</span>
-        </label>
-        <button type="button" class="btn btn-primary" id="run-subclustering-btn" disabled onclick="executeSubClustering()">
-            {{ icon('git-branch') }} <span>Run Sub-Clustering</span>
-        </button>
     </div>
 </div>
 
@@ -639,6 +730,9 @@
     let currentClusterLabelMap = {};
     let currentTreeData = null;
     let selectedSubClusters = new Set();
+    let selectedMergeClusters = new Set();
+    let clusterStudioExpanded = false;
+    let clusterStudioActiveTab = "split";
     let currentMetrics = null;
     let activeClusterLabel = null;
     let clusterGroupChart = null;
@@ -1815,8 +1909,50 @@
     }
 
     // =========================================================================
-    // Sub-Clustering Studio, Lineage Breadcrumbs, & Merge Controls
+    // Sub-Clustering Studio, Cluster Merge, Lineage Breadcrumbs, & Merge Controls
     // =========================================================================
+    function toggleClusterStudio(forceExpanded) {
+        const body = document.getElementById("cluster-studio-body");
+        const toggleBtn = document.getElementById("cluster-studio-toggle-btn");
+        const toggleLabel = document.getElementById("cluster-studio-toggle-label");
+        const toggleIcon = document.getElementById("cluster-studio-toggle-icon");
+        if (!body) return;
+
+        clusterStudioExpanded = (typeof forceExpanded === "boolean") ? forceExpanded : !clusterStudioExpanded;
+        setElementVisible(body, clusterStudioExpanded);
+        if (toggleBtn) toggleBtn.setAttribute("aria-expanded", clusterStudioExpanded ? "true" : "false");
+        if (toggleLabel) toggleLabel.textContent = clusterStudioExpanded ? "Close Studio" : "Open Studio";
+        if (toggleIcon) toggleIcon.style.transform = clusterStudioExpanded ? "rotate(180deg)" : "rotate(0deg)";
+    }
+    window.toggleClusterStudio = toggleClusterStudio;
+
+    function switchClusterStudioTab(tab) {
+        const nextTab = (tab === "merge") ? "merge" : "split";
+        clusterStudioActiveTab = nextTab;
+        const splitPanel = document.getElementById("studio-panel-split");
+        const mergePanel = document.getElementById("studio-panel-merge");
+        const splitBtn = document.getElementById("studio-tab-split-btn");
+        const mergeBtn = document.getElementById("studio-tab-merge-btn");
+        const splitQuick = document.getElementById("studio-split-quick-actions");
+
+        setElementVisible(splitPanel, nextTab === "split");
+        setElementVisible(mergePanel, nextTab === "merge");
+        setElementVisible(splitQuick, nextTab === "split");
+
+        if (splitBtn) {
+            splitBtn.classList.toggle("btn-primary", nextTab === "split");
+            splitBtn.classList.toggle("btn-secondary", nextTab !== "split");
+        }
+        if (mergeBtn) {
+            mergeBtn.classList.toggle("btn-primary", nextTab === "merge");
+            mergeBtn.classList.toggle("btn-secondary", nextTab !== "merge");
+        }
+        if (nextTab === "merge") {
+            updateMergeClusterSelectionUI();
+        }
+    }
+    window.switchClusterStudioTab = switchClusterStudioTab;
+
     function toggleSubAlgoParams(algo) {
         setElementVisible(document.getElementById("sub-kmeans-params"), algo === "kmeans");
         setElementVisible(document.getElementById("sub-dbscan-params"), algo === "dbscan");
@@ -1931,7 +2067,192 @@
 
         updateSubClusterSelectionUI();
         toggleSubAlgoParams(document.getElementById("subcluster-algo")?.value || "kmeans");
+        renderMergeClusterTargets(data);
     }
+
+    function renderMergeClusterTargets(data) {
+        const bar = document.getElementById("merge-targets-bar");
+        if (!bar) return;
+
+        selectedMergeClusters = new Set();
+        const dist = (data && data.cluster_distribution) ? data.cluster_distribution : {};
+        const sortedKeys = Object.keys(dist).sort((a, b) => Number(a) - Number(b));
+        bar.innerHTML = sortedKeys.map(k => {
+            const cId = Number(k);
+            const cnt = Number(dist[k] || 0);
+            const color = pcaVis ? pcaVis.getClusterColor(cId) : "#0090ff";
+            const name = formatClusterDisplayName(cId);
+            const titleStr = `Click to toggle ${name} (${cnt} samples) for merging`;
+            return `
+                <button type="button" id="mergetarget-btn-${cId}" class="btn btn-secondary btn-sm" data-cid="${cId}" data-count="${cnt}" title="${escapeHtmlSafe(titleStr)}" onclick="toggleMergeClusterTarget(${cId})">
+                    <span class="swatch" style="background: ${color};"></span>
+                    <span>${escapeHtmlSafe(name)}</span>
+                    <span class="mono text-muted">(${cnt})</span>
+                </button>
+            `;
+        }).join("");
+
+        updateMergeClusterSelectionUI();
+    }
+
+    function toggleMergeClusterTarget(clusterId) {
+        const cid = Number(clusterId);
+        if (selectedMergeClusters.has(cid)) {
+            selectedMergeClusters.delete(cid);
+        } else {
+            selectedMergeClusters.add(cid);
+        }
+        updateMergeClusterSelectionUI();
+    }
+    window.toggleMergeClusterTarget = toggleMergeClusterTarget;
+
+    function selectMicroClustersForMerge() {
+        const thresholdInput = document.getElementById("merge-micro-threshold");
+        const includeNoise = Boolean(document.getElementById("merge-include-noise")?.checked);
+        const threshold = Math.max(2, Number(thresholdInput?.value || 10));
+        if (thresholdInput) thresholdInput.value = String(threshold);
+
+        selectedMergeClusters.clear();
+        const dist = (currentRunData && currentRunData.cluster_distribution) ? currentRunData.cluster_distribution : {};
+        let matched = 0;
+        Object.entries(dist).forEach(([k, cnt]) => {
+            const cid = Number(k);
+            if (!includeNoise && cid === -1) return;
+            if (Number(cnt) < threshold) {
+                selectedMergeClusters.add(cid);
+                matched += 1;
+            }
+        });
+
+        updateMergeClusterSelectionUI();
+        if (matched === 0) {
+            SignalML.toast(`No clusters found with count < ${threshold}`, "warning");
+        } else {
+            SignalML.toast(`Selected ${matched} micro-cluster${matched === 1 ? "" : "s"} with count < ${threshold}`, "info");
+        }
+    }
+    window.selectMicroClustersForMerge = selectMicroClustersForMerge;
+
+    function clearMergeClusterSelection() {
+        selectedMergeClusters.clear();
+        updateMergeClusterSelectionUI();
+    }
+    window.clearMergeClusterSelection = clearMergeClusterSelection;
+
+    function updateMergeClusterSelectionUI() {
+        const dist = (currentRunData && currentRunData.cluster_distribution) ? currentRunData.cluster_distribution : {};
+        const strategy = document.getElementById("merge-cluster-strategy")?.value || "combine";
+        const customLabelGroup = document.getElementById("merge-custom-label-group");
+        const hintEl = document.getElementById("merge-strategy-hint");
+        setElementVisible(customLabelGroup, strategy === "combine");
+
+        let totalSamples = 0;
+        let remainingNonNoise = 0;
+        Object.keys(dist).forEach(k => {
+            const cid = Number(k);
+            if (cid >= 0 && !selectedMergeClusters.has(cid)) {
+                remainingNonNoise += 1;
+            }
+        });
+
+        document.querySelectorAll("#merge-targets-bar button[data-cid]").forEach(btn => {
+            const cid = Number(btn.getAttribute("data-cid"));
+            const isSel = selectedMergeClusters.has(cid);
+            btn.classList.toggle("btn-primary", isSel);
+            btn.classList.toggle("btn-secondary", !isSel);
+            if (isSel) {
+                totalSamples += Number(dist[String(cid)] ?? dist[cid] ?? 0);
+            }
+        });
+
+        const summary = document.getElementById("merge-selection-summary");
+        if (summary) {
+            summary.textContent = `Selected: ${selectedMergeClusters.size} cluster${selectedMergeClusters.size === 1 ? "" : "s"} (${totalSamples.toLocaleString()} samples)`;
+        }
+
+        let canRun = false;
+        if (currentClusteringId && selectedMergeClusters.size > 0) {
+            if (strategy === "combine") {
+                canRun = selectedMergeClusters.size >= 2;
+            } else if (strategy === "nearest") {
+                canRun = selectedMergeClusters.size >= 1 && remainingNonNoise >= 1;
+            } else if (strategy === "noise") {
+                canRun = selectedMergeClusters.size >= 1;
+            }
+        }
+
+        if (hintEl) {
+            if (strategy === "combine") {
+                hintEl.textContent = "Combines all selected clusters into a single cluster (requires at least 2 selected clusters).";
+            } else if (strategy === "nearest") {
+                hintEl.textContent = "Absorbs each selected micro-cluster into its nearest unselected non-noise cluster by centroid distance.";
+            } else {
+                hintEl.textContent = "Reassigns all samples in the selected clusters to Noise (-1).";
+            }
+        }
+
+        const runBtn = document.getElementById("run-merge-clusters-btn");
+        if (runBtn) {
+            runBtn.disabled = !canRun;
+        }
+    }
+    window.updateMergeClusterSelectionUI = updateMergeClusterSelectionUI;
+
+    async function executeMergeClusters() {
+        if (!currentClusteringId) {
+            SignalML.toast("Please load or run a clustering first", "warning");
+            return;
+        }
+        const selectedIds = Array.from(selectedMergeClusters).sort((a, b) => a - b);
+        const strategy = document.getElementById("merge-cluster-strategy")?.value || "combine";
+        if (strategy === "combine" && selectedIds.length < 2) {
+            SignalML.toast("Select at least 2 clusters to combine", "warning");
+            return;
+        }
+        if (selectedIds.length < 1) {
+            SignalML.toast("Select at least 1 cluster to merge", "warning");
+            return;
+        }
+
+        const customLabel = (document.getElementById("merge-custom-label")?.value || "").trim();
+        const runName = (document.getElementById("merge-run-name")?.value || "").trim() || null;
+        const recomputeProjection = Boolean(document.getElementById("merge-clusters-recompute-proj")?.checked);
+
+        const payload = {
+            merge_groups: [selectedIds],
+            group_labels: customLabel ? [customLabel] : null,
+            strategy: strategy,
+            recompute_projection: recomputeProjection,
+            name: runName,
+        };
+
+        const runBtn = document.getElementById("run-merge-clusters-btn");
+        if (runBtn) runBtn.disabled = true;
+        SignalML.toast(`Merging ${selectedIds.length} cluster${selectedIds.length === 1 ? "" : "s"} (${strategy})...`, "info");
+
+        try {
+            const res = await fetch(`/api/clustering/${currentClusteringId}/merge_clusters`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            const data = await SignalML.safeJson(res);
+            if (!res.ok) {
+                SignalML.toast(`Cluster merge failed: ${data.detail || data.error || res.statusText}`, "error");
+                return;
+            }
+
+            const nClust = data.metrics?.num_clusters ?? Object.keys(data.cluster_distribution || {}).filter(k => Number(k) >= 0).length;
+            SignalML.toast(`Created merged clustering run (${nClust} cluster${nClust === 1 ? "" : "s"})`, "success");
+            await applyLoadedRunData(data, { syncSettings: false, refreshTable: true });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+        } catch (e) {
+            SignalML.toast(`Network Error: ${e.message}`, "error");
+        } finally {
+            updateMergeClusterSelectionUI();
+        }
+    }
+    window.executeMergeClusters = executeMergeClusters;
 
     function toggleSubClusterTarget(clusterId) {
         const cid = Number(clusterId);
@@ -1987,6 +2308,8 @@
         const card = document.getElementById("subcluster-studio-card");
         if (card) {
             setElementVisible(card, true);
+            toggleClusterStudio(true);
+            switchClusterStudioTab("split");
             card.scrollIntoView({ behavior: "smooth", block: "center" });
         }
     }
@@ -2372,6 +2695,7 @@
                 currentClusterLabelMap = {};
                 currentTreeData = null;
                 selectedSubClusters.clear();
+                selectedMergeClusters.clear();
                 enableExportButton(false);
                 enableReprojectButton(false);
                 setElementVisible(document.getElementById("subcluster-lineage-bar"), false);
