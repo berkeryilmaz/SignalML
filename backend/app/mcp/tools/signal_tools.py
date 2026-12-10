@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from app.api import signals as api_signals
 from app.mcp.helpers import (
     CREATE_ANNOTATIONS,
+    DESTRUCTIVE_ANNOTATIONS,
     READ_ONLY_ANNOTATIONS,
     SIGNAL_PIPELINE_OPERATIONS,
     register_tool,
@@ -20,6 +21,7 @@ from app.mcp.helpers import (
 )
 from app.schemas.signal import (
     PipelineStep,
+    SavedPipelineRequest,
     SignalExportRequest,
     SignalProcessRequest,
     SignalWaveformRequest,
@@ -191,9 +193,45 @@ def register_signal_tools(mcp: FastMCP) -> None:
             preview_rows,
         )
 
+    async def list_saved_signal_pipelines(project_id: str) -> List[Dict[str, Any]]:
+        """Lists all saved signal preprocessing pipeline presets for a project."""
+        return await run_sync(api_signals.list_saved_pipelines, project_id)
+
+    async def get_saved_signal_pipeline(pipeline_id: str) -> Dict[str, Any]:
+        """Returns a single saved signal preprocessing pipeline preset by ID."""
+        return await run_sync(api_signals.get_saved_pipeline, pipeline_id)
+
+    async def save_signal_pipeline(
+        project_id: str,
+        name: str,
+        steps: List[Dict[str, Any]],
+        description: str = "",
+        pipeline_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Creates or updates a saved signal preprocessing pipeline preset for a project."""
+        return await run_sync(
+            lambda: api_signals.save_signal_pipeline(
+                SavedPipelineRequest(
+                    project_id=project_id,
+                    name=name,
+                    description=description,
+                    steps=[PipelineStep(**s) for s in steps],
+                    pipeline_id=pipeline_id,
+                )
+            )
+        )
+
+    async def delete_saved_signal_pipeline(pipeline_id: str) -> Dict[str, Any]:
+        """Deletes a saved signal preprocessing pipeline preset."""
+        return await run_sync(api_signals.delete_saved_pipeline, pipeline_id)
+
     register_tool(mcp, list_signal_pipeline_operations, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_signal_waveforms, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, preview_signal_pipeline, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, apply_signal_pipeline, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, analyze_group_waveforms, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, export_signal_dataset, annotations=CREATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, list_saved_signal_pipelines, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
+    register_tool(mcp, get_saved_signal_pipeline, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
+    register_tool(mcp, save_signal_pipeline, annotations=CREATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, delete_saved_signal_pipeline, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)

@@ -444,8 +444,9 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
         value_col: Optional[str] = None,
         agg: str = "count",
         filters: Optional[Dict[str, List[Any]]] = None,
+        exclude_filters: Optional[Dict[str, List[Any]]] = None,
     ) -> Dict[str, Any]:
-        """Computes a multi-column pivot/cross-tab table over a clustering run."""
+        """Computes a multi-column pivot/cross-tab table over a clustering run with optional include (`filters`) and exclude (`exclude_filters`) filters."""
         return await run_sync(
             AnalysisService.compute_pivot_table,
             clustering_id=clustering_id,
@@ -454,6 +455,7 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
             value_col=value_col,
             agg=agg,
             filters=filters,
+            exclude_filters=exclude_filters,
         )
 
     register_tool(mcp, run_clustering, annotations=CREATE_ANNOTATIONS, mutating=True)

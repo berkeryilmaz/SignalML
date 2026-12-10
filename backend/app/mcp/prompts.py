@@ -62,7 +62,7 @@ def register_prompts(mcp: FastMCP) -> None:
             "   - Cleaning: `handle_missing` (if NaN/Inf values may exist).\n"
             "   - Length/Windowing: `to_fixed_length`, `peak_window`, `peak_asymmetric_window`, `align_starts`, or `slice`.\n"
             "   - Baseline & Polarity: `subtract_linear_baseline`, `subtract_polynomial_baseline`, `subtract_rolling_baseline`, `subtract_median`, `subtract_mean`, or `reverse`.\n"
-            "   - Normalization/Scaling: `normalize_zscore`, `normalize_minmax`, `scale_min`, or `scale_max`.\n"
+            "   - Normalization/Scaling & Shape: `normalize_zscore`, `normalize_minmax`, `normalize_l1`, `normalize_l2`, `scale_min`, `scale_max` (supports `scope`: `row`, `column` for tabular/feature-wise scaling, or `global`), and `transpose`.\n"
             "4. Preview or execute the pipeline:\n"
             f"   - Run the signal processing pipeline tool on `{dataset_id}` (start with a preview/dry run if available, then persist as a new processed dataset version when satisfied).\n"
             "5. Validate the output:\n"

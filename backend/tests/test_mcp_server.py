@@ -91,8 +91,8 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 85
-        assert len(full_names) == 85
+        assert len(full_tools) == 89
+        assert len(full_names) == 89
         assert "split_dataset" in full_names
         assert "get_dataset_balance_preview" in full_names
         assert "balance_dataset" in full_names
@@ -136,6 +136,8 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
             "merge_clusters",
             "execute_workflow",
             "delete_export_file",
+            "save_signal_pipeline",
+            "delete_saved_signal_pipeline",
         ):
             assert forbidden not in ro_names
         assert "get_clustering_tree" in ro_names
@@ -258,6 +260,9 @@ def test_mcp_end_to_end_pipeline():
         # 3. Signal Processing
         ops = await _call_tool(mcp, "list_signal_pipeline_operations")
         assert len(ops["operations"]) >= 20
+        op_names = {op["name"] for op in ops["operations"]}
+        for expected_op in ("savgol_filter", "moving_average", "moving_median", "gaussian_filter", "round_precision"):
+            assert expected_op in op_names, f"Missing {expected_op} in MCP signal pipeline catalog"
 
         wf_data = await _call_tool(
             mcp, "get_signal_waveforms", {"dataset_id": ds_id, "sample_indices": [0, 1], "max_points": 16}
@@ -280,6 +285,20 @@ def test_mcp_end_to_end_pipeline():
             mcp, "analyze_group_waveforms", {"dataset_id": ds_id, "sample_indices": [0, 2, 4]}
         )
         assert grp_wf["sample_count"] == 3
+
+        saved_pipe = await _call_tool(
+            mcp,
+            "save_signal_pipeline",
+            {"project_id": proj_id, "name": "MCP Preset", "steps": pipeline, "description": "Centered"},
+        )
+        saved_pipe_id = saved_pipe["id"]
+        assert saved_pipe["step_count"] == 1
+        listed_pipes = await _call_tool(mcp, "list_saved_signal_pipelines", {"project_id": proj_id})
+        assert any(p["id"] == saved_pipe_id for p in listed_pipes)
+        fetched_pipe = await _call_tool(mcp, "get_saved_signal_pipeline", {"pipeline_id": saved_pipe_id})
+        assert fetched_pipe["name"] == "MCP Preset"
+        del_pipe = await _call_tool(mcp, "delete_saved_signal_pipeline", {"pipeline_id": saved_pipe_id})
+        assert del_pipe["status"] == "deleted"
 
         sig_export = await _call_tool(
             mcp,
@@ -483,6 +502,21 @@ def test_mcp_end_to_end_pipeline():
             {"clustering_id": clust_id, "row_cols": ["cluster_label"], "agg": "count"},
         )
         assert pivot["grand_total"]["count"] == 24
+
+        first_cluster = pivot["rows"][0]["row_keys"]["cluster_label"]
+        first_cluster_count = pivot["rows"][0]["count"]
+        pivot_excl = await _call_tool(
+            mcp,
+            "compute_clustering_pivot",
+            {
+                "clustering_id": clust_id,
+                "row_cols": ["cluster_label"],
+                "agg": "count",
+                "exclude_filters": {"cluster_label": [first_cluster]},
+            },
+        )
+        assert pivot_excl["grand_total"]["count"] == 24 - first_cluster_count
+        assert all(r["row_keys"]["cluster_label"] != first_cluster for r in pivot_excl["rows"])
 
         # 7b. Sub-Clustering, Tree Inspection, & Full-Dataset Merge via MCP
         sub_target = max(
@@ -718,7 +752,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 85
+                assert len(tools_res.tools) == 89
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True
