@@ -440,9 +440,6 @@ def test_training_with_external_val_and_test_datasets_and_eval_ui(isolated_env, 
         "eval-history-card",
         "eval-loss-chart",
         "eval-metric-chart",
-        "eval-export-loss-btn",
-        "eval-export-metric-btn",
-        "openAcademic",
     ):
         assert marker in ev_html.text, f"Missing marker '{marker}' in model_evaluation.html"
 

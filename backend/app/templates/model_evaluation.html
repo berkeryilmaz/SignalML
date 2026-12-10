@@ -196,27 +196,6 @@
         return "";
     }
 
-    function openAcademicExportForChart(chart, titleText, subtitleText) {
-        if (!chart) {
-            SignalML.toast("Chart is not ready for export.", "error");
-            return;
-        }
-        if (!window.SignalML || !SignalML.ChartExport || typeof SignalML.ChartExport.openAcademic !== "function") {
-            SignalML.toast("Academic Chart Export module is unavailable.", "error");
-            return;
-        }
-        const prevTitle = chart.title;
-        const prevSubtitle = chart.subtitle;
-        try {
-            chart.title = { textStr: titleText };
-            chart.subtitle = { textStr: subtitleText || "" };
-            SignalML.ChartExport.openAcademic(chart);
-        } finally {
-            chart.title = prevTitle;
-            chart.subtitle = prevSubtitle;
-        }
-    }
-
     function renderHistoryCharts(run) {
         destroyEvalCharts();
         const hist = (run && run.history && typeof run.history === "object") ? run.history : {};
@@ -278,17 +257,6 @@
                 legend: { enabled: true },
                 series: lossSeries
             });
-
-            const lossBtn = document.getElementById("eval-export-loss-btn");
-            if (lossBtn) {
-                lossBtn.onclick = () => {
-                    openAcademicExportForChart(
-                        evalLossChart,
-                        `${modelName} Run ${shortId} Loss Curve`,
-                        subtitleText
-                    );
-                };
-            }
         }
 
         if (metricKeys.length > 0 && document.getElementById("eval-metric-chart")) {
@@ -358,17 +326,6 @@
                 legend: { enabled: true },
                 series: metricSeries
             });
-
-            const metricBtn = document.getElementById("eval-export-metric-btn");
-            if (metricBtn) {
-                metricBtn.onclick = () => {
-                    openAcademicExportForChart(
-                        evalMetricChart,
-                        `${modelName} Run ${shortId} Metrics Curve`,
-                        subtitleText
-                    );
-                };
-            }
         }
     }
 
@@ -576,9 +533,6 @@
                     <div class="tile p-3">
                         <div class="row-between flex-wrap gap-2 mb-2">
                             <span class="fw-600 text-sm">Loss Curves</span>
-                            <button type="button" id="eval-export-loss-btn" class="btn btn-secondary btn-sm" title="Open publication-ready Academic Chart Export modal for Loss curves">
-                                ${SignalML.icon('download', 'icon-xs')} <span>Academic Export</span>
-                            </button>
                         </div>
                         <div id="eval-loss-chart" style="width: 100%; height: 320px;"></div>
                     </div>
@@ -590,9 +544,6 @@
                     <div class="tile p-3">
                         <div class="row-between flex-wrap gap-2 mb-2">
                             <span class="fw-600 text-sm">Accuracy &amp; Metrics Curves</span>
-                            <button type="button" id="eval-export-metric-btn" class="btn btn-secondary btn-sm" title="Open publication-ready Academic Chart Export modal for Metrics curves">
-                                ${SignalML.icon('download', 'icon-xs')} <span>Academic Export</span>
-                            </button>
                         </div>
                         <div id="eval-metric-chart" style="width: 100%; height: 320px;"></div>
                     </div>
