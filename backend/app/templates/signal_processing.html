@@ -87,6 +87,33 @@
             <!-- Rendered pipeline steps -->
         </div>
 
+        <!-- Saved Pipelines (Save / Load / Delete / JSON) -->
+        <div class="tile p-2 mb-4 stack-xs">
+            <div class="row-between">
+                <span class="text-xs font-medium text-secondary">Saved Pipelines</span>
+                <div class="row gap-1">
+                    <button type="button" class="btn btn-ghost btn-xs" id="export-pipeline-json-btn" title="Export current pipeline as JSON">JSON &darr;</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="import-pipeline-json-btn" title="Import pipeline from JSON file">JSON &uarr;</button>
+                    <input type="file" id="import-pipeline-file" accept=".json,application/json" style="display: none;">
+                </div>
+            </div>
+            <div class="row gap-1">
+                <input type="text" id="save-pipeline-name" class="form-control form-control-sm text-xs" placeholder="Pipeline preset name...">
+                <button type="button" class="btn btn-secondary btn-xs" id="save-pipeline-btn" title="Save current pipeline steps">
+                    {{ icon('save', 'icon-xs') }} <span>Save</span>
+                </button>
+            </div>
+            <div class="row gap-1">
+                <select id="saved-pipeline-select" class="form-control form-control-sm text-xs">
+                    <option value="">No saved pipelines</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-xs" id="load-pipeline-btn" disabled title="Load selected saved pipeline">Load</button>
+                <button type="button" class="btn btn-ghost btn-xs btn-icon text-danger" id="delete-pipeline-btn" disabled title="Delete selected saved pipeline" aria-label="Delete saved pipeline">
+                    {{ icon('trash', 'icon-xs') }}
+                </button>
+            </div>
+        </div>
+
         <hr class="mb-4">
 
         <!-- Export Box -->
@@ -1030,6 +1057,166 @@
         }
     }
 
+    let savedPipelinesCache = [];
+
+    async function loadSavedPipelines(selectId = null) {
+        const sel = document.getElementById("saved-pipeline-select");
+        const loadBtn = document.getElementById("load-pipeline-btn");
+        const delBtn = document.getElementById("delete-pipeline-btn");
+        if (!sel) return;
+
+        try {
+            const res = await fetch(`/api/signals/pipelines/${encodeURIComponent(SignalML.currentProjectId)}`);
+            if (!res.ok) return;
+            const list = await SignalML.safeJson(res);
+            savedPipelinesCache = Array.isArray(list) ? list : [];
+
+            if (savedPipelinesCache.length === 0) {
+                sel.innerHTML = `<option value="">No saved pipelines</option>`;
+                if (loadBtn) loadBtn.disabled = true;
+                if (delBtn) delBtn.disabled = true;
+                return;
+            }
+
+            sel.innerHTML = savedPipelinesCache
+                .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${p.step_count} steps)</option>`)
+                .join("");
+            if (selectId && savedPipelinesCache.some((p) => p.id === selectId)) {
+                sel.value = selectId;
+            }
+            if (loadBtn) loadBtn.disabled = false;
+            if (delBtn) delBtn.disabled = false;
+        } catch (e) {
+            console.error("Failed to load saved pipelines:", e);
+        }
+    }
+
+    async function saveCurrentPipeline() {
+        const nameInput = document.getElementById("save-pipeline-name");
+        const name = (nameInput ? nameInput.value : "").trim();
+        if (!name) {
+            SignalML.toast("Please enter a name for the pipeline", "warning");
+            if (nameInput) nameInput.focus();
+            return;
+        }
+        try {
+            const res = await fetch("/api/signals/pipelines", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    project_id: SignalML.currentProjectId,
+                    name,
+                    steps: pipelineSteps
+                })
+            });
+            const data = await SignalML.safeJson(res);
+            if (!res.ok) {
+                SignalML.toast(`Save pipeline failed: ${data.detail || res.statusText}`, "error");
+                return;
+            }
+            SignalML.toast(`Saved pipeline '${data.name}' (${data.step_count} steps)`, "success");
+            await loadSavedPipelines(data.id);
+        } catch (e) {
+            SignalML.toast(`Error saving pipeline: ${e.message}`, "error");
+        }
+    }
+
+    function loadSelectedPipeline() {
+        const sel = document.getElementById("saved-pipeline-select");
+        if (!sel || !sel.value) return;
+        const found = savedPipelinesCache.find((p) => p.id === sel.value);
+        if (!found) return;
+        pipelineSteps = JSON.parse(JSON.stringify(found.steps || []));
+        const nameInput = document.getElementById("save-pipeline-name");
+        if (nameInput) nameInput.value = found.name || "";
+        renderPipelineList();
+        previewPipeline();
+        SignalML.toast(`Loaded pipeline '${found.name}' (${pipelineSteps.length} steps)`, "success");
+    }
+
+    async function deleteSelectedPipeline() {
+        const sel = document.getElementById("saved-pipeline-select");
+        if (!sel || !sel.value) return;
+        const found = savedPipelinesCache.find((p) => p.id === sel.value);
+        try {
+            const res = await fetch(`/api/signals/pipelines/${encodeURIComponent(sel.value)}`, {
+                method: "DELETE"
+            });
+            if (!res.ok) {
+                const err = await SignalML.safeJson(res);
+                SignalML.toast(`Delete failed: ${err.detail || res.statusText}`, "error");
+                return;
+            }
+            SignalML.toast(`Deleted pipeline '${found ? found.name : ""}'`, "success");
+            await loadSavedPipelines();
+        } catch (e) {
+            SignalML.toast(`Delete error: ${e.message}`, "error");
+        }
+    }
+
+    function exportPipelineJson() {
+        const nameInput = document.getElementById("save-pipeline-name");
+        const baseName = ((nameInput ? nameInput.value : "").trim() || "signal_pipeline")
+            .toLowerCase().replace(/[^a-z0-9_-]+/g, "_");
+        const payload = {
+            name: (nameInput ? nameInput.value : "").trim() || "Signal Processing Pipeline",
+            steps: pipelineSteps
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${baseName}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        SignalML.toast("Pipeline JSON exported", "success");
+    }
+
+    function importPipelineJsonFile(file) {
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            try {
+                const parsed = JSON.parse(String(reader.result || ""));
+                const steps = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.steps) ? parsed.steps : null);
+                if (!steps) {
+                    SignalML.toast("Invalid pipeline JSON format (expected { steps: [...] } or [...])", "error");
+                    return;
+                }
+                pipelineSteps = steps.map((s) => ({
+                    name: String(s.name || ""),
+                    params: (s.params && typeof s.params === "object") ? s.params : {}
+                })).filter((s) => s.name);
+                if (parsed && typeof parsed.name === "string" && parsed.name.trim()) {
+                    const nameInput = document.getElementById("save-pipeline-name");
+                    if (nameInput) nameInput.value = parsed.name.trim();
+                }
+                renderPipelineList();
+                previewPipeline();
+                SignalML.toast(`Imported ${pipelineSteps.length} pipeline step(s)`, "success");
+            } catch (e) {
+                SignalML.toast(`Failed to parse JSON: ${e.message}`, "error");
+            }
+        };
+        reader.readAsText(file);
+    }
+
+    document.getElementById("save-pipeline-btn").onclick = saveCurrentPipeline;
+    document.getElementById("load-pipeline-btn").onclick = loadSelectedPipeline;
+    document.getElementById("delete-pipeline-btn").onclick = deleteSelectedPipeline;
+    document.getElementById("export-pipeline-json-btn").onclick = exportPipelineJson;
+    document.getElementById("import-pipeline-json-btn").onclick = () => {
+        const fi = document.getElementById("import-pipeline-file");
+        if (fi) { fi.value = ""; fi.click(); }
+    };
+    document.getElementById("import-pipeline-file").onchange = (e) => {
+        if (e.target && e.target.files && e.target.files[0]) {
+            importPipelineJsonFile(e.target.files[0]);
+        }
+    };
+
     document.getElementById("proc-dataset-select").onchange = (e) => {
         previewPipeline();
         updateExportExtraColumns(e.target.value);
@@ -1039,6 +1226,7 @@
         initChart();
         renderPipelineList();
         loadDatasets();
+        loadSavedPipelines();
     });
 </script>
 {% endblock %}

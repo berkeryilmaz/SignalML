@@ -28,3 +28,11 @@ class SignalExportRequest(BaseModel):
     pipeline: Optional[List[PipelineStep]] = None
     include_id: bool = False
     extra_columns: Optional[List[str]] = None
+
+
+class SavedPipelineRequest(BaseModel):
+    project_id: str
+    name: str
+    description: str = ""
+    steps: List[PipelineStep] = Field(default_factory=list)
+    pipeline_id: Optional[str] = None

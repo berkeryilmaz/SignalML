@@ -1165,3 +1165,66 @@ def test_api_process_preview_round_precision_no_float32_noise(tmp_path):
     proc_y = body["results"][0]["processed"]["y"]
     assert proc_y == [1.23, -2.79, 0.12, 4.0]
     assert [str(v) for v in proc_y] == ["1.23", "-2.79", "0.12", "4.0"]
+
+
+def test_saved_signal_pipelines_crud_api():
+    """Tests saving, listing, loading, updating, and deleting preprocessing pipelines."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.database import ensure_default_project, init_database
+
+    init_database()
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+    client = TestClient(app)
+
+    steps_v1 = [
+        {"name": "subtract_median", "params": {"per_signal": True}},
+        {"name": "savgol_filter", "params": {"window_length": 11, "polyorder": 3, "deriv": 0, "mode": "interp"}},
+        {"name": "round_precision", "params": {"decimals": 3, "mode": "round"}},
+    ]
+
+    # 1. Create
+    r_create = client.post("/api/signals/pipelines", json={
+        "project_id": proj_id,
+        "name": "Denoise & Round v1",
+        "description": "Test preset",
+        "steps": steps_v1,
+    })
+    assert r_create.status_code == 200
+    created = r_create.json()
+    pid = created["id"]
+    assert created["name"] == "Denoise & Round v1"
+    assert created["step_count"] == 3
+    assert created["steps"] == steps_v1
+
+    # 2. List
+    r_list = client.get(f"/api/signals/pipelines/{proj_id}")
+    assert r_list.status_code == 200
+    listed = r_list.json()
+    assert any(p["id"] == pid and p["step_count"] == 3 for p in listed)
+
+    # 3. Detail
+    r_det = client.get(f"/api/signals/pipelines/detail/{pid}")
+    assert r_det.status_code == 200
+    assert r_det.json()["steps"] == steps_v1
+
+    # 4. Update (same name upserts cleanly)
+    steps_v2 = steps_v1[:2]
+    r_upd = client.post("/api/signals/pipelines", json={
+        "project_id": proj_id,
+        "name": "Denoise & Round v1",
+        "steps": steps_v2,
+    })
+    assert r_upd.status_code == 200
+    assert r_upd.json()["id"] == pid
+    assert r_upd.json()["step_count"] == 2
+
+    # 5. Delete
+    r_del = client.delete(f"/api/signals/pipelines/{pid}")
+    assert r_del.status_code == 200
+    assert r_del.json()["status"] == "deleted"
+
+    # 6. Verify 404 after delete
+    r_gone = client.get(f"/api/signals/pipelines/detail/{pid}")
+    assert r_gone.status_code == 404

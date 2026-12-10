@@ -18,7 +18,8 @@ from app.services.signal_processing import (
 from app.schemas.signal import (
     SignalWaveformRequest,
     SignalProcessRequest,
-    SignalExportRequest
+    SignalExportRequest,
+    SavedPipelineRequest,
 )
 
 router = APIRouter(prefix="/api/signals", tags=["Signal Processing"])
@@ -578,3 +579,113 @@ def group_waveform_analysis(payload: Dict[str, Any]):
         "max": [float(v) if np.isfinite(v) else 0.0 for v in max_y],
         "waveforms": rendered
     }
+
+
+def _serialize_saved_pipeline_row(row: Any) -> Dict[str, Any]:
+    d = dict(row)
+    try:
+        steps = json.loads(d.get("steps_json") or "[]")
+        if not isinstance(steps, list):
+            steps = []
+    except Exception:
+        steps = []
+    return {
+        "id": d["id"],
+        "project_id": d["project_id"],
+        "name": d["name"],
+        "description": d.get("description") or "",
+        "steps": steps,
+        "step_count": len(steps),
+        "created_at": d.get("created_at"),
+        "updated_at": d.get("updated_at"),
+    }
+
+
+@router.get("/pipelines/{project_id}")
+def list_saved_pipelines(project_id: str):
+    """Lists all saved signal preprocessing pipelines for a project."""
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM signal_pipelines WHERE project_id = ? ORDER BY updated_at DESC",
+            (project_id,),
+        ).fetchall()
+    return [_serialize_saved_pipeline_row(r) for r in rows]
+
+
+@router.get("/pipelines/detail/{pipeline_id}")
+def get_saved_pipeline(pipeline_id: str):
+    """Returns a single saved preprocessing pipeline by ID."""
+    with get_db_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM signal_pipelines WHERE id = ?",
+            (pipeline_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Saved pipeline {pipeline_id} not found")
+    return _serialize_saved_pipeline_row(row)
+
+
+@router.post("/pipelines")
+def save_signal_pipeline(payload: SavedPipelineRequest):
+    """Creates or updates a saved preprocessing pipeline preset for a project."""
+    clean_name = (payload.name or "").strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Pipeline name is required")
+
+    steps_list = [s.model_dump() for s in payload.steps]
+    steps_json = json.dumps(steps_list)
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_db_connection() as conn:
+        proj = conn.execute("SELECT id FROM projects WHERE id = ?", (payload.project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail=f"Project {payload.project_id} not found")
+
+        existing = None
+        if payload.pipeline_id:
+            existing = conn.execute(
+                "SELECT * FROM signal_pipelines WHERE id = ? AND project_id = ?",
+                (payload.pipeline_id, payload.project_id),
+            ).fetchone()
+        if existing is None:
+            existing = conn.execute(
+                "SELECT * FROM signal_pipelines WHERE project_id = ? AND lower(name) = lower(?)",
+                (payload.project_id, clean_name),
+            ).fetchone()
+
+        if existing is not None:
+            pid = existing["id"]
+            conn.execute(
+                """
+                UPDATE signal_pipelines
+                SET name = ?, description = ?, steps_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (clean_name, payload.description or "", steps_json, now, pid),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM signal_pipelines WHERE id = ?", (pid,)).fetchone()
+            return _serialize_saved_pipeline_row(row)
+
+        pid = str(uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO signal_pipelines (id, project_id, name, description, steps_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (pid, payload.project_id, clean_name, payload.description or "", steps_json, now, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM signal_pipelines WHERE id = ?", (pid,)).fetchone()
+        return _serialize_saved_pipeline_row(row)
+
+
+@router.delete("/pipelines/{pipeline_id}")
+def delete_saved_pipeline(pipeline_id: str):
+    """Deletes a saved preprocessing pipeline."""
+    with get_db_connection() as conn:
+        cur = conn.execute("DELETE FROM signal_pipelines WHERE id = ?", (pipeline_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail=f"Saved pipeline {pipeline_id} not found")
+    return {"status": "deleted", "pipeline_id": pipeline_id}
