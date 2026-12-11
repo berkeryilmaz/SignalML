@@ -749,35 +749,94 @@ class AnalysisService:
                                     idx_map = _build_sample_id_alignment_indices(
                                         sample_ids, ds_sids, raw_data.shape[0], source_row_indices=source_row_indices
                                     )
+                                    valid_row_positions: List[int] = []
+                                    valid_src_indices: List[int] = []
                                     for i_row, src_i in enumerate(idx_map):
                                         if src_i is None:
-                                            rows[i_row]["sig_mean"] = None
-                                            rows[i_row]["sig_std"] = None
-                                            rows[i_row]["sig_min"] = None
-                                            rows[i_row]["sig_max"] = None
-                                            rows[i_row]["sig_peak_abs"] = None
-                                            rows[i_row]["sig_rms"] = None
+                                            r_out = rows[i_row]
+                                            r_out["sig_mean"] = None
+                                            r_out["sig_std"] = None
+                                            r_out["sig_min"] = None
+                                            r_out["sig_max"] = None
+                                            r_out["sig_peak_abs"] = None
+                                            r_out["sig_rms"] = None
                                         else:
-                                            sig = np.asarray(raw_data[src_i], dtype=np.float64)
-                                            finite_sig = sig[np.isfinite(sig)]
-                                            if len(finite_sig) == 0:
-                                                rows[i_row]["sig_mean"] = None
-                                                rows[i_row]["sig_std"] = None
-                                                rows[i_row]["sig_min"] = None
-                                                rows[i_row]["sig_max"] = None
-                                                rows[i_row]["sig_peak_abs"] = None
-                                                rows[i_row]["sig_rms"] = None
-                                            else:
-                                                rows[i_row]["sig_mean"] = float(np.mean(finite_sig))
-                                                rows[i_row]["sig_std"] = (
-                                                    float(np.std(finite_sig, ddof=1))
-                                                    if len(finite_sig) >= 2
-                                                    else 0.0
-                                                )
-                                                rows[i_row]["sig_min"] = float(np.min(finite_sig))
-                                                rows[i_row]["sig_max"] = float(np.max(finite_sig))
-                                                rows[i_row]["sig_peak_abs"] = float(np.max(np.abs(finite_sig)))
-                                                rows[i_row]["sig_rms"] = float(np.sqrt(np.mean(finite_sig ** 2)))
+                                            valid_row_positions.append(i_row)
+                                            valid_src_indices.append(src_i)
+
+                                    if valid_row_positions:
+                                        sig_mat = np.asarray(
+                                            raw_data[np.asarray(valid_src_indices, dtype=np.int64)],
+                                            dtype=np.float64,
+                                        )
+                                        n_valid_rows, n_cols = sig_mat.shape
+                                        finite_mask = np.isfinite(sig_mat)
+                                        if bool(np.all(finite_mask)):
+                                            means_l = np.mean(sig_mat, axis=1).tolist()
+                                            stds_l = (
+                                                np.std(sig_mat, axis=1, ddof=1).tolist()
+                                                if n_cols >= 2
+                                                else [0.0] * n_valid_rows
+                                            )
+                                            mins_arr = np.min(sig_mat, axis=1)
+                                            maxs_arr = np.max(sig_mat, axis=1)
+                                            mins_l = mins_arr.tolist()
+                                            maxs_l = maxs_arr.tolist()
+                                            peaks_l = np.maximum(np.abs(mins_arr), np.abs(maxs_arr)).tolist()
+                                            rms_l = np.sqrt(
+                                                np.einsum("ij,ij->i", sig_mat, sig_mat) / float(n_cols)
+                                            ).tolist()
+                                            for k, i_row in enumerate(valid_row_positions):
+                                                r_out = rows[i_row]
+                                                r_out["sig_mean"] = means_l[k]
+                                                r_out["sig_std"] = stds_l[k]
+                                                r_out["sig_min"] = mins_l[k]
+                                                r_out["sig_max"] = maxs_l[k]
+                                                r_out["sig_peak_abs"] = peaks_l[k]
+                                                r_out["sig_rms"] = rms_l[k]
+                                        else:
+                                            valid_counts = np.sum(finite_mask, axis=1)
+                                            has_any = valid_counts > 0
+                                            clean = np.where(finite_mask, sig_mat, np.nan)
+                                            means_l: List[Optional[float]] = [None] * n_valid_rows
+                                            stds_l: List[Optional[float]] = [None] * n_valid_rows
+                                            mins_l: List[Optional[float]] = [None] * n_valid_rows
+                                            maxs_l: List[Optional[float]] = [None] * n_valid_rows
+                                            peaks_l: List[Optional[float]] = [None] * n_valid_rows
+                                            rms_l: List[Optional[float]] = [None] * n_valid_rows
+                                            if bool(np.any(has_any)):
+                                                any_positions = np.flatnonzero(has_any)
+                                                sub = clean[any_positions]
+                                                sub_counts = valid_counts[any_positions]
+                                                sub_means = np.nanmean(sub, axis=1).tolist()
+                                                sub_mins_arr = np.nanmin(sub, axis=1)
+                                                sub_maxs_arr = np.nanmax(sub, axis=1)
+                                                sub_mins = sub_mins_arr.tolist()
+                                                sub_maxs = sub_maxs_arr.tolist()
+                                                sub_peaks = np.maximum(
+                                                    np.abs(sub_mins_arr), np.abs(sub_maxs_arr)
+                                                ).tolist()
+                                                sub_rms = np.sqrt(np.nanmean(sub * sub, axis=1)).tolist()
+                                                sub_stds_arr = np.zeros(len(any_positions), dtype=np.float64)
+                                                ge2 = sub_counts >= 2
+                                                if bool(np.any(ge2)):
+                                                    sub_stds_arr[ge2] = np.nanstd(sub[ge2], axis=1, ddof=1)
+                                                sub_stds = sub_stds_arr.tolist()
+                                                for idx_sub, k in enumerate(any_positions.tolist()):
+                                                    means_l[k] = sub_means[idx_sub]
+                                                    stds_l[k] = sub_stds[idx_sub]
+                                                    mins_l[k] = sub_mins[idx_sub]
+                                                    maxs_l[k] = sub_maxs[idx_sub]
+                                                    peaks_l[k] = sub_peaks[idx_sub]
+                                                    rms_l[k] = sub_rms[idx_sub]
+                                            for k, i_row in enumerate(valid_row_positions):
+                                                r_out = rows[i_row]
+                                                r_out["sig_mean"] = means_l[k]
+                                                r_out["sig_std"] = stds_l[k]
+                                                r_out["sig_min"] = mins_l[k]
+                                                r_out["sig_max"] = maxs_l[k]
+                                                r_out["sig_peak_abs"] = peaks_l[k]
+                                                r_out["sig_rms"] = rms_l[k]
                                     signal_stats_added = True
 
                                     # Expose named tabular numeric columns for non-sequence tabular datasets
