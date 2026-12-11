@@ -1961,6 +1961,7 @@ class ClusteringService:
 
         np.savez_compressed(str(result_file), **save_dict)
 
+        metrics["num_samples"] = int(len(save_dict["cluster_labels"]))
         now = datetime.now(timezone.utc).isoformat()
         parent_clusters_json_val = json.dumps([int(c) for c in parent_clusters]) if parent_clusters is not None else None
         with get_db_connection() as conn:
@@ -2909,6 +2910,7 @@ class ClusteringService:
 
         np.savez_compressed(str(result_file), **save_dict)
 
+        metrics["num_samples"] = int(len(save_dict["cluster_labels"]))
         now = datetime.now(timezone.utc).isoformat()
         with get_db_connection() as conn:
             conn.execute(
@@ -3334,6 +3336,7 @@ class ClusteringService:
 
         np.savez_compressed(str(result_file), **save_dict)
 
+        metrics["num_samples"] = int(len(save_dict["cluster_labels"]))
         now = datetime.now(timezone.utc).isoformat()
         with get_db_connection() as conn:
             conn.execute(
