@@ -1,7 +1,8 @@
 import json
 import math
 import re
-from collections import defaultdict, deque
+import threading
+from collections import OrderedDict, defaultdict, deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -13,6 +14,27 @@ from app.core.database import get_db_connection
 from app.core.responses import sanitize_for_json
 from app.services.clustering_service import ClusteringService
 from app.services.data_manager import DataManager
+
+
+_ANALYSIS_TABLE_CACHE_MAXSIZE = 16
+_ANALYSIS_TABLE_CACHE: "OrderedDict[str, Tuple[Tuple[Any, ...], Dict[str, Any]]]" = OrderedDict()
+_ANALYSIS_TABLE_CACHE_LOCK = threading.Lock()
+_ANALYSIS_TABLE_INFLIGHT_LOCKS: Dict[str, threading.Lock] = {}
+
+_NPZ_LIST_META_CACHE_MAXSIZE = 2048
+_NPZ_LIST_META_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[Optional[int], Dict[str, Any]]]" = OrderedDict()
+_NPZ_LIST_META_CACHE_LOCK = threading.Lock()
+
+
+def _file_stat_token(path: Optional[Path]) -> Optional[Tuple[str, int, int]]:
+    """Returns a lightweight (path, mtime_ns, size) cache validation token, or None if missing."""
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        return (str(path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
 
 
 MISSING_LABEL = "(Missing)"
@@ -219,6 +241,16 @@ class AnalysisService:
     """
 
     @staticmethod
+    def invalidate_cache(clustering_id: Optional[str] = None) -> None:
+        """Clears cached analysis table(s) from the in-memory LRU cache."""
+        with _ANALYSIS_TABLE_CACHE_LOCK:
+            if clustering_id is None:
+                _ANALYSIS_TABLE_CACHE.clear()
+                _ANALYSIS_TABLE_INFLIGHT_LOCKS.clear()
+            else:
+                _ANALYSIS_TABLE_CACHE.pop(str(clustering_id), None)
+
+    @staticmethod
     def _load_dataset_npz_path(rec: Dict[str, Any], ds_id: str) -> Optional[Path]:
         fpath = resolve_storage_path(rec.get("file_path"))
         if fpath and fpath.exists():
@@ -282,23 +314,61 @@ class AnalysisService:
                 source_name = dataset_name
 
             num_samples: Optional[int] = None
-            lin_meta = ClusteringService._parse_lineage_metadata(d, None, params)
-            result_path = resolve_storage_path(d.get("result_path"))
-            if not result_path or not result_path.exists():
-                cand = CLUSTERS_DIR / (d.get("project_id") or "") / f"{d['id']}.npz"
-                if cand.exists():
-                    result_path = cand
-            if result_path and result_path.exists():
+            raw_ns = metrics.get("num_samples") if isinstance(metrics, dict) else None
+            if raw_ns is None and isinstance(params, dict):
+                raw_ns = params.get("num_samples")
+            if raw_ns is not None:
                 try:
-                    with np.load(str(result_path), allow_pickle=False) as npz:
-                        if "cluster_labels" in npz:
-                            num_samples = int(len(npz["cluster_labels"]))
-                        elif "sample_ids" in npz:
-                            num_samples = int(len(npz["sample_ids"]))
-                        if lin_meta["run_kind"] != "standard" or "lineage_json" in npz:
-                            lin_meta = ClusteringService._parse_lineage_metadata(d, npz, params)
+                    num_samples = int(raw_ns)
                 except Exception:
-                    pass
+                    num_samples = None
+
+            lin_meta = ClusteringService._parse_lineage_metadata(d, None, params)
+            need_lineage_from_npz = (
+                lin_meta["run_kind"] != "standard" and not lin_meta.get("lineage")
+            )
+
+            if num_samples is None or need_lineage_from_npz:
+                result_path = resolve_storage_path(d.get("result_path"))
+                if not result_path or not result_path.exists():
+                    cand = CLUSTERS_DIR / (d.get("project_id") or "") / f"{d['id']}.npz"
+                    if cand.exists():
+                        result_path = cand
+                stat_tok = _file_stat_token(result_path)
+                if stat_tok is not None:
+                    cached_meta: Optional[Tuple[Optional[int], Dict[str, Any]]] = None
+                    with _NPZ_LIST_META_CACHE_LOCK:
+                        if stat_tok in _NPZ_LIST_META_CACHE:
+                            _NPZ_LIST_META_CACHE.move_to_end(stat_tok)
+                            cached_meta = _NPZ_LIST_META_CACHE[stat_tok]
+                    if cached_meta is not None:
+                        c_ns, c_lin = cached_meta
+                        if num_samples is None and c_ns is not None:
+                            num_samples = c_ns
+                        if need_lineage_from_npz and c_lin:
+                            lin_meta = c_lin
+                    else:
+                        npz_ns: Optional[int] = None
+                        npz_lin = lin_meta
+                        try:
+                            with np.load(str(result_path), allow_pickle=False) as npz:
+                                if "cluster_labels" in npz:
+                                    npz_ns = int(len(npz["cluster_labels"]))
+                                elif "sample_ids" in npz:
+                                    npz_ns = int(len(npz["sample_ids"]))
+                                if lin_meta["run_kind"] != "standard" or "lineage_json" in npz:
+                                    npz_lin = ClusteringService._parse_lineage_metadata(d, npz, params)
+                        except Exception:
+                            pass
+                        if num_samples is None and npz_ns is not None:
+                            num_samples = npz_ns
+                        if need_lineage_from_npz:
+                            lin_meta = npz_lin
+                        with _NPZ_LIST_META_CACHE_LOCK:
+                            _NPZ_LIST_META_CACHE[stat_tok] = (npz_ns, npz_lin)
+                            _NPZ_LIST_META_CACHE.move_to_end(stat_tok)
+                            while len(_NPZ_LIST_META_CACHE) > _NPZ_LIST_META_CACHE_MAXSIZE:
+                                _NPZ_LIST_META_CACHE.popitem(last=False)
             if num_samples is None and ds_info and ds_info.get("row_count") is not None:
                 num_samples = int(ds_info["row_count"])
 
@@ -329,17 +399,66 @@ class AnalysisService:
         return sanitize_for_json(out)
 
     @staticmethod
+    def _compute_table_cache_fingerprint(
+        c_data: Dict[str, Any],
+        result_path: Path,
+        source_type: str,
+        source_id: str,
+        dataset_id: Optional[str],
+        feature_fp: Optional[Path],
+    ) -> Tuple[Any, ...]:
+        """Builds a lightweight fingerprint over DB metadata and file mtime/size tokens."""
+        ds_tokens: List[Tuple[Any, ...]] = []
+        if dataset_id:
+            try:
+                chain = DataManager.resolve_dataset_chain(dataset_id)
+                for ancestor_id in chain:
+                    ds_rec = DataManager.get_dataset(ancestor_id)
+                    if not ds_rec:
+                        ds_tokens.append((ancestor_id, None))
+                        continue
+                    ds_meta = ds_rec.get("metadata")
+                    if not isinstance(ds_meta, str):
+                        try:
+                            ds_meta = json.dumps(ds_meta, sort_keys=True, default=str)
+                        except Exception:
+                            ds_meta = str(ds_meta)
+                    ds_npz = AnalysisService._load_dataset_npz_path(ds_rec, ancestor_id)
+                    ds_tokens.append(
+                        (
+                            ancestor_id,
+                            ds_rec.get("name"),
+                            ds_rec.get("row_count"),
+                            ds_meta,
+                            _file_stat_token(ds_npz),
+                        )
+                    )
+            except Exception:
+                ds_tokens.append((dataset_id, "err"))
+
+        return (
+            c_data.get("id"),
+            c_data.get("project_id"),
+            source_type,
+            source_id,
+            c_data.get("algorithm"),
+            c_data.get("params_json"),
+            c_data.get("metrics_json"),
+            c_data.get("run_kind"),
+            c_data.get("parent_clustering_id"),
+            c_data.get("root_clustering_id"),
+            c_data.get("parent_clusters_json"),
+            c_data.get("hierarchy_depth"),
+            _file_stat_token(result_path),
+            _file_stat_token(feature_fp),
+            tuple(ds_tokens),
+        )
+
+    @staticmethod
     def get_clustering_analysis_table(clustering_id: str) -> Dict[str, Any]:
         """
-        Builds a 100% sample_id-aligned analysis table joining a clustering run with:
-        - Clustering outputs: cluster_label, confidence, uncertainty, prob_cluster_*,
-          projection coordinates (proj_x, proj_y, proj_z), and ground_truth.
-        - Source dataset / feature columns: split columns, export_only metadata columns,
-          extra/categorical/numeric columns across the dataset lineage chain.
-        - Per-sample signal summary statistics: sig_mean, sig_std (ddof=1), sig_min,
-          sig_max, sig_peak_abs, sig_rms.
-
-        Never drops samples; missing/unmatched values are preserved explicitly.
+        Builds (or returns from mtime-validated LRU cache) a 100% sample_id-aligned
+        analysis table joining a clustering run with dataset metadata and signal stats.
         """
         with get_db_connection() as conn:
             row = conn.execute(
@@ -359,6 +478,91 @@ class AnalysisService:
                     f"Clustering result file not found: {c_data.get('result_path')}"
                 )
 
+        source_type = (c_data.get("source_type") or "").strip().lower()
+        source_id = str(c_data.get("source_id") or "")
+        dataset_id = ClusteringService._resolve_dataset_id(source_type, source_id)
+
+        feature_fp: Optional[Path] = None
+        if source_type in ("features", "feature") and source_id:
+            try:
+                with get_db_connection() as conn:
+                    frow = conn.execute(
+                        "SELECT file_path FROM features WHERE id = ?", (source_id,)
+                    ).fetchone()
+                if frow:
+                    cand_fp = resolve_storage_path(frow["file_path"])
+                    if cand_fp and cand_fp.exists():
+                        feature_fp = cand_fp
+            except Exception:
+                feature_fp = None
+
+        fingerprint = AnalysisService._compute_table_cache_fingerprint(
+            c_data=c_data,
+            result_path=result_path,
+            source_type=source_type,
+            source_id=source_id,
+            dataset_id=dataset_id,
+            feature_fp=feature_fp,
+        )
+
+        # Fast path: check LRU cache
+        with _ANALYSIS_TABLE_CACHE_LOCK:
+            cached = _ANALYSIS_TABLE_CACHE.get(clustering_id)
+            if cached is not None and cached[0] == fingerprint:
+                _ANALYSIS_TABLE_CACHE.move_to_end(clustering_id)
+                return cached[1]
+            inflight_lock = _ANALYSIS_TABLE_INFLIGHT_LOCKS.get(clustering_id)
+            if inflight_lock is None:
+                inflight_lock = threading.Lock()
+                _ANALYSIS_TABLE_INFLIGHT_LOCKS[clustering_id] = inflight_lock
+
+        # Coalesce concurrent cold loads for the same clustering_id (e.g. parallel /schema + /rows)
+        with inflight_lock:
+            with _ANALYSIS_TABLE_CACHE_LOCK:
+                cached = _ANALYSIS_TABLE_CACHE.get(clustering_id)
+                if cached is not None and cached[0] == fingerprint:
+                    _ANALYSIS_TABLE_CACHE.move_to_end(clustering_id)
+                    return cached[1]
+
+            table = AnalysisService._build_clustering_analysis_table(
+                clustering_id=clustering_id,
+                c_data=c_data,
+                result_path=result_path,
+                source_type=source_type,
+                source_id=source_id,
+                dataset_id=dataset_id,
+                feature_fp=feature_fp,
+            )
+
+            with _ANALYSIS_TABLE_CACHE_LOCK:
+                _ANALYSIS_TABLE_CACHE[clustering_id] = (fingerprint, table)
+                _ANALYSIS_TABLE_CACHE.move_to_end(clustering_id)
+                while len(_ANALYSIS_TABLE_CACHE) > _ANALYSIS_TABLE_CACHE_MAXSIZE:
+                    evicted_id, _ = _ANALYSIS_TABLE_CACHE.popitem(last=False)
+                    _ANALYSIS_TABLE_INFLIGHT_LOCKS.pop(evicted_id, None)
+            return table
+
+    @staticmethod
+    def _build_clustering_analysis_table(
+        clustering_id: str,
+        c_data: Dict[str, Any],
+        result_path: Path,
+        source_type: str,
+        source_id: str,
+        dataset_id: Optional[str],
+        feature_fp: Optional[Path],
+    ) -> Dict[str, Any]:
+        """
+        Builds a 100% sample_id-aligned analysis table joining a clustering run with:
+        - Clustering outputs: cluster_label, confidence, uncertainty, prob_cluster_*,
+          projection coordinates (proj_x, proj_y, proj_z), and ground_truth.
+        - Source dataset / feature columns: split columns, export_only metadata columns,
+          extra/categorical/numeric columns across the dataset lineage chain.
+        - Per-sample signal summary statistics: sig_mean, sig_std (ddof=1), sig_min,
+          sig_max, sig_peak_abs, sig_rms.
+
+        Never drops samples; missing/unmatched values are preserved explicitly.
+        """
         try:
             params = json.loads(c_data.get("params_json") or "{}")
         except Exception:
@@ -415,24 +619,6 @@ class AnalysisService:
 
         num_samples = int(len(cluster_labels))
         is_hierarchical = lineage_meta["run_kind"] in ("subcluster", "merged") or cluster_path_labels is not None
-        source_type = (c_data.get("source_type") or "").strip().lower()
-        source_id = str(c_data.get("source_id") or "")
-        dataset_id = ClusteringService._resolve_dataset_id(source_type, source_id)
-
-        # Resolve feature npz path if feature-based
-        feature_fp: Optional[Path] = None
-        if source_type in ("features", "feature") and source_id:
-            try:
-                with get_db_connection() as conn:
-                    frow = conn.execute(
-                        "SELECT file_path FROM features WHERE id = ?", (source_id,)
-                    ).fetchone()
-                if frow:
-                    cand_fp = resolve_storage_path(frow["file_path"])
-                    if cand_fp and cand_fp.exists():
-                        feature_fp = cand_fp
-            except Exception:
-                feature_fp = None
 
         # Resolve canonical sample_ids for clustering rows (subset-safe via source_row_indices)
         sample_ids: Optional[List[str]] = None
