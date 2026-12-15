@@ -337,6 +337,12 @@
         return null;
     }
 
+    function resolveAcademicGroupKey(so, s) {
+        var gk = (so && so.custom && so.custom.academicGroupKey) ||
+            (s && s.options && s.options.custom && s.options.custom.academicGroupKey);
+        return (gk != null && gk !== "") ? String(gk) : "__default__";
+    }
+
     function extractXYPairs(data) {
         var out = [];
         for (var i = 0; i < data.length; i++) {
@@ -529,18 +535,41 @@
                 !(s.options && /navigator/i.test(String(s.options.id || "")));
         });
 
-        var hasStdUpper = false, hasStdLower = false, originalMeanColor = null;
+        var groupKeys = [];
+        var groupMap = {};
         liveSeries.forEach(function (s) {
             var uo = s.userOptions || {};
             var r = resolveAcademicRole(uo, s);
-            if (r === "std_upper") hasStdUpper = true;
-            else if (r === "std_lower") hasStdLower = true;
-            else if (r === "mean" && !originalMeanColor) {
-                originalMeanColor = uo.color || s.color || null;
+            if (!r) return;
+            var gk = resolveAcademicGroupKey(uo, s);
+            var info = groupMap[gk];
+            if (!info) {
+                info = {
+                    key: gk,
+                    idx: groupKeys.length,
+                    hasStdUpper: false,
+                    hasStdLower: false,
+                    originalMeanColor: null,
+                    fallbackColor: null,
+                    stdUpperData: null,
+                    stdLowerData: null
+                };
+                groupMap[gk] = info;
+                groupKeys.push(gk);
+            }
+            if (r === "std_upper") info.hasStdUpper = true;
+            else if (r === "std_lower") info.hasStdLower = true;
+            else if (r === "mean" && !info.originalMeanColor) {
+                info.originalMeanColor = uo.color || s.color || null;
+            } else if (!info.fallbackColor) {
+                info.fallbackColor = uo.color || s.color || null;
             }
         });
-        var hasStdPair = hasStdUpper && hasStdLower;
-        var stdUpperData = null, stdLowerData = null;
+
+        var isMultiGroup = groupKeys.length > 1;
+        var singleInfo = groupKeys.length === 1 ? groupMap[groupKeys[0]] : null;
+        var singleHasStdPair = singleInfo ? (singleInfo.hasStdUpper && singleInfo.hasStdLower) : false;
+        var singleOriginalMeanColor = singleInfo ? (singleInfo.originalMeanColor || singleInfo.fallbackColor) : null;
         var paletteIdx = 0;
 
         base.series = liveSeries.map(function (s) {
@@ -554,6 +583,10 @@
             var data = (s.options && s.options.data && s.options.data.length)
                 ? Array.prototype.slice.call(s.options.data) : zipSeriesData(s);
             var role = resolveAcademicRole(so, s);
+            var gInfo = role ? groupMap[resolveAcademicGroupKey(so, s)] : null;
+            var gIdx = gInfo ? gInfo.idx : 0;
+            var groupHasStdPair = isMultiGroup ? (gInfo ? (gInfo.hasStdUpper && gInfo.hasStdLower) : false) : singleHasStdPair;
+            var groupOriginalColor = (gInfo && (gInfo.originalMeanColor || gInfo.fallbackColor)) || so.color || null;
 
             if (role === "faded_sample") {
                 if (pal) {
@@ -564,18 +597,24 @@
                 so.data = data;
                 so.dashStyle = "Solid";
                 so.lineWidth = 0.7;
-                so.opacity = 0.14;
+                so.opacity = isMultiGroup ? 0.10 : 0.14;
                 so.marker = { enabled: false };
                 so.showInLegend = false;
                 so.zIndex = 1;
-                so.color = gray ? "#999999" : (pal ? pal[0] : so.color);
+                if (isMultiGroup) {
+                    so.color = gray ? "#808080" : (pal ? pal[gIdx % pal.length] : groupOriginalColor);
+                } else {
+                    so.color = gray ? "#999999" : (pal ? pal[0] : so.color);
+                }
                 return so;
             }
 
-            if (hasStdPair && (role === "std_upper" || role === "std_lower")) {
+            if (groupHasStdPair && (role === "std_upper" || role === "std_lower")) {
                 var pairs = extractXYPairs(data);
-                if (role === "std_upper") stdUpperData = pairs;
-                else stdLowerData = pairs;
+                if (gInfo) {
+                    if (role === "std_upper") gInfo.stdUpperData = pairs;
+                    else gInfo.stdLowerData = pairs;
+                }
                 so.data = data;
                 so.lineWidth = 0;
                 so.opacity = 0;
@@ -592,10 +631,14 @@
                     delete so.zones;
                 }
                 so.data = data;
-                so.dashStyle = "Solid";
+                so.dashStyle = (isMultiGroup && gray) ? GRAY_DASHES[gIdx % GRAY_DASHES.length] : "Solid";
                 so.marker = { enabled: false };
                 so.lineWidth = Math.max(Number(so.lineWidth) || 2, 2);
-                so.color = gray ? "#000000" : (pal ? pal[0] : so.color);
+                if (isMultiGroup) {
+                    so.color = gray ? "#000000" : (pal ? pal[gIdx % pal.length] : groupOriginalColor);
+                } else {
+                    so.color = gray ? "#000000" : (pal ? pal[0] : so.color);
+                }
                 so.zIndex = 100;
                 paletteIdx++;
                 return so;
@@ -624,8 +667,39 @@
             return so;
         });
 
-        if (hasStdPair && stdUpperData && stdLowerData) {
-            var bandColor = gray ? "#808080" : (pal ? pal[0] : (originalMeanColor || "#0072B2"));
+        if (isMultiGroup) {
+            var bands = [];
+            for (var gi = 0; gi < groupKeys.length; gi++) {
+                var info = groupMap[groupKeys[gi]];
+                if (info && info.hasStdUpper && info.hasStdLower && info.stdUpperData && info.stdLowerData) {
+                    var grpBandColor = gray
+                        ? "#808080"
+                        : (pal ? pal[info.idx % pal.length] : (info.originalMeanColor || info.fallbackColor || "#0072B2"));
+                    bands.push({
+                        upper: info.stdUpperData,
+                        lower: info.stdLowerData,
+                        fill: grpBandColor,
+                        fillOpacity: gray ? 0.14 : 0.16
+                    });
+                }
+            }
+            if (bands.length > 0) {
+                var legendSwatchColor = gray ? "#808080" : "#6b7280";
+                base.series.push({
+                    type: "area",
+                    name: "\u00b11\u03c3",
+                    data: [],
+                    color: legendSwatchColor,
+                    fillOpacity: gray ? 0.28 : 0.25,
+                    lineWidth: 0,
+                    marker: { enabled: false },
+                    showInLegend: true,
+                    enableMouseTracking: false
+                });
+                base._academicStdBands = bands;
+            }
+        } else if (singleHasStdPair && singleInfo && singleInfo.stdUpperData && singleInfo.stdLowerData) {
+            var bandColor = gray ? "#808080" : (pal ? pal[0] : (singleOriginalMeanColor || "#0072B2"));
             base.series.push({
                 type: "area",
                 name: "\u00b11\u03c3",
@@ -638,8 +712,8 @@
                 enableMouseTracking: false
             });
             base._academicStdBands = [{
-                upper: stdUpperData,
-                lower: stdLowerData,
+                upper: singleInfo.stdUpperData,
+                lower: singleInfo.stdLowerData,
                 fill: bandColor,
                 fillOpacity: gray ? 0.24 : 0.22
             }];

@@ -4,7 +4,7 @@ import re
 import threading
 from collections import OrderedDict, defaultdict, deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -232,6 +232,71 @@ def _build_sample_id_alignment_indices(
     return [None] * n
 
 
+def _apply_row_filters(
+    all_rows: List[Dict[str, Any]],
+    available_cols: Set[str],
+    filters: Optional[Dict[str, List[Any]]] = None,
+    exclude_filters: Optional[Dict[str, List[Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Validates filter columns against `available_cols`, normalizes values via `_format_group_key`,
+    and applies AND-across-columns inclusion (`filters`) and exclusion (`exclude_filters`).
+    """
+    normalized_filters: Dict[str, List[str]] = {}
+    if filters:
+        for f_col, allowed_vals in filters.items():
+            f_col_s = str(f_col).strip()
+            if f_col_s not in available_cols:
+                raise ValueError(f"Unknown filter column: '{f_col_s}'")
+            if allowed_vals is None:
+                continue
+            if isinstance(allowed_vals, (list, tuple, set)):
+                allowed_clean = [_format_group_key(v) for v in allowed_vals]
+            else:
+                allowed_clean = [_format_group_key(allowed_vals)]
+            if allowed_clean:
+                normalized_filters[f_col_s] = allowed_clean
+
+    normalized_exclude_filters: Dict[str, List[str]] = {}
+    if exclude_filters:
+        for f_col, excluded_vals in exclude_filters.items():
+            f_col_s = str(f_col).strip()
+            if f_col_s not in available_cols:
+                raise ValueError(f"Unknown exclude filter column: '{f_col_s}'")
+            if excluded_vals is None:
+                continue
+            if isinstance(excluded_vals, (list, tuple, set)):
+                excluded_clean = [_format_group_key(v) for v in excluded_vals]
+            else:
+                excluded_clean = [_format_group_key(excluded_vals)]
+            if excluded_clean:
+                normalized_exclude_filters[f_col_s] = excluded_clean
+
+    if normalized_filters or normalized_exclude_filters:
+        filter_sets = {k: set(v) for k, v in normalized_filters.items()}
+        exclude_sets = {k: set(v) for k, v in normalized_exclude_filters.items()}
+        matched_indices: List[int] = []
+        filtered_rows: List[Dict[str, Any]] = []
+        for idx, r in enumerate(all_rows):
+            if all(_format_group_key(r.get(fc)) in fset for fc, fset in filter_sets.items()) and all(
+                _format_group_key(r.get(ec)) not in eset for ec, eset in exclude_sets.items()
+            ):
+                matched_indices.append(idx)
+                filtered_rows.append(r)
+    else:
+        matched_indices = list(range(len(all_rows)))
+        filtered_rows = list(all_rows)
+
+    return {
+        "matched_indices": matched_indices,
+        "filtered_rows": filtered_rows,
+        "filters": normalized_filters,
+        "exclude_filters": normalized_exclude_filters,
+        "total_unfiltered": len(all_rows),
+        "filtered_count": len(filtered_rows),
+    }
+
+
 class AnalysisService:
     """
     Academic analysis engine providing exact sample_id-aligned joining between
@@ -239,6 +304,8 @@ class AnalysisService:
     numeric/categorical columns, projection coordinates, and per-sample signal
     summary statistics, plus multi-column pivot/cross-tab aggregations.
     """
+
+    _apply_row_filters = staticmethod(_apply_row_filters)
 
     @staticmethod
     def invalidate_cache(clustering_id: Optional[str] = None) -> None:
@@ -1304,50 +1371,12 @@ class AnalysisService:
                 raise ValueError(f"Aggregation '{agg_norm}' requires a numeric 'value_col'.")
 
         # Apply explicit column filters (never drop samples unless excluded by user filter)
-        normalized_filters: Dict[str, List[str]] = {}
-        if filters:
-            for f_col, allowed_vals in filters.items():
-                f_col_s = str(f_col).strip()
-                if f_col_s not in available_cols:
-                    raise ValueError(f"Unknown filter column: '{f_col_s}'")
-                if allowed_vals is None:
-                    continue
-                if isinstance(allowed_vals, (list, tuple, set)):
-                    allowed_clean = [_format_group_key(v) for v in allowed_vals]
-                else:
-                    allowed_clean = [_format_group_key(allowed_vals)]
-                if allowed_clean:
-                    normalized_filters[f_col_s] = allowed_clean
-
-        normalized_exclude_filters: Dict[str, List[str]] = {}
-        if exclude_filters:
-            for f_col, excluded_vals in exclude_filters.items():
-                f_col_s = str(f_col).strip()
-                if f_col_s not in available_cols:
-                    raise ValueError(f"Unknown exclude filter column: '{f_col_s}'")
-                if excluded_vals is None:
-                    continue
-                if isinstance(excluded_vals, (list, tuple, set)):
-                    excluded_clean = [_format_group_key(v) for v in excluded_vals]
-                else:
-                    excluded_clean = [_format_group_key(excluded_vals)]
-                if excluded_clean:
-                    normalized_exclude_filters[f_col_s] = excluded_clean
-
-        if normalized_filters or normalized_exclude_filters:
-            filter_sets = {k: set(v) for k, v in normalized_filters.items()}
-            exclude_sets = {k: set(v) for k, v in normalized_exclude_filters.items()}
-            filtered_rows = [
-                r
-                for r in all_rows
-                if all(_format_group_key(r.get(fc)) in fset for fc, fset in filter_sets.items())
-                and all(_format_group_key(r.get(ec)) not in eset for ec, eset in exclude_sets.items())
-            ]
-        else:
-            filtered_rows = list(all_rows)
-
-        total_unfiltered = len(all_rows)
-        grand_n = len(filtered_rows)
+        filter_res = _apply_row_filters(all_rows, available_cols, filters, exclude_filters)
+        normalized_filters = filter_res["filters"]
+        normalized_exclude_filters = filter_res["exclude_filters"]
+        filtered_rows = filter_res["filtered_rows"]
+        total_unfiltered = filter_res["total_unfiltered"]
+        grand_n = filter_res["filtered_count"]
 
         # Group rows by row key tuple (and optional pivot column key)
         row_groups: Dict[Tuple[str, ...], List[Dict[str, Any]]] = defaultdict(list)
@@ -1557,3 +1586,21 @@ class AnalysisService:
                 "grand_total": grand_total,
             }
         )
+
+    @staticmethod
+    def filter_clustering_rows(
+        clustering_id: str,
+        filters: Optional[Dict[str, List[Any]]] = None,
+        exclude_filters: Optional[Dict[str, List[Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Applies inclusion/exclusion filters over the cached clustering analysis table
+        and returns matched 0-based row indices alongside sample IDs.
+        """
+        table = AnalysisService.get_clustering_analysis_table(clustering_id)
+        all_rows: List[Dict[str, Any]] = table["rows"]
+        available_cols = {c["name"] for c in table["columns"]}
+        res = _apply_row_filters(all_rows, available_cols, filters, exclude_filters)
+        res["sample_ids"] = [str(all_rows[i].get("sample_id", i)) for i in res["matched_indices"]]
+        res["all_sample_ids"] = [str(r.get("sample_id", idx)) for idx, r in enumerate(all_rows)]
+        return res
