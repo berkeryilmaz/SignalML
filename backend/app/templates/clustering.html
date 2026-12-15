@@ -3,6 +3,114 @@
 
 {% block title %}Clustering &amp; Projection — SignalML{% endblock %}
 
+{% block head %}
+<style>
+    .wf-filter-panel {
+        margin-top: var(--space-3);
+        margin-bottom: var(--space-3);
+        padding: var(--space-3);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+        background: var(--surface-1);
+    }
+    .wf-filter-values {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        max-height: 140px;
+        overflow-y: auto;
+        padding: 4px 0;
+    }
+    .wf-val-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: var(--radius-sm);
+        border: 1px solid var(--border-default);
+        background: var(--surface-2);
+        color: var(--text-secondary);
+        font-size: 12px;
+        cursor: pointer;
+        user-select: none;
+    }
+    .wf-val-toggle:hover {
+        border-color: var(--border-strong);
+        color: var(--text-primary);
+    }
+    .wf-val-toggle.selected {
+        background: var(--accent-subtle);
+        border-color: var(--accent);
+        color: var(--accent-text);
+        font-weight: 500;
+    }
+    .wf-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 6px 2px 8px;
+        border-radius: var(--radius-sm);
+        background: var(--accent-subtle);
+        border: 1px solid var(--info-border);
+        color: var(--accent-text);
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 18px;
+    }
+    .wf-chip.wf-chip-filter {
+        background: var(--surface-3);
+        border-color: var(--border-strong);
+        color: var(--text-primary);
+    }
+    .wf-chip.wf-chip-exclude {
+        background: rgba(229, 72, 77, 0.12);
+        border-color: rgba(229, 72, 77, 0.38);
+        color: var(--danger, #e5484d);
+    }
+    .wf-chip-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 18px;
+        height: 18px;
+        border-radius: var(--radius-sm);
+        color: inherit;
+        opacity: 0.8;
+        transition: background var(--dur) var(--ease), opacity var(--dur) var(--ease);
+    }
+    .wf-chip-btn:hover {
+        background: var(--surface-4);
+        opacity: 1;
+    }
+    .wf-mode-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        padding: 2px;
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+    }
+    .wf-mode-group .btn {
+        border-radius: var(--radius-sm);
+    }
+    #cluster-pills-bar .btn-primary .swatch {
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55);
+    }
+    .wf-stat-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 8px;
+        border-radius: var(--radius-sm);
+        background: var(--surface-2);
+        border: 1px solid var(--border-subtle);
+        font-size: 12px;
+        line-height: 18px;
+    }
+</style>
+{% endblock %}
+
 {% block content %}
 <div class="page-header">
     <div>
@@ -602,15 +710,67 @@
                     </label>
                 </div>
             </div>
+            <div class="row gap-2 align-items-center">
+                <button type="button" id="wf-toggle-filter-btn" class="btn btn-secondary btn-sm">
+                    {{ icon('list-filter', 'icon-sm') }}
+                    <span>Filters</span>
+                    <span id="wf-filter-count-badge" class="badge" style="display: none;">0</span>
+                </button>
+                <button type="button" id="wf-export-csv-btn" class="btn btn-secondary btn-sm">
+                    {{ icon('download', 'icon-sm') }}
+                    <span>Export Pulse CSV</span>
+                </button>
+            </div>
         </div>
     </div>
 
-    <!-- Cluster Selection Pills -->
-    <div class="mb-4">
-        <div class="text-caption text-muted mb-2">
-            Click a cluster to view all its waveforms in a single plot with the prominent group average:
+    <!-- Mode & Multi-Cluster Selection Pills -->
+    <div class="mb-3">
+        <div class="row-between flex-wrap gap-2 mb-2">
+            <div class="row gap-2 flex-wrap align-items-center">
+                <span class="text-caption text-muted">Mode:</span>
+                <div class="wf-mode-group" role="group" aria-label="Waveform display mode">
+                    <button type="button" id="wf-mode-overlay" class="btn btn-primary btn-xs" aria-pressed="true">Per-Cluster (Overlay)</button>
+                    <button type="button" id="wf-mode-pooled" class="btn btn-ghost btn-xs" aria-pressed="false">Combined (Pooled Mean)</button>
+                </div>
+                <button type="button" id="wf-select-all-clusters-btn" class="btn btn-secondary btn-xs">Select All</button>
+            </div>
+            <div class="text-caption text-muted">
+                Click pills to toggle multiple clusters · Switch Overlay vs Pooled · Use Filters for column/sample filtering
+            </div>
         </div>
         <div id="cluster-pills-bar" class="cluster"></div>
+    </div>
+
+    <!-- Active Filter Chips Strip -->
+    <div id="wf-active-filters-bar" class="row gap-2 flex-wrap mb-3" style="display: none;">
+        <span class="text-xs text-muted fw-500">Active Filters:</span>
+        <div id="wf-active-filters-chips" class="row gap-2 flex-wrap"></div>
+        <button type="button" id="wf-clear-all-filters-btn" class="btn btn-ghost btn-xs text-danger">Clear All</button>
+    </div>
+
+    <!-- Collapsible Pivot-style Column Filter Builder -->
+    <div id="wf-filter-panel" class="wf-filter-panel" style="display: none;">
+        <div class="row gap-3 flex-wrap items-end mb-2">
+            <div class="form-group mb-0" style="min-width: 220px;">
+                <label class="form-label" for="wf-filter-col-select">Filter Column (incl. Sample ID)</label>
+                <select id="wf-filter-col-select" class="form-control form-control-sm"></select>
+            </div>
+            <div class="form-group mb-0" style="min-width: 200px; flex: 1 1 200px; max-width: 320px;">
+                <label class="form-label" for="wf-filter-search-input">Search Values</label>
+                <input type="text" id="wf-filter-search-input" class="form-control form-control-sm" placeholder="Search sample ID, category, value..." autocomplete="off" />
+            </div>
+            <div class="row gap-2 flex-wrap">
+                <button type="button" id="wf-filter-select-all-btn" class="btn btn-ghost btn-xs">Select All</button>
+                <button type="button" id="wf-filter-clear-col-btn" class="btn btn-ghost btn-xs">Uncheck All</button>
+                <button type="button" id="wf-filter-apply-btn" class="btn btn-primary btn-sm">Apply Filter</button>
+                <button type="button" id="wf-filter-remove-col-btn" class="btn btn-secondary btn-sm">Remove Column Filter</button>
+            </div>
+        </div>
+        <div id="wf-filter-search-hint" class="text-xs text-muted mb-1" style="display: none;"></div>
+        <div id="wf-filter-values-list" class="wf-filter-values">
+            <span class="text-xs text-muted">Open Filters to load aligned columns &amp; sample metadata...</span>
+        </div>
     </div>
 
     <!-- Group Stats Bar -->
@@ -758,6 +918,19 @@
     let activeClusterLabel = null;
     let clusterGroupChart = null;
     let cachedGroupData = null;
+    let selectedWaveformClusters = new Set();
+    let wfClusterMode = "overlay";
+    let wfFilters = {};
+    let wfExcludeFilters = {};
+    let wfSchema = null;
+    let wfColMap = {};
+    let wfRows = [];
+    let wfDistinctValuesCache = {};
+    let wfFilterDraftSelected = new Set();
+    let wfFilterSearchQuery = "";
+    let wfSchemaLoadedForId = null;
+    let wfSchemaLoadingPromise = null;
+    let wfQuerySeq = 0;
     let isReprojecting = false;
     let reprojectRequestSeq = 0;
     let lastLoadedReductionMethod = "pca";
@@ -944,6 +1117,7 @@
         }
 
         document.getElementById("run-clustering-btn").onclick = executeClustering;
+        bindWaveformInspectorControls();
 
         // Load saved runs table and auto-populate latest run on initial view
         const savedRuns = await loadSavedClusterings();
@@ -1303,61 +1477,836 @@
         }
     }
 
-    function renderClusterPills(distribution) {
+    const WF_MISSING_LABEL = "(Missing)";
+    const WF_MISSING_STRINGS = new Set(["", "nan", "none", "null", "na", "n/a", "<na>"]);
+
+    function wfIsMissing(v) {
+        if (v === null || v === undefined) return true;
+        if (typeof v === "number") return !Number.isFinite(v);
+        if (typeof v === "boolean") return false;
+        const s = String(v).trim().toLowerCase();
+        return WF_MISSING_STRINGS.has(s);
+    }
+
+    function wfToFiniteNumber(v) {
+        if (wfIsMissing(v) || typeof v === "boolean") return null;
+        if (typeof v === "number") return Number.isFinite(v) ? v : null;
+        let s = String(v).trim();
+        if (/^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$/.test(s)) {
+            s = s.replace(",", ".");
+        }
+        const n = Number(s);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function wfFormatGroupKey(v) {
+        if (wfIsMissing(v)) return WF_MISSING_LABEL;
+        if (typeof v === "boolean") return v ? "True" : "False";
+        if (typeof v === "number") {
+            if (Number.isInteger(v)) return String(v);
+            return Number(v.toPrecision(6)).toString();
+        }
+        const s = String(v).trim();
+        return WF_MISSING_STRINGS.has(s.toLowerCase()) ? WF_MISSING_LABEL : s;
+    }
+
+    function wfNaturalCompare(a, b) {
+        if (a === b) return 0;
+        if (a === WF_MISSING_LABEL) return 1;
+        if (b === WF_MISSING_LABEL) return -1;
+        const na = wfToFiniteNumber(a);
+        const nb = wfToFiniteNumber(b);
+        if (na !== null && nb !== null) {
+            if (na !== nb) return na - nb;
+        } else if (na !== null) {
+            return -1;
+        } else if (nb !== null) {
+            return 1;
+        }
+        const cmp = String(a).toLowerCase().localeCompare(String(b).toLowerCase());
+        return cmp !== 0 ? cmp : String(a).localeCompare(String(b));
+    }
+
+    function wfDisplayCategoryValue(colName, rawKey) {
+        if (rawKey === WF_MISSING_LABEL) return WF_MISSING_LABEL;
+        if (colName === "cluster_label") {
+            const lmap = (wfSchema && wfSchema.cluster_label_map) || currentClusterLabelMap;
+            if (lmap && Object.prototype.hasOwnProperty.call(lmap, String(rawKey))) {
+                const mapped = String(lmap[String(rawKey)]);
+                return mapped.toLowerCase() === "noise" ? "Noise (-1)" : `Cluster ${mapped}`;
+            }
+            const n = Number(rawKey);
+            if (Number.isInteger(n)) {
+                return n === -1 ? "Noise (-1)" : `Cluster ${n}`;
+            }
+        }
+        if (colName === "cluster_path" || colName === "parent_cluster" || colName === "root_cluster") {
+            const s = String(rawKey);
+            if (s === "-1" || s.toLowerCase() === "noise") return "Noise (-1)";
+            return `Cluster ${s}`;
+        }
+        return String(rawKey);
+    }
+
+    function wfGetColLabel(colName) {
+        if (!colName) return "";
+        const c = wfColMap[colName];
+        return c ? c.label : colName;
+    }
+
+    function wfBuildGroupedColumnOptions(columns, selectedVal = "") {
+        const groupLabels = {
+            clustering: "Clustering Results",
+            id: "Identifiers",
+            identifier: "Identifiers",
+            export_only: "Export-Only / Split Metadata",
+            metadata: "Dataset Columns",
+            tabular: "Tabular Features",
+            signal_stats: "Signal Summary Stats",
+            projection: "Projection Coordinates"
+        };
+        const groups = {};
+        const groupOrder = ["clustering", "id", "identifier", "export_only", "metadata", "tabular", "signal_stats", "projection"];
+        (columns || []).forEach((c) => {
+            const g = c.group || (c.kind === "id" ? "id" : "metadata");
+            if (!groups[g]) groups[g] = [];
+            groups[g].push(c);
+        });
+        Object.keys(groups).forEach((gKey) => {
+            if (!groupOrder.includes(gKey)) groupOrder.push(gKey);
+        });
+
+        let html = "";
+        groupOrder.forEach((gKey) => {
+            const cols = groups[gKey];
+            if (!cols || cols.length === 0) return;
+            html += `<optgroup label="${escapeHtmlSafe(groupLabels[gKey] || gKey)}">`;
+            cols.forEach((c) => {
+                const sel = c.name === selectedVal ? " selected" : "";
+                html += `<option value="${escapeHtmlSafe(c.name)}"${sel}>${escapeHtmlSafe(c.label)}</option>`;
+            });
+            html += `</optgroup>`;
+        });
+        return html;
+    }
+
+    function getSortedClusterKeys(distribution) {
+        const dist = distribution || {};
+        return Object.keys(dist).sort((a, b) => {
+            const na = Number(a);
+            const nb = Number(b);
+            if (na === -1 && nb !== -1) return 1;
+            if (nb === -1 && na !== -1) return -1;
+            return na - nb;
+        });
+    }
+
+    function getActiveWfFilterEntries() {
+        const includes = Object.entries(wfFilters)
+            .filter(([, v]) => Array.isArray(v) && v.length > 0)
+            .map(([col, vals]) => ({ type: "include", col, vals }));
+        const excludes = Object.entries(wfExcludeFilters)
+            .filter(([, v]) => Array.isArray(v) && v.length > 0)
+            .map(([col, vals]) => ({ type: "exclude", col, vals }));
+        return [...includes, ...excludes];
+    }
+
+    function hasActiveWfFilters() {
+        return getActiveWfFilterEntries().length > 0;
+    }
+
+    function renderClusterPills(distribution, filteredCounts = null) {
         const bar = document.getElementById("cluster-pills-bar");
         const waveformsCard = document.getElementById("cluster-waveforms-card");
         if (waveformsCard) {
             waveformsCard.classList.remove("is-hidden");
             waveformsCard.style.display = "block";
         }
+        if (!bar) return;
 
-        bar.innerHTML = Object.entries(distribution).map(([k, count]) => {
+        const dist = distribution || {};
+        const sortedKeys = getSortedClusterKeys(dist);
+        const filtersActive = hasActiveWfFilters() && filteredCounts && typeof filteredCounts === "object";
+
+        bar.innerHTML = sortedKeys.map((k) => {
             const cId = Number(k);
+            const totalCount = Number(dist[k] || 0);
             const color = pcaVis ? pcaVis.getClusterColor(cId) : "#0090ff";
             const name = formatClusterDisplayName(cId);
+            const isSelected = selectedWaveformClusters.has(cId);
+            let countText = `(${totalCount})`;
+            if (filtersActive) {
+                const rawFiltered = Object.prototype.hasOwnProperty.call(filteredCounts, String(cId))
+                    ? filteredCounts[String(cId)]
+                    : (Object.prototype.hasOwnProperty.call(filteredCounts, cId) ? filteredCounts[cId] : 0);
+                countText = `(${Number(rawFiltered || 0)}/${totalCount})`;
+            }
             return `
-                <button type="button" id="pill-cluster-${cId}" class="btn btn-secondary btn-sm" onclick="selectClusterGroup(${cId})">
+                <button type="button" id="pill-cluster-${cId}" data-wf-cluster="${cId}" class="btn ${isSelected ? "btn-primary" : "btn-secondary"} btn-sm" aria-pressed="${isSelected ? "true" : "false"}" onclick="toggleWaveformCluster(${cId})">
                     <span class="swatch" style="background: ${color};"></span>
-                    <strong>${escapeHtmlSafe(name)}</strong> <span class="mono text-muted">(${count})</span>
+                    <strong>${escapeHtmlSafe(name)}</strong> <span class="mono ${isSelected ? "" : "text-muted"}"${isSelected ? ' style="opacity: 0.88;"' : ""}>${escapeHtmlSafe(countText)}</span>
                 </button>
             `;
         }).join("");
     }
 
-    async function selectClusterGroup(clusterLabel) {
-        activeClusterLabel = clusterLabel;
-        if (!currentClusteringId) return;
-
-        // Highlight active pill
-        document.querySelectorAll("#cluster-pills-bar button").forEach(btn => {
-            btn.classList.remove("btn-primary");
-            btn.classList.add("btn-secondary");
+    function updateClusterPillsSelectionUI() {
+        document.querySelectorAll("#cluster-pills-bar button[data-wf-cluster]").forEach((btn) => {
+            const cId = Number(btn.getAttribute("data-wf-cluster"));
+            const isSelected = selectedWaveformClusters.has(cId);
+            btn.classList.toggle("btn-primary", isSelected);
+            btn.classList.toggle("btn-secondary", !isSelected);
+            btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+            const countSpan = btn.querySelector("span.mono");
+            if (countSpan) {
+                countSpan.classList.toggle("text-muted", !isSelected);
+                countSpan.style.opacity = isSelected ? "0.88" : "";
+            }
         });
-        const activeBtn = document.getElementById(`pill-cluster-${clusterLabel}`);
-        if (activeBtn) {
-            activeBtn.classList.remove("btn-secondary");
-            activeBtn.classList.add("btn-primary");
+    }
+
+    function syncWfModeButtonsUI() {
+        const overlayBtn = document.getElementById("wf-mode-overlay");
+        const pooledBtn = document.getElementById("wf-mode-pooled");
+        const isPooled = wfClusterMode === "pooled";
+        if (overlayBtn) {
+            overlayBtn.classList.toggle("btn-primary", !isPooled);
+            overlayBtn.classList.toggle("btn-ghost", isPooled);
+            overlayBtn.setAttribute("aria-pressed", !isPooled ? "true" : "false");
+        }
+        if (pooledBtn) {
+            pooledBtn.classList.toggle("btn-primary", isPooled);
+            pooledBtn.classList.toggle("btn-ghost", !isPooled);
+            pooledBtn.setAttribute("aria-pressed", isPooled ? "true" : "false");
+        }
+    }
+
+    async function setWaveformClusterMode(mode) {
+        const nextMode = mode === "pooled" ? "pooled" : "overlay";
+        if (wfClusterMode === nextMode) return;
+        wfClusterMode = nextMode;
+        syncWfModeButtonsUI();
+        await fetchFilteredClusterWaveforms();
+    }
+    window.setWaveformClusterMode = setWaveformClusterMode;
+
+    async function toggleWaveformCluster(clusterLabel) {
+        const cId = Number(clusterLabel);
+        if (selectedWaveformClusters.has(cId)) {
+            if (selectedWaveformClusters.size <= 1) {
+                SignalML.toast("Keep at least one cluster selected", "info");
+                return;
+            }
+            selectedWaveformClusters.delete(cId);
+        } else {
+            selectedWaveformClusters.add(cId);
+        }
+        const ordered = Array.from(selectedWaveformClusters).sort((a, b) => {
+            if (a === -1 && b !== -1) return 1;
+            if (b === -1 && a !== -1) return -1;
+            return a - b;
+        });
+        activeClusterLabel = ordered.length > 0 ? ordered[0] : null;
+        updateClusterPillsSelectionUI();
+        await fetchFilteredClusterWaveforms();
+    }
+    window.toggleWaveformCluster = toggleWaveformCluster;
+
+    async function selectAllWaveformClusters() {
+        if (!currentRunData || !currentRunData.cluster_distribution) return;
+        const keys = getSortedClusterKeys(currentRunData.cluster_distribution);
+        if (keys.length === 0) return;
+        selectedWaveformClusters = new Set(keys.map(Number));
+        activeClusterLabel = Number(keys[0]);
+        updateClusterPillsSelectionUI();
+        await fetchFilteredClusterWaveforms();
+    }
+    window.selectAllWaveformClusters = selectAllWaveformClusters;
+
+    async function selectClusterGroup(clusterLabel) {
+        const cId = Number(clusterLabel);
+        selectedWaveformClusters = new Set([cId]);
+        activeClusterLabel = cId;
+        updateClusterPillsSelectionUI();
+        await fetchFilteredClusterWaveforms();
+    }
+    window.selectClusterGroup = selectClusterGroup;
+
+    function getWfColumnDistinctValues(colName) {
+        if (!colName) return [];
+        if (wfDistinctValuesCache[colName]) {
+            return wfDistinctValuesCache[colName];
+        }
+        const colInfo = wfColMap[colName];
+        const schemaDistinct = colInfo && Array.isArray(colInfo.distinct_values)
+            ? colInfo.distinct_values.map(wfFormatGroupKey)
+            : [];
+        const uniqueCount = colInfo && typeof colInfo.unique_count === "number" ? colInfo.unique_count : 0;
+
+        let values;
+        if (colName === "sample_id" || uniqueCount > schemaDistinct.length || schemaDistinct.length === 0) {
+            const seen = new Set();
+            for (let i = 0; i < wfRows.length; i++) {
+                seen.add(wfFormatGroupKey(wfRows[i][colName]));
+            }
+            values = Array.from(seen).sort(wfNaturalCompare);
+        } else {
+            const seen = new Set(schemaDistinct);
+            values = Array.from(seen).sort(wfNaturalCompare);
+        }
+        wfDistinctValuesCache[colName] = values;
+        return values;
+    }
+
+    function getWfMatchingFilterValues(colName) {
+        const distinct = getWfColumnDistinctValues(colName);
+        const q = (wfFilterSearchQuery || "").trim().toLowerCase();
+        if (!q) return { all: distinct, matched: distinct };
+        const matched = distinct.filter((val) => {
+            const rawLower = String(val).toLowerCase();
+            const dispLower = wfDisplayCategoryValue(colName, val).toLowerCase();
+            return rawLower.includes(q) || dispLower.includes(q);
+        });
+        return { all: distinct, matched };
+    }
+
+    function updateWfFilterSearchHint(distinct, matched, maxRendered) {
+        const hintEl = document.getElementById("wf-filter-search-hint");
+        if (!hintEl) return;
+        const q = (wfFilterSearchQuery || "").trim();
+        if (q || matched.length > maxRendered) {
+            const parts = [];
+            if (matched.length > maxRendered) {
+                parts.push(`Showing first ${maxRendered} of ${matched.length.toLocaleString("en-US")} matching values`);
+            } else {
+                parts.push(`Showing ${matched.length.toLocaleString("en-US")} of ${distinct.length.toLocaleString("en-US")} values`);
+            }
+            if (q) parts.push(`matching "${q}"`);
+            parts.push(`(${wfFilterDraftSelected.size.toLocaleString("en-US")} / ${distinct.length.toLocaleString("en-US")} selected)`);
+            hintEl.textContent = parts.join(" · ");
+            hintEl.style.display = "block";
+        } else {
+            hintEl.style.display = "none";
+        }
+    }
+
+    function renderWfFilterValueCheckboxes(colName, keepDraft = false) {
+        const list = document.getElementById("wf-filter-values-list");
+        const hintEl = document.getElementById("wf-filter-search-hint");
+        if (!list) return;
+        const colInfo = wfColMap[colName];
+        if (!colInfo) {
+            list.innerHTML = `<span class="text-xs text-muted">No values available</span>`;
+            if (hintEl) hintEl.style.display = "none";
+            return;
+        }
+        const { all: distinct, matched } = getWfMatchingFilterValues(colName);
+
+        if (!keepDraft) {
+            const existingIncl = wfFilters[colName];
+            const existingExcl = wfExcludeFilters[colName];
+            if (Array.isArray(existingIncl) && existingIncl.length > 0) {
+                wfFilterDraftSelected = new Set(existingIncl.map(wfFormatGroupKey));
+            } else if (Array.isArray(existingExcl) && existingExcl.length > 0) {
+                const exclSet = new Set(existingExcl.map(wfFormatGroupKey));
+                wfFilterDraftSelected = new Set(distinct.filter((v) => !exclSet.has(v)));
+            } else {
+                wfFilterDraftSelected = new Set(distinct);
+            }
         }
 
-        const name = formatClusterDisplayName(clusterLabel);
-        const activeBadge = document.getElementById("active-cluster-badge");
-        if (activeBadge) {
-            activeBadge.textContent = name;
+        if (distinct.length === 0) {
+            list.innerHTML = `<span class="text-xs text-muted">No values in column</span>`;
+            if (hintEl) hintEl.style.display = "none";
+            return;
         }
+
+        const MAX_RENDERED = 200;
+        const visible = matched.slice(0, MAX_RENDERED);
+        updateWfFilterSearchHint(distinct, matched, MAX_RENDERED);
+
+        if (visible.length === 0) {
+            const q = (wfFilterSearchQuery || "").trim();
+            list.innerHTML = `<span class="text-xs text-muted">No values match "${escapeHtmlSafe(q)}"</span>`;
+            return;
+        }
+
+        list.innerHTML = visible
+            .map((val) => {
+                const checked = wfFilterDraftSelected.has(val);
+                const disp = wfDisplayCategoryValue(colName, val);
+                return `
+                    <button type="button" class="wf-val-toggle${checked ? " selected" : ""}" data-val="${escapeHtmlSafe(val)}">
+                        <span>${escapeHtmlSafe(disp)}</span>
+                    </button>
+                `;
+            })
+            .join("");
+
+        list.querySelectorAll(".wf-val-toggle").forEach((btn) => {
+            btn.addEventListener("click", () => {
+                const v = btn.getAttribute("data-val");
+                if (wfFilterDraftSelected.has(v)) {
+                    wfFilterDraftSelected.delete(v);
+                    btn.classList.remove("selected");
+                } else {
+                    wfFilterDraftSelected.add(v);
+                    btn.classList.add("selected");
+                }
+                updateWfFilterSearchHint(distinct, matched, MAX_RENDERED);
+            });
+        });
+    }
+
+    function renderWfActiveFilterChips() {
+        const bar = document.getElementById("wf-active-filters-bar");
+        const chipsEl = document.getElementById("wf-active-filters-chips");
+        const badge = document.getElementById("wf-filter-count-badge");
+        const entries = getActiveWfFilterEntries();
+
+        if (!bar || !chipsEl || !badge) return;
+
+        if (entries.length === 0) {
+            bar.style.display = "none";
+            badge.style.display = "none";
+            chipsEl.innerHTML = "";
+            return;
+        }
+
+        badge.textContent = String(entries.length);
+        badge.style.display = "inline-flex";
+        bar.style.display = "flex";
+
+        chipsEl.innerHTML = entries
+            .map(({ type, col, vals }) => {
+                const preview = vals.slice(0, 3).map((v) => wfDisplayCategoryValue(col, v)).join(", ");
+                const more = vals.length > 3 ? ` +${vals.length - 3}` : "";
+                const prefix = type === "exclude" ? "Exclude " : "";
+                const cls = type === "exclude" ? "wf-chip wf-chip-exclude" : "wf-chip wf-chip-filter";
+                return `
+                    <span class="${cls}">
+                        <span><strong>${escapeHtmlSafe(prefix + wfGetColLabel(col))}</strong>: ${escapeHtmlSafe(preview + more)}</span>
+                        <button type="button" class="wf-chip-btn" data-filter-type="${type}" data-remove-filter="${escapeHtmlSafe(col)}" title="Remove filter">&times;</button>
+                    </span>
+                `;
+            })
+            .join("");
+
+        chipsEl.querySelectorAll("[data-remove-filter]").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+                const col = btn.getAttribute("data-remove-filter");
+                const fType = btn.getAttribute("data-filter-type");
+                if (fType === "exclude") {
+                    delete wfExcludeFilters[col];
+                } else {
+                    delete wfFilters[col];
+                }
+                await onWfFiltersChanged();
+            });
+        });
+    }
+
+    async function onWfFiltersChanged() {
+        renderWfActiveFilterChips();
+        const selCol = document.getElementById("wf-filter-col-select")?.value;
+        if (selCol && wfColMap[selCol]) {
+            renderWfFilterValueCheckboxes(selCol, false);
+        }
+        await fetchFilteredClusterWaveforms();
+    }
+
+    async function ensureWfFilterMetadataLoaded() {
+        const cid = currentClusteringId;
+        if (!cid) return false;
+        const colSel = document.getElementById("wf-filter-col-select");
+        if (wfSchemaLoadedForId === cid && wfSchema) {
+            if (colSel && colSel.value) {
+                renderWfFilterValueCheckboxes(colSel.value, false);
+            }
+            return true;
+        }
+        if (wfSchemaLoadingPromise) {
+            return wfSchemaLoadingPromise;
+        }
+
+        const listEl = document.getElementById("wf-filter-values-list");
+        if (listEl) {
+            listEl.innerHTML = `<span class="text-xs text-muted">Loading aligned columns &amp; sample metadata...</span>`;
+        }
+
+        const loadPromise = (async () => {
+            try {
+                const [schemaRes, rowsRes] = await Promise.all([
+                    SignalML.api(`/api/analysis/clustering/${encodeURIComponent(cid)}/schema`),
+                    SignalML.api(`/api/analysis/clustering/${encodeURIComponent(cid)}/rows`)
+                ]);
+                if (cid !== currentClusteringId) return false;
+
+                wfSchema = schemaRes;
+                wfRows = Array.isArray(rowsRes.rows) ? rowsRes.rows : [];
+                wfColMap = {};
+                const cols = Array.isArray(schemaRes.columns) ? schemaRes.columns : [];
+                cols.forEach((c) => {
+                    wfColMap[c.name] = c;
+                });
+                wfDistinctValuesCache = {};
+                wfSchemaLoadedForId = cid;
+
+                if (colSel) {
+                    const prevCol = colSel.value;
+                    const chosenCol = cols.some((c) => c.name === prevCol)
+                        ? prevCol
+                        : (cols[0] ? cols[0].name : "");
+                    colSel.innerHTML = wfBuildGroupedColumnOptions(cols, chosenCol);
+                    const searchInput = document.getElementById("wf-filter-search-input");
+                    if (searchInput) searchInput.value = "";
+                    wfFilterSearchQuery = "";
+                    if (chosenCol) {
+                        renderWfFilterValueCheckboxes(chosenCol, false);
+                    }
+                }
+                return true;
+            } catch (err) {
+                if (listEl) {
+                    listEl.innerHTML = `<span class="text-xs text-danger">Failed to load filter columns: ${escapeHtmlSafe(err.message)}</span>`;
+                }
+                SignalML.toast(`Failed to load waveform filter metadata: ${err.message}`, "error");
+                return false;
+            } finally {
+                if (wfSchemaLoadingPromise === loadPromise) {
+                    wfSchemaLoadingPromise = null;
+                }
+            }
+        })();
+        wfSchemaLoadingPromise = loadPromise;
+
+        return loadPromise;
+    }
+
+    function resetWaveformInspectorState() {
+        selectedWaveformClusters = new Set();
+        activeClusterLabel = null;
+        cachedGroupData = null;
+        wfClusterMode = "overlay";
+        wfFilters = {};
+        wfExcludeFilters = {};
+        wfSchema = null;
+        wfColMap = {};
+        wfRows = [];
+        wfDistinctValuesCache = {};
+        wfFilterDraftSelected = new Set();
+        wfFilterSearchQuery = "";
+        wfSchemaLoadedForId = null;
+        wfSchemaLoadingPromise = null;
+        wfQuerySeq += 1;
+
+        syncWfModeButtonsUI();
+        renderWfActiveFilterChips();
+
+        const panel = document.getElementById("wf-filter-panel");
+        if (panel) panel.style.display = "none";
+        const colSel = document.getElementById("wf-filter-col-select");
+        if (colSel) colSel.innerHTML = "";
+        const searchInput = document.getElementById("wf-filter-search-input");
+        if (searchInput) searchInput.value = "";
+        const hintEl = document.getElementById("wf-filter-search-hint");
+        if (hintEl) hintEl.style.display = "none";
+        const listEl = document.getElementById("wf-filter-values-list");
+        if (listEl) {
+            listEl.innerHTML = `<span class="text-xs text-muted">Open Filters to load aligned columns &amp; sample metadata...</span>`;
+        }
+    }
+
+    async function fetchFilteredClusterWaveforms() {
+        if (!currentClusteringId) return;
+        const clusterLabels = Array.from(selectedWaveformClusters).sort((a, b) => {
+            if (a === -1 && b !== -1) return 1;
+            if (b === -1 && a !== -1) return -1;
+            return a - b;
+        });
+        if (clusterLabels.length === 0) return;
+
+        const seq = ++wfQuerySeq;
+        const selectedCount = clusterLabels.length;
+        const maxWaveforms = (selectedCount > 1 && wfClusterMode === "overlay")
+            ? Math.max(15, Math.floor(100 / selectedCount))
+            : 100;
+        const smoothCfg = getClusterSmoothConfig();
+
+        const cleanFilters = {};
+        Object.entries(wfFilters).forEach(([k, v]) => {
+            if (Array.isArray(v) && v.length > 0) cleanFilters[k] = v;
+        });
+        const cleanExcludeFilters = {};
+        Object.entries(wfExcludeFilters).forEach(([k, v]) => {
+            if (Array.isArray(v) && v.length > 0) cleanExcludeFilters[k] = v;
+        });
+
+        const payload = {
+            cluster_labels: clusterLabels,
+            mode: wfClusterMode,
+            filters: cleanFilters,
+            exclude_filters: cleanExcludeFilters,
+            max_waveforms: maxWaveforms,
+            max_points: 1000,
+            smooth_method: smoothCfg.method,
+            smooth_window: smoothCfg.windowLength,
+            smooth_polyorder: smoothCfg.polyOrder
+        };
 
         try {
-            const res = await fetch(`/api/clustering/group_waveforms/${currentClusteringId}/${clusterLabel}?max_waveforms=100&max_points=1000`);
+            const res = await fetch(`/api/clustering/group_waveforms/${encodeURIComponent(currentClusteringId)}/query`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
             const data = await SignalML.safeJson(res);
+            if (seq !== wfQuerySeq) return;
             if (!res.ok) {
                 SignalML.toast(`Could not load group waveforms: ${data.detail || data.error || res.statusText}`, "error");
                 return;
             }
 
+            const activeBadge = document.getElementById("active-cluster-badge");
+            if (activeBadge) {
+                const matchedCount = Number(data.matched_sample_count || 0);
+                const filtersOn = hasActiveWfFilters();
+                if (selectedCount === 1) {
+                    const baseName = formatClusterDisplayName(clusterLabels[0]);
+                    activeBadge.textContent = filtersOn ? `${baseName} (${matchedCount})` : baseName;
+                } else if (wfClusterMode === "pooled") {
+                    activeBadge.textContent = `Pooled (${selectedCount} Clusters · ${matchedCount})`;
+                } else {
+                    activeBadge.textContent = `${selectedCount} Clusters · Overlay (${matchedCount})`;
+                }
+            }
+
+            const totalDist = (currentRunData && currentRunData.cluster_distribution)
+                ? currentRunData.cluster_distribution
+                : (data.cluster_counts_total || {});
+            renderClusterPills(totalDist, hasActiveWfFilters() ? (data.cluster_counts_filtered || {}) : null);
+
             cachedGroupData = data;
-            const cColor = pcaVis ? pcaVis.getClusterColor(clusterLabel) : "#0090ff";
-            renderClusterWaveformChart(data, cColor);
+            renderClusterWaveformChart(data);
         } catch (e) {
+            if (seq !== wfQuerySeq) return;
             SignalML.toast(`Error: ${e.message}`, "error");
+        }
+    }
+
+    async function exportClusterWaveformCsv() {
+        if (!currentClusteringId) {
+            SignalML.toast("Please run clustering or load a saved run first", "warning");
+            return;
+        }
+        const clusterLabels = Array.from(selectedWaveformClusters).sort((a, b) => {
+            if (a === -1 && b !== -1) return 1;
+            if (b === -1 && a !== -1) return -1;
+            return a - b;
+        });
+        if (clusterLabels.length === 0) {
+            SignalML.toast("Select at least one cluster to export", "warning");
+            return;
+        }
+
+        const smoothCfg = getClusterSmoothConfig();
+        const cleanFilters = {};
+        Object.entries(wfFilters).forEach(([k, v]) => {
+            if (Array.isArray(v) && v.length > 0) cleanFilters[k] = v;
+        });
+        const cleanExcludeFilters = {};
+        Object.entries(wfExcludeFilters).forEach(([k, v]) => {
+            if (Array.isArray(v) && v.length > 0) cleanExcludeFilters[k] = v;
+        });
+
+        const payload = {
+            cluster_labels: clusterLabels,
+            mode: wfClusterMode,
+            filters: Object.keys(cleanFilters).length > 0 ? cleanFilters : null,
+            exclude_filters: Object.keys(cleanExcludeFilters).length > 0 ? cleanExcludeFilters : null,
+            max_points: 0,
+            smooth_method: smoothCfg.method,
+            smooth_window: smoothCfg.windowLength,
+            smooth_polyorder: smoothCfg.polyOrder
+        };
+
+        const btn = document.getElementById("wf-export-csv-btn");
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetch(`/api/clustering/group_waveforms/${encodeURIComponent(currentClusteringId)}/export_csv`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) {
+                const errData = await SignalML.safeJson(res);
+                SignalML.toast(`Export failed: ${errData.detail || errData.error || res.statusText}`, "error");
+                return;
+            }
+            const blob = await res.blob();
+            const cd = res.headers.get("Content-Disposition") || "";
+            const match = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(cd);
+            const filename = match ? decodeURIComponent(match[1]) : `cluster_waveforms_${wfClusterMode}.csv`;
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = filename;
+            a.style.display = "none";
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => {
+                if (a.parentNode) a.parentNode.removeChild(a);
+                URL.revokeObjectURL(url);
+            }, 1500);
+            SignalML.toast(`Exported ${filename}`, "success");
+        } catch (e) {
+            SignalML.toast(`Export error: ${e.message}`, "error");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+    window.exportClusterWaveformCsv = exportClusterWaveformCsv;
+
+    function bindWaveformInspectorControls() {
+        const toggleFilterBtn = document.getElementById("wf-toggle-filter-btn");
+        if (toggleFilterBtn && !toggleFilterBtn._wfBound) {
+            toggleFilterBtn._wfBound = true;
+            toggleFilterBtn.addEventListener("click", async () => {
+                const panel = document.getElementById("wf-filter-panel");
+                if (!panel) return;
+                const opening = panel.style.display === "none";
+                panel.style.display = opening ? "block" : "none";
+                if (opening) {
+                    await ensureWfFilterMetadataLoaded();
+                }
+            });
+        }
+
+        const exportCsvBtn = document.getElementById("wf-export-csv-btn");
+        if (exportCsvBtn && !exportCsvBtn._wfBound) {
+            exportCsvBtn._wfBound = true;
+            exportCsvBtn.addEventListener("click", exportClusterWaveformCsv);
+        }
+
+        const modeOverlayBtn = document.getElementById("wf-mode-overlay");
+        if (modeOverlayBtn && !modeOverlayBtn._wfBound) {
+            modeOverlayBtn._wfBound = true;
+            modeOverlayBtn.addEventListener("click", () => setWaveformClusterMode("overlay"));
+        }
+
+        const modePooledBtn = document.getElementById("wf-mode-pooled");
+        if (modePooledBtn && !modePooledBtn._wfBound) {
+            modePooledBtn._wfBound = true;
+            modePooledBtn.addEventListener("click", () => setWaveformClusterMode("pooled"));
+        }
+
+        const selectAllBtn = document.getElementById("wf-select-all-clusters-btn");
+        if (selectAllBtn && !selectAllBtn._wfBound) {
+            selectAllBtn._wfBound = true;
+            selectAllBtn.addEventListener("click", selectAllWaveformClusters);
+        }
+
+        const filterColSel = document.getElementById("wf-filter-col-select");
+        if (filterColSel && !filterColSel._wfBound) {
+            filterColSel._wfBound = true;
+            filterColSel.addEventListener("change", (e) => {
+                wfFilterSearchQuery = "";
+                const searchInput = document.getElementById("wf-filter-search-input");
+                if (searchInput) searchInput.value = "";
+                renderWfFilterValueCheckboxes(e.target.value, false);
+            });
+        }
+
+        const filterSearchInput = document.getElementById("wf-filter-search-input");
+        if (filterSearchInput && !filterSearchInput._wfBound) {
+            filterSearchInput._wfBound = true;
+            filterSearchInput.addEventListener("input", (e) => {
+                wfFilterSearchQuery = e.target.value || "";
+                const col = document.getElementById("wf-filter-col-select")?.value;
+                if (col) renderWfFilterValueCheckboxes(col, true);
+            });
+        }
+
+        const filterSelectAllBtn = document.getElementById("wf-filter-select-all-btn");
+        if (filterSelectAllBtn && !filterSelectAllBtn._wfBound) {
+            filterSelectAllBtn._wfBound = true;
+            filterSelectAllBtn.addEventListener("click", () => {
+                const col = document.getElementById("wf-filter-col-select")?.value;
+                if (!col || !wfColMap[col]) return;
+                const { matched } = getWfMatchingFilterValues(col);
+                matched.forEach((v) => wfFilterDraftSelected.add(v));
+                renderWfFilterValueCheckboxes(col, true);
+            });
+        }
+
+        const filterClearColBtn = document.getElementById("wf-filter-clear-col-btn");
+        if (filterClearColBtn && !filterClearColBtn._wfBound) {
+            filterClearColBtn._wfBound = true;
+            filterClearColBtn.addEventListener("click", () => {
+                const col = document.getElementById("wf-filter-col-select")?.value;
+                if (!col || !wfColMap[col]) return;
+                const { matched } = getWfMatchingFilterValues(col);
+                matched.forEach((v) => wfFilterDraftSelected.delete(v));
+                renderWfFilterValueCheckboxes(col, true);
+            });
+        }
+
+        const filterApplyBtn = document.getElementById("wf-filter-apply-btn");
+        if (filterApplyBtn && !filterApplyBtn._wfBound) {
+            filterApplyBtn._wfBound = true;
+            filterApplyBtn.addEventListener("click", async () => {
+                const col = document.getElementById("wf-filter-col-select")?.value;
+                if (!col || !wfColMap[col]) return;
+                const allDistinct = getWfColumnDistinctValues(col);
+                const selected = allDistinct.filter((v) => wfFilterDraftSelected.has(v));
+                const unchecked = allDistinct.filter((v) => !wfFilterDraftSelected.has(v));
+
+                if (unchecked.length === 0) {
+                    delete wfFilters[col];
+                    delete wfExcludeFilters[col];
+                } else if (selected.length === 0) {
+                    delete wfFilters[col];
+                    wfExcludeFilters[col] = allDistinct.slice();
+                } else if (unchecked.length < selected.length) {
+                    delete wfFilters[col];
+                    wfExcludeFilters[col] = unchecked;
+                } else {
+                    delete wfExcludeFilters[col];
+                    wfFilters[col] = selected;
+                }
+                await onWfFiltersChanged();
+            });
+        }
+
+        const filterRemoveColBtn = document.getElementById("wf-filter-remove-col-btn");
+        if (filterRemoveColBtn && !filterRemoveColBtn._wfBound) {
+            filterRemoveColBtn._wfBound = true;
+            filterRemoveColBtn.addEventListener("click", async () => {
+                const col = document.getElementById("wf-filter-col-select")?.value;
+                if (!col) return;
+                delete wfFilters[col];
+                delete wfExcludeFilters[col];
+                await onWfFiltersChanged();
+            });
+        }
+
+        const clearAllBtn = document.getElementById("wf-clear-all-filters-btn");
+        if (clearAllBtn && !clearAllBtn._wfBound) {
+            clearAllBtn._wfBound = true;
+            clearAllBtn.addEventListener("click", async () => {
+                wfFilters = {};
+                wfExcludeFilters = {};
+                await onWfFiltersChanged();
+            });
+        }
+
+        if (typeof window !== "undefined" && typeof window.addEventListener === "function" && !window._wfThemeListenerBound) {
+            window._wfThemeListenerBound = true;
+            window.addEventListener("signalml:themechange", () => {
+                if (cachedGroupData) {
+                    renderClusterWaveformChart(cachedGroupData);
+                }
+            });
         }
     }
 
@@ -1471,8 +2420,8 @@
         const polyEl = document.getElementById("cluster-smooth-polyorder");
         const rawEl = document.getElementById("cluster-smooth-show-raw");
         const method = methodEl ? methodEl.value : "none";
-        let win = Math.max(3, Math.floor(Number(winEl ? winEl.value : 11) || 11));
-        if (win % 2 === 0) win += 1;
+        let win = Math.min(501, Math.max(3, Math.floor(Number(winEl ? winEl.value : 11) || 11)));
+        if (win % 2 === 0) win = Math.min(501, win + 1);
         const poly = Math.max(1, Math.min(Math.floor(Number(polyEl ? polyEl.value : 3) || 3), win - 1, 7));
         return {
             method,
@@ -1489,115 +2438,112 @@
         const method = methodEl ? methodEl.value : "none";
         if (paramsWrap) paramsWrap.style.display = method === "none" ? "none" : "flex";
         if (polyWrap) polyWrap.style.display = method === "savgol" ? "flex" : "none";
-        if (cachedGroupData && activeClusterLabel !== null) {
-            const cColor = pcaVis ? pcaVis.getClusterColor(activeClusterLabel) : "#0090ff";
-            renderClusterWaveformChart(cachedGroupData, cColor);
+        if (cachedGroupData) {
+            renderClusterWaveformChart(cachedGroupData);
         }
     }
     window.onClusterSmoothChange = onClusterSmoothChange;
 
-    function renderClusterWaveformChart(data, clusterColor) {
-        const stats = data.stats || {};
-        document.getElementById("cluster-group-stats").innerHTML = `
-            <div><span class="text-muted">Group Samples:</span> <strong class="mono" style="color: ${clusterColor};">${data.sample_count}</strong></div>
-            <div><span class="text-muted">Overlay:</span> <span class="mono">${data.rendered_count}</span></div>
-            <div><span class="text-muted">Length:</span> <span class="mono">${data.sequence_length}</span></div>
-            <div><span class="text-muted">Mean Peak:</span> <span class="mono">${stats.peak_mean !== undefined ? stats.peak_mean.toFixed(3) : '—'}</span></div>
-            <div><span class="text-muted">Mean Trough:</span> <span class="mono">${stats.trough_mean !== undefined ? stats.trough_mean.toFixed(3) : '—'}</span></div>
-            <div><span class="text-muted">Variance (Std):</span> <span class="mono">${stats.overall_std !== undefined ? stats.overall_std.toFixed(3) : '—'}</span></div>
-        `;
+    function renderClusterWaveformChart(data) {
+        const statsEl = document.getElementById("cluster-group-stats");
+        const chartContainer = document.getElementById("cluster-group-chart");
 
-        if (clusterGroupChart) {
-            clusterGroupChart.destroy();
+        if (clusterGroupChart && typeof clusterGroupChart.destroy === "function") {
+            try {
+                clusterGroupChart.destroy();
+            } catch (_) {}
+        }
+        clusterGroupChart = null;
+
+        const groups = Array.isArray(data && data.groups) ? data.groups : [];
+        if (groups.length === 0) {
+            const totalSamples = (data && data.total_samples !== undefined && data.total_samples !== null)
+                ? Number(data.total_samples).toLocaleString("en-US")
+                : "0";
+            if (statsEl) {
+                statsEl.innerHTML = `
+                    <div><span class="text-muted">Matched Samples:</span> <strong class="mono text-warning">0</strong> <span class="text-muted">/ ${escapeHtmlSafe(totalSamples)}</span></div>
+                    <div class="text-muted">Adjust selected clusters or column filters to inspect waveforms.</div>
+                `;
+            }
+            if (chartContainer) {
+                chartContainer.innerHTML = `
+                    <div class="empty-state" style="height: 100%;">
+                        <div class="empty-state-title">No Matching Waveforms</div>
+                        <div class="empty-state-hint">
+                            0 samples match the current cluster selection and filters. Try toggling additional clusters or clearing active filters.
+                        </div>
+                    </div>
+                `;
+            }
+            return;
+        }
+
+        const isMultiGroup = groups.length > 1;
+        const seqLen = data.sequence_length !== undefined && data.sequence_length !== null
+            ? Number(data.sequence_length).toLocaleString("en-US")
+            : "—";
+        const totalN = data.total_samples !== undefined && data.total_samples !== null
+            ? Number(data.total_samples).toLocaleString("en-US")
+            : null;
+        const matchedN = data.matched_sample_count !== undefined && data.matched_sample_count !== null
+            ? Number(data.matched_sample_count).toLocaleString("en-US")
+            : String(groups.reduce((acc, g) => acc + Number(g.sample_count || 0), 0));
+
+        if (statsEl) {
+            if (!isMultiGroup) {
+                const g = groups[0];
+                const st = g.stats || {};
+                const gColor = (g.cluster_label !== null && g.cluster_label !== undefined && pcaVis)
+                    ? pcaVis.getClusterColor(Number(g.cluster_label))
+                    : "#0090ff";
+                const filterSuffix = (totalN !== null && hasActiveWfFilters())
+                    ? ` <span class="text-muted text-xs">(${escapeHtmlSafe(matchedN)} / ${escapeHtmlSafe(totalN)} filtered)</span>`
+                    : "";
+                statsEl.innerHTML = `
+                    <div><span class="text-muted">Group Samples:</span> <strong class="mono" style="color: ${escapeHtmlSafe(gColor)};">${Number(g.sample_count || 0)}</strong>${filterSuffix}</div>
+                    <div><span class="text-muted">Overlay:</span> <span class="mono">${Number(g.rendered_count || 0)}</span></div>
+                    <div><span class="text-muted">Length:</span> <span class="mono">${escapeHtmlSafe(seqLen)}</span></div>
+                    <div><span class="text-muted">Mean Peak:</span> <span class="mono">${st.peak_mean !== undefined && st.peak_mean !== null ? Number(st.peak_mean).toFixed(3) : "—"}</span></div>
+                    <div><span class="text-muted">Mean Trough:</span> <span class="mono">${st.trough_mean !== undefined && st.trough_mean !== null ? Number(st.trough_mean).toFixed(3) : "—"}</span></div>
+                    <div><span class="text-muted">Variance (Std):</span> <span class="mono">${st.overall_std !== undefined && st.overall_std !== null ? Number(st.overall_std).toFixed(3) : "—"}</span></div>
+                `;
+            } else {
+                const chipsHtml = groups.map((g) => {
+                    const gColor = (g.cluster_label !== null && g.cluster_label !== undefined && pcaVis)
+                        ? pcaVis.getClusterColor(Number(g.cluster_label))
+                        : "#0090ff";
+                    const gName = (g.cluster_label !== null && g.cluster_label !== undefined)
+                        ? formatClusterDisplayName(Number(g.cluster_label))
+                        : (g.label || g.group_key || "Group");
+                    const gst = g.stats || {};
+                    const pk = gst.peak_mean !== undefined && gst.peak_mean !== null ? Number(gst.peak_mean).toFixed(3) : "—";
+                    const tr = gst.trough_mean !== undefined && gst.trough_mean !== null ? Number(gst.trough_mean).toFixed(3) : "—";
+                    const sd = gst.overall_std !== undefined && gst.overall_std !== null ? Number(gst.overall_std).toFixed(3) : "—";
+                    return `
+                        <span class="wf-stat-chip" style="border-color: ${escapeHtmlSafe(gColor)};">
+                            <span class="swatch" style="background: ${escapeHtmlSafe(gColor)};"></span>
+                            <strong>${escapeHtmlSafe(gName)}</strong>
+                            <span class="mono text-secondary">N=${Number(g.sample_count || 0)}</span>
+                            <span class="mono text-muted">Peak ${escapeHtmlSafe(pk)} · Trough ${escapeHtmlSafe(tr)} · &sigma; ${escapeHtmlSafe(sd)}</span>
+                        </span>
+                    `;
+                }).join("");
+                const totalPart = totalN !== null ? ` <span class="text-muted">/ ${escapeHtmlSafe(totalN)}</span>` : "";
+                statsEl.innerHTML = `
+                    <div><span class="text-muted">Matched:</span> <strong class="mono">${escapeHtmlSafe(matchedN)}</strong>${totalPart}</div>
+                    <div><span class="text-muted">Groups:</span> <strong class="mono">${groups.length}</strong></div>
+                    <div><span class="text-muted">Length:</span> <span class="mono">${escapeHtmlSafe(seqLen)}</span></div>
+                    <div class="cluster gap-2 w-full">${chipsHtml}</div>
+                `;
+            }
         }
 
         const seriesList = [];
-        const showFaded = document.getElementById("toggle-faded-lines").checked;
-        const showStd = document.getElementById("toggle-std-band").checked;
+        const showFaded = Boolean(document.getElementById("toggle-faded-lines")?.checked);
+        const showStd = Boolean(document.getElementById("toggle-std-band")?.checked);
         const smoothCfg = getClusterSmoothConfig();
         const isSmoothed = smoothCfg.method !== "none";
-
-        const rawMean = Array.isArray(data.mean) ? data.mean : [];
-        const displayMean = isSmoothed
-            ? smoothArray1D(rawMean, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
-            : rawMean;
-
-        let displayUpper = data.upper_std;
-        let displayLower = data.lower_std;
-        if (isSmoothed && Array.isArray(data.upper_std) && Array.isArray(data.lower_std)) {
-            const rawStd = data.upper_std.map((u, idx) => Math.max(0, 0.5 * (Number(u) - Number(data.lower_std[idx]))));
-            const smoothStd = smoothArray1D(rawStd, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
-                .map((v) => Math.max(0, v));
-            displayUpper = displayMean.map((m, idx) => m + smoothStd[idx]);
-            displayLower = displayMean.map((m, idx) => m - smoothStd[idx]);
-        }
-
-        // 1. Faded / transparent individual waveforms
-        if (showFaded && data.waveforms && data.waveforms.length > 0) {
-            data.waveforms.forEach((wf) => {
-                const points = data.x.map((xVal, idx) => [xVal, wf.y[idx]]);
-                seriesList.push({
-                    name: `Sample #${wf.sample_index}`,
-                    type: "line",
-                    data: points,
-                    color: clusterColor,
-                    opacity: 0.16,
-                    lineWidth: 1,
-                    enableMouseTracking: false,
-                    showInLegend: false,
-                    zIndex: 1,
-                    custom: { academicRole: "faded_sample" }
-                });
-            });
-        }
-
-        // 2. Standard deviation confidence band (±1σ)
-        if (showStd && displayUpper && displayLower) {
-            const p = typeof SignalML !== "undefined" ? SignalML.getThemePalette() : null;
-            const boundColor = p ? p.textMuted : "#777b84";
-            seriesList.push({
-                name: "+1σ Upper Bound",
-                type: "line",
-                data: data.x.map((xv, idx) => [xv, displayUpper[idx]]),
-                color: boundColor,
-                dashStyle: "Dash",
-                lineWidth: 1,
-                opacity: 0.6,
-                enableMouseTracking: false,
-                zIndex: 5,
-                custom: { academicRole: "std_upper" }
-            });
-            seriesList.push({
-                name: "-1σ Lower Bound",
-                type: "line",
-                data: data.x.map((xv, idx) => [xv, displayLower[idx]]),
-                color: boundColor,
-                dashStyle: "Dash",
-                lineWidth: 1,
-                opacity: 0.6,
-                enableMouseTracking: false,
-                zIndex: 5,
-                custom: { academicRole: "std_lower" }
-            });
-        }
-
-        // Optional faint raw mean ghost when smoothing is enabled
-        if (isSmoothed && smoothCfg.showRawGhost) {
-            seriesList.push({
-                name: "Raw Mean (Unsmoothed)",
-                type: "line",
-                data: data.x.map((xVal, idx) => [xVal, rawMean[idx]]),
-                color: clusterColor,
-                opacity: 0.35,
-                lineWidth: 1,
-                enableMouseTracking: false,
-                zIndex: 50,
-                marker: { enabled: false },
-                custom: { academicRole: "faded_sample" }
-            });
-        }
-
-        // 3. Prominent Group Average
         const smoothTag = isSmoothed
             ? (smoothCfg.method === "savgol"
                 ? ` · SavGol w=${smoothCfg.windowLength}, p=${smoothCfg.polyOrder}`
@@ -1605,17 +2551,137 @@
                     ? ` · Gaussian w=${smoothCfg.windowLength}`
                     : ` · MA w=${smoothCfg.windowLength}`))
             : "";
-        const meanPoints = data.x.map((xVal, idx) => [xVal, displayMean[idx]]);
-        seriesList.push({
-            name: `Group Mean (N=${data.sample_count}${smoothTag})`,
-            type: "line",
-            data: meanPoints,
-            color: clusterColor,
-            dashStyle: "Solid",
-            lineWidth: 2.5,
-            zIndex: 100,
-            marker: { enabled: false },
-            custom: { academicRole: "mean" }
+
+        const xVals = Array.isArray(data.x) ? data.x : [];
+        const palette = typeof SignalML !== "undefined" ? SignalML.getThemePalette() : null;
+        const singleBoundColor = palette ? palette.textMuted : "#777b84";
+
+        groups.forEach((g) => {
+            const groupKey = g.group_key || (g.cluster_label !== null && g.cluster_label !== undefined ? `cluster_${g.cluster_label}` : "pooled");
+            const gColor = (g.cluster_label !== null && g.cluster_label !== undefined && pcaVis)
+                ? pcaVis.getClusterColor(Number(g.cluster_label))
+                : "#0090ff";
+            const gLabel = (g.cluster_label !== null && g.cluster_label !== undefined)
+                ? formatClusterDisplayName(Number(g.cluster_label))
+                : (g.label || "Pooled Mean");
+
+            const rawMean = Array.isArray(g.mean) ? g.mean : [];
+            if (rawMean.length === 0) return;
+
+            const xCoords = xVals.length === rawMean.length ? xVals : rawMean.map((_, idx) => idx);
+            const displayMean = isSmoothed
+                ? smoothArray1D(rawMean, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+                : rawMean;
+
+            let displayUpper = g.upper_std;
+            let displayLower = g.lower_std;
+            if (isSmoothed) {
+                let rawStd = null;
+                if (Array.isArray(g.std) && g.std.length === rawMean.length) {
+                    rawStd = g.std.map((v) => Math.max(0, Number(v) || 0));
+                } else if (Array.isArray(g.upper_std) && Array.isArray(g.lower_std)) {
+                    rawStd = g.upper_std.map((u, idx) => Math.max(0, 0.5 * (Number(u) - Number(g.lower_std[idx]))));
+                }
+                if (rawStd) {
+                    const smoothStd = smoothArray1D(rawStd, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+                        .map((v) => Math.max(0, v));
+                    displayUpper = displayMean.map((m, idx) => m + smoothStd[idx]);
+                    displayLower = displayMean.map((m, idx) => m - smoothStd[idx]);
+                }
+            } else if ((!displayUpper || !displayLower) && Array.isArray(g.std) && g.std.length === rawMean.length) {
+                displayUpper = rawMean.map((m, idx) => m + Math.max(0, Number(g.std[idx]) || 0));
+                displayLower = rawMean.map((m, idx) => m - Math.max(0, Number(g.std[idx]) || 0));
+            }
+
+            // 1. Faded / transparent individual waveforms
+            if (showFaded && Array.isArray(g.waveforms) && g.waveforms.length > 0) {
+                g.waveforms.forEach((wf) => {
+                    const wfPoints = xCoords.map((xVal, idx) => [xVal, wf.y[idx]]);
+                    const wfName = (wf.sample_id !== undefined && wf.sample_id !== null && String(wf.sample_id) !== "")
+                        ? `Sample ${wf.sample_id}`
+                        : `Sample #${wf.sample_index}`;
+                    seriesList.push({
+                        name: wfName,
+                        type: "line",
+                        data: wfPoints,
+                        color: gColor,
+                        opacity: isMultiGroup ? 0.11 : 0.16,
+                        lineWidth: 1,
+                        enableMouseTracking: false,
+                        showInLegend: false,
+                        zIndex: 1,
+                        custom: { academicRole: "faded_sample", academicGroupKey: groupKey }
+                    });
+                });
+            }
+
+            // 2. Standard deviation confidence band (±1σ)
+            if (showStd && displayUpper && displayLower) {
+                const boundColor = isMultiGroup ? gColor : singleBoundColor;
+                const boundOpacity = isMultiGroup ? 0.45 : 0.6;
+                seriesList.push({
+                    name: isMultiGroup ? `${gLabel} +1σ` : "+1σ Upper Bound",
+                    type: "line",
+                    data: xCoords.map((xv, idx) => [xv, displayUpper[idx]]),
+                    color: boundColor,
+                    dashStyle: "Dash",
+                    lineWidth: 1,
+                    opacity: boundOpacity,
+                    enableMouseTracking: false,
+                    showInLegend: !isMultiGroup,
+                    zIndex: 5,
+                    custom: { academicRole: "std_upper", academicGroupKey: groupKey }
+                });
+                seriesList.push({
+                    name: isMultiGroup ? `${gLabel} -1σ` : "-1σ Lower Bound",
+                    type: "line",
+                    data: xCoords.map((xv, idx) => [xv, displayLower[idx]]),
+                    color: boundColor,
+                    dashStyle: "Dash",
+                    lineWidth: 1,
+                    opacity: boundOpacity,
+                    enableMouseTracking: false,
+                    showInLegend: !isMultiGroup,
+                    zIndex: 5,
+                    custom: { academicRole: "std_lower", academicGroupKey: groupKey }
+                });
+            }
+
+            // Optional faint raw mean ghost when smoothing is enabled
+            if (isSmoothed && smoothCfg.showRawGhost) {
+                seriesList.push({
+                    name: isMultiGroup ? `${gLabel} Raw Mean` : "Raw Mean (Unsmoothed)",
+                    type: "line",
+                    data: xCoords.map((xVal, idx) => [xVal, rawMean[idx]]),
+                    color: gColor,
+                    opacity: isMultiGroup ? 0.30 : 0.35,
+                    lineWidth: 1,
+                    enableMouseTracking: false,
+                    showInLegend: !isMultiGroup,
+                    zIndex: 50,
+                    marker: { enabled: false },
+                    custom: { academicRole: "faded_sample", academicGroupKey: groupKey }
+                });
+            }
+
+            // 3. Prominent Group Average
+            const meanPoints = xCoords.map((xVal, idx) => [xVal, displayMean[idx]]);
+            const meanName = isMultiGroup
+                ? `${gLabel} (N=${g.sample_count}${smoothTag})`
+                : (groupKey === "pooled"
+                    ? `${gLabel} (N=${g.sample_count}${smoothTag})`
+                    : `Group Mean (N=${g.sample_count}${smoothTag})`);
+            seriesList.push({
+                name: meanName,
+                type: "line",
+                data: meanPoints,
+                color: gColor,
+                dashStyle: "Solid",
+                lineWidth: 2.5,
+                zIndex: 100,
+                marker: { enabled: false },
+                custom: { academicRole: "mean", academicGroupKey: groupKey }
+            });
         });
 
         clusterGroupChart = Highcharts.chart("cluster-group-chart", {
@@ -1646,16 +2712,14 @@
     }
 
     function toggleStdRange(checked) {
-        if (cachedGroupData && activeClusterLabel !== null) {
-            const cColor = pcaVis ? pcaVis.getClusterColor(activeClusterLabel) : "#0090ff";
-            renderClusterWaveformChart(cachedGroupData, cColor);
+        if (cachedGroupData) {
+            renderClusterWaveformChart(cachedGroupData);
         }
     }
 
     function toggleFadedLines(checked) {
-        if (cachedGroupData && activeClusterLabel !== null) {
-            const cColor = pcaVis ? pcaVis.getClusterColor(activeClusterLabel) : "#0090ff";
-            renderClusterWaveformChart(cachedGroupData, cColor);
+        if (cachedGroupData) {
+            renderClusterWaveformChart(cachedGroupData);
         }
     }
 
@@ -2503,8 +3567,11 @@
     }
 
     function subclusterActiveWaveformCluster() {
-        if (activeClusterLabel === null || activeClusterLabel === undefined) return;
-        selectedSubClusters = new Set([Number(activeClusterLabel)]);
+        const targets = selectedWaveformClusters.size > 0
+            ? Array.from(selectedWaveformClusters).map(Number)
+            : (activeClusterLabel !== null && activeClusterLabel !== undefined ? [Number(activeClusterLabel)] : []);
+        if (targets.length === 0) return;
+        selectedSubClusters = new Set(targets);
         updateSubClusterSelectionUI();
         const card = document.getElementById("subcluster-studio-card");
         if (card) {
@@ -2796,6 +3863,7 @@
             ? data.cluster_label_map
             : {};
         currentTreeData = null;
+        resetWaveformInspectorState();
         lastLoadedReductionMethod = String(data.reduction_method || data.params?.reduction_method || "pca").toLowerCase();
         enableExportButton(true);
         enableReprojectButton(true);
@@ -2837,7 +3905,7 @@
 
         // Render Waveform pills & select first cluster
         renderClusterPills(dist);
-        const clusterKeys = Object.keys(dist);
+        const clusterKeys = getSortedClusterKeys(dist);
         if (clusterKeys.length > 0) {
             selectClusterGroup(Number(clusterKeys[0]));
         }
@@ -2897,6 +3965,12 @@
                 currentTreeData = null;
                 selectedSubClusters.clear();
                 selectedMergeClusters.clear();
+                resetWaveformInspectorState();
+                if (clusterGroupChart && typeof clusterGroupChart.destroy === "function") {
+                    try { clusterGroupChart.destroy(); } catch (_) {}
+                }
+                clusterGroupChart = null;
+                setElementVisible(document.getElementById("cluster-waveforms-card"), false);
                 enableExportButton(false);
                 enableReprojectButton(false);
                 setElementVisible(document.getElementById("subcluster-lineage-bar"), false);

@@ -1,4 +1,7 @@
 import os
+import re
+import io
+import csv
 import json
 import uuid
 import inspect
@@ -4140,17 +4143,14 @@ class ClusteringService:
         if len(local_indices) == 0:
             raise ValueError(f"No samples found for cluster label {cluster_label}")
 
-        if source_row_indices is not None:
-            dataset_indices = source_row_indices[local_indices]
-            dataset_indices = dataset_indices[(dataset_indices >= 0) & (dataset_indices < num_samples)]
-        elif len(cluster_labels) != num_samples and raw_sample_ids is not None:
-            ds_sids = DataManager.load_sample_ids(dataset_id, expected_count=num_samples)
-            aligned = ClusteringService._align_rows_by_sample_ids(
-                [raw_sample_ids[int(i)] for i in local_indices], ds_sids, num_samples
-            )
-            dataset_indices = np.array([int(idx) for idx in aligned if idx is not None and 0 <= idx < num_samples], dtype=np.int64)
-        else:
-            dataset_indices = local_indices[(local_indices >= 0) & (local_indices < num_samples)]
+        _, dataset_indices = ClusteringService._resolve_dataset_indices_for_local(
+            local_indices=local_indices,
+            source_row_indices=source_row_indices,
+            cluster_labels_len=len(cluster_labels),
+            raw_sample_ids=raw_sample_ids,
+            dataset_id=dataset_id,
+            num_samples=num_samples,
+        )
 
         if len(dataset_indices) == 0:
             raise ValueError(f"No matching waveform samples found in dataset for cluster label {cluster_label}")
@@ -4225,3 +4225,600 @@ class ClusteringService:
                 "overall_std": float(np.mean(std_wf)) if len(std_wf) > 0 and np.isfinite(np.mean(std_wf)) else 0.0
             }
         })
+
+    @staticmethod
+    def _mirror_convolve_1d(arr: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+        """Applies 1D convolution with mirror boundary indexing matching frontend smoothArray1D."""
+        n = len(arr)
+        half = len(kernel) // 2
+        idx = np.arange(n, dtype=np.int64)[:, None] + np.arange(-half, half + 1, dtype=np.int64)[None, :]
+        idx = np.where(idx < 0, -idx, idx)
+        idx = np.where(idx >= n, 2 * n - 2 - idx, idx)
+        idx = np.clip(idx, 0, n - 1)
+        return np.einsum("ij,j->i", arr[idx], kernel)
+
+    @staticmethod
+    def _smooth_1d_waveform(
+        arr: np.ndarray,
+        method: str,
+        window_length: int = 11,
+        polyorder: int = 3,
+    ) -> np.ndarray:
+        """
+        Smooths a 1D waveform numerically identically to frontend `smoothArray1D`.
+        Valid methods: 'none', 'savgol', 'moving_avg', 'gaussian'.
+        """
+        method_norm = str(method or "none").strip().lower()
+        if method_norm not in ("none", "savgol", "moving_avg", "gaussian"):
+            raise ValueError(
+                f"Unsupported smoothing method '{method}'. Expected one of: none, savgol, moving_avg, gaussian."
+            )
+
+        arr_f = np.asarray(arr, dtype=np.float64)
+        if arr_f.ndim != 1:
+            arr_f = arr_f.reshape(-1)
+        if method_norm == "none" or len(arr_f) < 3:
+            return arr_f.copy()
+
+        win = max(3, int(11 if window_length is None else window_length))
+        if win % 2 == 0:
+            win += 1
+        max_odd = len(arr_f) if len(arr_f) % 2 == 1 else len(arr_f) - 1
+        if max_odd < 3:
+            return arr_f.copy()
+        win = min(win, max_odd)
+
+        if method_norm == "savgol":
+            ord_val = max(1, min(int(3 if polyorder is None else polyorder), win - 1, 7))
+            try:
+                from scipy.signal import savgol_filter
+
+                out = savgol_filter(arr_f, window_length=win, polyorder=ord_val, mode="mirror")
+            except Exception:
+                half = win // 2
+                k = np.arange(-half, half + 1, dtype=np.float64)
+                design = np.vander(k, N=ord_val + 1, increasing=True)
+                kernel = np.linalg.pinv(design)[0]
+                out = ClusteringService._mirror_convolve_1d(arr_f, kernel)
+        elif method_norm == "gaussian":
+            half = win // 2
+            sigma = max(0.5, win / 4.0)
+            d = np.arange(-half, half + 1, dtype=np.float64)
+            kernel = np.exp(-0.5 * (d / sigma) ** 2)
+            kernel /= np.sum(kernel)
+            out = ClusteringService._mirror_convolve_1d(arr_f, kernel)
+        else:
+            kernel = np.ones(win, dtype=np.float64) / float(win)
+            out = ClusteringService._mirror_convolve_1d(arr_f, kernel)
+
+        out = np.where(np.isfinite(out), out, arr_f)
+        return np.asarray(out, dtype=np.float64)
+
+    @staticmethod
+    def _resolve_dataset_indices_for_local(
+        local_indices: np.ndarray,
+        source_row_indices: Optional[np.ndarray],
+        cluster_labels_len: int,
+        raw_sample_ids: Optional[List[str]],
+        dataset_id: str,
+        num_samples: int,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Maps 0-based local clustering row indices to dataset row indices in [0, num_samples),
+        preserving exact subset alignment via `source_row_indices` or `sample_ids`.
+        Returns `(kept_local_indices, dataset_indices)` as equal-length int64 arrays.
+        """
+        local_arr = np.asarray(local_indices, dtype=np.int64).reshape(-1)
+        if len(local_arr) == 0 or num_samples <= 0:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+
+        if source_row_indices is not None:
+            local_ok = local_arr[(local_arr >= 0) & (local_arr < len(source_row_indices))]
+            ds_cand = source_row_indices[local_ok]
+            mask = (ds_cand >= 0) & (ds_cand < num_samples)
+            return np.asarray(local_ok[mask], dtype=np.int64), np.asarray(ds_cand[mask], dtype=np.int64)
+
+        if cluster_labels_len != num_samples and raw_sample_ids is not None:
+            local_ok = local_arr[(local_arr >= 0) & (local_arr < len(raw_sample_ids))]
+            ds_sids = DataManager.load_sample_ids(dataset_id, expected_count=num_samples)
+            aligned = ClusteringService._align_rows_by_sample_ids(
+                [raw_sample_ids[int(i)] for i in local_ok], ds_sids, num_samples
+            )
+            kept_local: List[int] = []
+            ds_idx_list: List[int] = []
+            for loc_i, ds_i in zip(local_ok.tolist(), aligned):
+                if ds_i is not None and 0 <= int(ds_i) < num_samples:
+                    kept_local.append(int(loc_i))
+                    ds_idx_list.append(int(ds_i))
+            return np.asarray(kept_local, dtype=np.int64), np.asarray(ds_idx_list, dtype=np.int64)
+
+        mask = (local_arr >= 0) & (local_arr < num_samples)
+        kept = np.asarray(local_arr[mask], dtype=np.int64)
+        return kept, kept.copy()
+
+    @staticmethod
+    def _compute_waveform_group_summary(
+        data: np.ndarray,
+        dataset_indices: np.ndarray,
+        sample_ids_for_group: List[str],
+        max_waveforms: int,
+        max_points: int,
+        smooth_method: str = "none",
+        smooth_window: int = 11,
+        smooth_polyorder: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Computes full-resolution statistics, downsampled mean/std/min/max envelopes,
+        optional smoothed mean & std envelopes, and sampled individual overlay waveforms.
+        """
+        smooth_method_norm = str(smooth_method or "none").strip().lower()
+        if smooth_method_norm not in ("none", "savgol", "moving_avg", "gaussian"):
+            raise ValueError(
+                f"Unsupported smoothing method '{smooth_method}'. Expected one of: none, savgol, moving_avg, gaussian."
+            )
+
+        ds_idx_arr = np.asarray(dataset_indices, dtype=np.int64).reshape(-1)
+        group_signals = data[ds_idx_arr]
+        group_count = int(len(ds_idx_arr))
+        seq_len = int(data.shape[1]) if data.ndim >= 2 else 0
+
+        mean_wf = np.mean(group_signals, axis=0)
+        std_wf = np.std(group_signals, axis=0)
+        min_wf = np.min(group_signals, axis=0)
+        max_wf = np.max(group_signals, axis=0)
+
+        peak_mean = float(np.max(mean_wf)) if len(mean_wf) > 0 and np.isfinite(np.max(mean_wf)) else 0.0
+        trough_mean = float(np.min(mean_wf)) if len(mean_wf) > 0 and np.isfinite(np.min(mean_wf)) else 0.0
+        overall_std = float(np.mean(std_wf)) if len(std_wf) > 0 and np.isfinite(np.mean(std_wf)) else 0.0
+
+        step = int(np.ceil(seq_len / max_points)) if max_points > 0 and seq_len > max_points else 1
+        x_axis = list(range(0, seq_len, step)) if step > 1 else list(range(seq_len))
+
+        mean_slice = mean_wf[::step] if step > 1 else mean_wf
+        std_slice = std_wf[::step] if step > 1 else std_wf
+        min_slice = min_wf[::step] if step > 1 else min_wf
+        max_slice = max_wf[::step] if step > 1 else max_wf
+
+        mean_y = [float(v) if np.isfinite(v) else 0.0 for v in mean_slice]
+        std_y = [float(v) if np.isfinite(v) else 0.0 for v in std_slice]
+        min_y = [float(v) if np.isfinite(v) else 0.0 for v in min_slice]
+        max_y = [float(v) if np.isfinite(v) else 0.0 for v in max_slice]
+
+        upper_std = [float(m + s) if np.isfinite(m + s) else 0.0 for m, s in zip(mean_y, std_y)]
+        lower_std = [float(m - s) if np.isfinite(m - s) else 0.0 for m, s in zip(mean_y, std_y)]
+
+        if smooth_method_norm != "none":
+            sm_mean_arr = ClusteringService._smooth_1d_waveform(
+                np.asarray(mean_y, dtype=np.float64),
+                method=smooth_method_norm,
+                window_length=smooth_window,
+                polyorder=smooth_polyorder,
+            )
+            sm_std_arr = np.maximum(
+                0.0,
+                ClusteringService._smooth_1d_waveform(
+                    np.asarray(std_y, dtype=np.float64),
+                    method=smooth_method_norm,
+                    window_length=smooth_window,
+                    polyorder=smooth_polyorder,
+                ),
+            )
+            smoothed_mean: Optional[List[float]] = [
+                float(v) if np.isfinite(v) else float(m) for v, m in zip(sm_mean_arr, mean_y)
+            ]
+            smoothed_upper_std: Optional[List[float]] = [
+                float(m + s) if np.isfinite(m + s) else float(m)
+                for m, s in zip(smoothed_mean, sm_std_arr)
+            ]
+            smoothed_lower_std: Optional[List[float]] = [
+                float(m - s) if np.isfinite(m - s) else float(m)
+                for m, s in zip(smoothed_mean, sm_std_arr)
+            ]
+        else:
+            smoothed_mean = None
+            smoothed_upper_std = None
+            smoothed_lower_std = None
+
+        rendered_waveforms: List[Dict[str, Any]] = []
+        if max_waveforms > 0 and group_count > 0:
+            if group_count > max_waveforms:
+                sub_sample_indices = np.linspace(0, group_count - 1, max_waveforms, dtype=int)
+                sampled_signals = group_signals[sub_sample_indices]
+                sampled_ds_indices = ds_idx_arr[sub_sample_indices].tolist()
+                sampled_sids = [
+                    str(sample_ids_for_group[int(i)]) if int(i) < len(sample_ids_for_group) else str(ds_idx_arr[int(i)])
+                    for i in sub_sample_indices
+                ]
+            else:
+                sampled_signals = group_signals
+                sampled_ds_indices = ds_idx_arr.tolist()
+                sampled_sids = [
+                    str(sample_ids_for_group[i]) if i < len(sample_ids_for_group) else str(orig_idx)
+                    for i, orig_idx in enumerate(sampled_ds_indices)
+                ]
+
+            for orig_idx, sid, sig in zip(sampled_ds_indices, sampled_sids, sampled_signals):
+                sig_ds = sig[::step] if step > 1 else sig
+                rendered_waveforms.append({
+                    "sample_index": int(orig_idx),
+                    "sample_id": str(sid),
+                    "y": [float(v) if np.isfinite(v) else 0.0 for v in sig_ds.tolist()],
+                })
+
+        return {
+            "sample_count": group_count,
+            "rendered_count": len(rendered_waveforms),
+            "sequence_length": seq_len,
+            "x": x_axis,
+            "mean": mean_y,
+            "std": std_y,
+            "upper_std": upper_std,
+            "lower_std": lower_std,
+            "min": min_y,
+            "max": max_y,
+            "smoothed_mean": smoothed_mean,
+            "smoothed_upper_std": smoothed_upper_std,
+            "smoothed_lower_std": smoothed_lower_std,
+            "waveforms": rendered_waveforms,
+            "stats": {
+                "peak_mean": peak_mean,
+                "trough_mean": trough_mean,
+                "overall_std": overall_std,
+            },
+        }
+
+    @staticmethod
+    def get_filtered_cluster_waveforms(
+        clustering_id: str,
+        cluster_labels: Optional[List[int]] = None,
+        mode: str = "overlay",
+        filters: Optional[Dict[str, List[Any]]] = None,
+        exclude_filters: Optional[Dict[str, List[Any]]] = None,
+        max_waveforms: int = 100,
+        max_points: int = 1000,
+        smooth_method: str = "none",
+        smooth_window: int = 11,
+        smooth_polyorder: int = 3,
+    ) -> Dict[str, Any]:
+        """
+        Retrieves filtered, multi-cluster waveforms in 'overlay' (per-cluster) or 'pooled'
+        (combined) mode, with optional server-side smoothing and metadata filter counts.
+        """
+        from app.services.analysis_service import AnalysisService
+
+        mode_norm = str(mode or "overlay").strip().lower()
+        if mode_norm not in ("overlay", "pooled"):
+            raise ValueError(f"Unsupported waveform mode '{mode}'. Expected 'overlay' or 'pooled'.")
+
+        smooth_method_norm = str(smooth_method or "none").strip().lower()
+        if smooth_method_norm not in ("none", "savgol", "moving_avg", "gaussian"):
+            raise ValueError(
+                f"Unsupported smoothing method '{smooth_method}'. Expected one of: none, savgol, moving_avg, gaussian."
+            )
+
+        eff_window = max(3, int(11 if smooth_window is None else smooth_window))
+        if eff_window % 2 == 0:
+            eff_window += 1
+        eff_polyorder = max(1, min(int(3 if smooth_polyorder is None else smooth_polyorder), eff_window - 1, 7))
+
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT * FROM clusterings WHERE id = ?", (clustering_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Clustering run {clustering_id} not found")
+
+            c_data = dict(row)
+            source_type = c_data["source_type"]
+            source_id = c_data["source_id"]
+
+            if source_type in ("dataset", "processed"):
+                dataset_id = source_id
+            else:
+                feat_row = conn.execute("SELECT dataset_id FROM features WHERE id = ?", (source_id,)).fetchone()
+                if not feat_row:
+                    raise ValueError(f"Features {source_id} not found")
+                dataset_id = feat_row["dataset_id"]
+
+        result_path = ClusteringService._extract_npz_path(c_data, clustering_id)
+
+        with np.load(str(result_path), allow_pickle=False) as npz:
+            cluster_labels_arr = np.asarray(npz["cluster_labels"], dtype=np.int64).reshape(-1)
+            source_row_indices = (
+                np.asarray(npz["source_row_indices"], dtype=np.int64).reshape(-1)
+                if "source_row_indices" in npz and len(npz["source_row_indices"]) == len(cluster_labels_arr)
+                else None
+            )
+            raw_sample_ids = (
+                ClusteringService._decode_str_array(npz["sample_ids"])
+                if "sample_ids" in npz and len(npz["sample_ids"]) == len(cluster_labels_arr)
+                else None
+            )
+            lineage_meta = ClusteringService._parse_lineage_metadata(c_data, npz, None)
+
+        total_samples = int(len(cluster_labels_arr))
+        label_map = lineage_meta.get("cluster_label_map") or {}
+        available_clusters: List[int] = sorted(int(c) for c in np.unique(cluster_labels_arr)) if total_samples > 0 else []
+        available_set = set(available_clusters)
+        cluster_counts_total: Dict[str, int] = {
+            str(c): int(np.sum(cluster_labels_arr == c))
+            for c in available_clusters
+        }
+
+        # Apply metadata filters if provided (BEFORE cluster_labels selection)
+        all_table_sample_ids: Optional[List[str]] = None
+        if filters or exclude_filters:
+            filter_res = AnalysisService.filter_clustering_rows(
+                clustering_id=clustering_id,
+                filters=filters,
+                exclude_filters=exclude_filters,
+            )
+            normalized_filters = filter_res["filters"]
+            normalized_exclude_filters = filter_res["exclude_filters"]
+            filtered_local_indices = np.asarray(filter_res["matched_indices"], dtype=np.int64)
+            all_table_sample_ids = filter_res["all_sample_ids"]
+        else:
+            normalized_filters = {}
+            normalized_exclude_filters = {}
+            filtered_local_indices = np.arange(total_samples, dtype=np.int64)
+
+        valid_filt = (
+            filtered_local_indices[(filtered_local_indices >= 0) & (filtered_local_indices < total_samples)]
+            if len(filtered_local_indices) > 0
+            else np.empty(0, dtype=np.int64)
+        )
+        if len(valid_filt) > 0:
+            filt_labels = cluster_labels_arr[valid_filt]
+            cluster_counts_filtered: Dict[str, int] = {
+                str(c): int(np.sum(filt_labels == c))
+                for c in available_clusters
+            }
+        else:
+            cluster_counts_filtered = {str(c): 0 for c in available_clusters}
+
+        # Validate & normalize selected_clusters
+        if cluster_labels is not None and len(cluster_labels) > 0:
+            selected_set = set()
+            for raw_c in cluster_labels:
+                if isinstance(raw_c, bool):
+                    raise ValueError(f"Invalid cluster label: '{raw_c}'")
+                try:
+                    ci = int(raw_c)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid cluster label: '{raw_c}'") from exc
+                if ci not in available_set:
+                    raise ValueError(f"No samples found for cluster label {ci}")
+                selected_set.add(ci)
+            selected_clusters = sorted(selected_set)
+        else:
+            selected_clusters = list(available_clusters)
+
+        # Load waveform matrix
+        data, _, _ = DataManager.load_dataset_arrays(dataset_id)
+        if data.ndim == 1:
+            data = data.reshape(1, -1)
+        elif data.ndim > 2:
+            data = data.reshape(data.shape[0], -1)
+        data = np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        num_samples, seq_len = data.shape
+
+        step = int(np.ceil(seq_len / max_points)) if max_points > 0 and seq_len > max_points else 1
+        x_axis = list(range(0, seq_len, step)) if step > 1 else list(range(seq_len))
+
+        # Intersect filtered_local_indices with selected_clusters
+        if len(valid_filt) > 0 and selected_clusters:
+            sel_mask = np.isin(cluster_labels_arr[valid_filt], selected_clusters)
+            matched_local_indices = valid_filt[sel_mask]
+        else:
+            matched_local_indices = np.empty(0, dtype=np.int64)
+
+        kept_local_indices, dataset_indices = ClusteringService._resolve_dataset_indices_for_local(
+            local_indices=matched_local_indices,
+            source_row_indices=source_row_indices,
+            cluster_labels_len=total_samples,
+            raw_sample_ids=raw_sample_ids,
+            dataset_id=dataset_id,
+            num_samples=num_samples,
+        )
+
+        matched_sample_count = int(len(dataset_indices))
+        groups: List[Dict[str, Any]] = []
+        pooled: Optional[Dict[str, Any]] = None
+
+        if matched_sample_count > 0:
+            # Resolve canonical sample_ids for matched samples
+            if all_table_sample_ids is not None and len(all_table_sample_ids) == total_samples:
+                matched_sample_ids = [str(all_table_sample_ids[int(loc_i)]) for loc_i in kept_local_indices]
+            else:
+                ds_sids: Optional[List[str]] = None
+                if raw_sample_ids is None or DataManager._is_default_zero_indexed(raw_sample_ids):
+                    try:
+                        cand_sids = DataManager.load_sample_ids(dataset_id, expected_count=None)
+                        if cand_sids and not DataManager._is_default_zero_indexed(cand_sids):
+                            ds_sids = [str(s) for s in cand_sids]
+                    except Exception:
+                        ds_sids = None
+
+                matched_sample_ids = []
+                for loc_i, ds_i in zip(kept_local_indices.tolist(), dataset_indices.tolist()):
+                    if ds_sids is not None and 0 <= ds_i < len(ds_sids):
+                        matched_sample_ids.append(ds_sids[ds_i])
+                    elif raw_sample_ids is not None and 0 <= loc_i < len(raw_sample_ids):
+                        matched_sample_ids.append(str(raw_sample_ids[loc_i]))
+                    else:
+                        matched_sample_ids.append(str(ds_i))
+
+            matched_labels = cluster_labels_arr[kept_local_indices]
+
+            if mode_norm == "pooled":
+                matched_cluster_ids = sorted(int(c) for c in np.unique(matched_labels))
+                disp_names = [
+                    ClusteringService._resolve_cluster_display_token(c, label_map)
+                    for c in matched_cluster_ids
+                ]
+                pooled_label = (
+                    f"Pooled ({', '.join(disp_names)})"
+                    if len(disp_names) <= 4
+                    else f"Pooled ({len(disp_names)} clusters)"
+                )
+                summary = ClusteringService._compute_waveform_group_summary(
+                    data=data,
+                    dataset_indices=dataset_indices,
+                    sample_ids_for_group=matched_sample_ids,
+                    max_waveforms=max_waveforms,
+                    max_points=max_points,
+                    smooth_method=smooth_method_norm,
+                    smooth_window=eff_window,
+                    smooth_polyorder=eff_polyorder,
+                )
+                summary.pop("x", None)
+                summary.pop("sequence_length", None)
+                pooled_group: Dict[str, Any] = {
+                    "group_key": "pooled",
+                    "cluster_label": None,
+                    "cluster_labels": matched_cluster_ids,
+                    "cluster_display_label": "Pooled",
+                    "label": pooled_label,
+                    **summary,
+                }
+                groups = [pooled_group]
+                pooled = pooled_group
+            else:
+                for c in selected_clusters:
+                    mask_c = matched_labels == c
+                    if not np.any(mask_c):
+                        continue
+                    pos_c = np.flatnonzero(mask_c).tolist()
+                    ds_idx_c = dataset_indices[mask_c]
+                    sids_c = [matched_sample_ids[p] for p in pos_c]
+                    summary_c = ClusteringService._compute_waveform_group_summary(
+                        data=data,
+                        dataset_indices=ds_idx_c,
+                        sample_ids_for_group=sids_c,
+                        max_waveforms=max_waveforms,
+                        max_points=max_points,
+                        smooth_method=smooth_method_norm,
+                        smooth_window=eff_window,
+                        smooth_polyorder=eff_polyorder,
+                    )
+                    summary_c.pop("x", None)
+                    summary_c.pop("sequence_length", None)
+                    disp = ClusteringService._resolve_cluster_display_token(c, label_map)
+                    groups.append({
+                        "group_key": f"cluster_{c}",
+                        "cluster_label": int(c),
+                        "cluster_labels": [int(c)],
+                        "cluster_display_label": disp,
+                        "label": "Noise" if (c == -1 and disp == "Noise") else f"Cluster {disp}",
+                        **summary_c,
+                    })
+
+        return sanitize_for_json({
+            "clustering_id": clustering_id,
+            "mode": mode_norm,
+            "selected_clusters": selected_clusters,
+            "available_clusters": available_clusters,
+            "total_samples": total_samples,
+            "matched_sample_count": matched_sample_count,
+            "sequence_length": seq_len,
+            "x": x_axis,
+            "filters": normalized_filters,
+            "exclude_filters": normalized_exclude_filters,
+            "smoothing": {
+                "method": smooth_method_norm,
+                "window": eff_window,
+                "polyorder": eff_polyorder,
+            },
+            "cluster_counts_total": cluster_counts_total,
+            "cluster_counts_filtered": cluster_counts_filtered,
+            "groups": groups,
+            "pooled": pooled,
+        })
+
+    @staticmethod
+    def export_cluster_waveforms_csv(
+        clustering_id: str,
+        cluster_labels: Optional[List[int]] = None,
+        mode: str = "overlay",
+        filters: Optional[Dict[str, List[Any]]] = None,
+        exclude_filters: Optional[Dict[str, List[Any]]] = None,
+        max_points: int = 1000,
+        smooth_method: str = "none",
+        smooth_window: int = 11,
+        smooth_polyorder: int = 3,
+    ) -> str:
+        """
+        Exports pulse-shape mean/std/min/max (plus smoothed mean/std when smoothing is active)
+        for filtered & multi-cluster waveform selections as a CSV string.
+        """
+        res = ClusteringService.get_filtered_cluster_waveforms(
+            clustering_id=clustering_id,
+            cluster_labels=cluster_labels,
+            mode=mode,
+            filters=filters,
+            exclude_filters=exclude_filters,
+            max_waveforms=0,
+            max_points=max_points,
+            smooth_method=smooth_method,
+            smooth_window=smooth_window,
+            smooth_polyorder=smooth_polyorder,
+        )
+        groups = res.get("groups") or []
+        if res.get("matched_sample_count", 0) == 0 or not groups:
+            raise ValueError("No matching waveform samples to export for the current cluster and filter selection.")
+
+        x_vals = res.get("x") or []
+        is_smoothed = res.get("smoothing", {}).get("method", "none") != "none"
+
+        output = io.StringIO()
+        writer = csv.writer(output, lineterminator="\n")
+
+        base_cols = ("mean", "std", "upper_std", "lower_std", "min", "max")
+        smooth_cols = ("smoothed_mean", "smoothed_upper_std", "smoothed_lower_std")
+
+        if len(groups) == 1:
+            headers = ["x"] + list(base_cols)
+            if is_smoothed:
+                headers.extend(smooth_cols)
+            writer.writerow(headers)
+
+            g = groups[0]
+            for i, xv in enumerate(x_vals):
+                row = [xv] + [f"{float(g[col][i]):.6f}" for col in base_cols]
+                if is_smoothed:
+                    row.extend(
+                        f"{float(g[sc][i]):.6f}" if g.get(sc) is not None else ""
+                        for sc in smooth_cols
+                    )
+                writer.writerow(row)
+        else:
+            seen_slugs = set()
+            headers = ["x"]
+            for g in groups:
+                disp = str(g.get("cluster_display_label") or "").strip()
+                clean_disp = re.sub(r"[^A-Za-z0-9_]+", "_", disp).strip("_")
+                slug = f"cluster_{clean_disp}" if clean_disp else str(g.get("group_key") or "group")
+                if slug in seen_slugs:
+                    slug = str(g.get("group_key") or f"group_{len(seen_slugs)}")
+                seen_slugs.add(slug)
+
+                headers.extend(f"{slug}_{col}" for col in base_cols)
+                if is_smoothed:
+                    headers.extend(f"{slug}_{sc}" for sc in smooth_cols)
+            writer.writerow(headers)
+
+            for i, xv in enumerate(x_vals):
+                row: List[Any] = [xv]
+                for g in groups:
+                    row.extend(f"{float(g[col][i]):.6f}" for col in base_cols)
+                    if is_smoothed:
+                        row.extend(
+                            f"{float(g[sc][i]):.6f}" if g.get(sc) is not None else ""
+                            for sc in smooth_cols
+                        )
+                writer.writerow(row)
+
+        return output.getvalue()
+
+
+_smooth_1d_waveform = ClusteringService._smooth_1d_waveform
+_resolve_dataset_indices_for_local = ClusteringService._resolve_dataset_indices_for_local
+_compute_waveform_group_summary = ClusteringService._compute_waveform_group_summary

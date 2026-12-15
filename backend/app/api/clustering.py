@@ -2,6 +2,7 @@ from typing import Dict, Any, List, Optional
 import json
 import numpy as np
 from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 from app.core.config import CLUSTERS_DIR, resolve_storage_path
 from app.core.responses import SafeJSONResponse, sanitize_for_json
 from app.services.clustering_service import ClusteringService
@@ -575,6 +576,29 @@ def list_clusterings(project_id: str):
         return out
 
 
+class ClusterWaveformQueryRequest(BaseModel):
+    cluster_labels: Optional[List[int]] = Field(default=None)
+    mode: str = Field(default="overlay")
+    filters: Optional[Dict[str, List[Any]]] = Field(default=None)
+    exclude_filters: Optional[Dict[str, List[Any]]] = Field(default=None)
+    max_waveforms: int = Field(default=100, ge=0, le=500)
+    max_points: int = Field(default=1000, ge=0, le=50000)
+    smooth_method: str = Field(default="none")
+    smooth_window: int = Field(default=11, ge=3, le=501)
+    smooth_polyorder: int = Field(default=3, ge=1, le=7)
+
+
+class ClusterWaveformExportRequest(BaseModel):
+    cluster_labels: Optional[List[int]] = Field(default=None)
+    mode: str = Field(default="overlay")
+    filters: Optional[Dict[str, List[Any]]] = Field(default=None)
+    exclude_filters: Optional[Dict[str, List[Any]]] = Field(default=None)
+    max_points: int = Field(default=1000, ge=0, le=50000)
+    smooth_method: str = Field(default="none")
+    smooth_window: int = Field(default=11, ge=3, le=501)
+    smooth_polyorder: int = Field(default=3, ge=1, le=7)
+
+
 @router.get("/group_waveforms/{clustering_id}/{cluster_label}", response_model=Dict[str, Any], response_class=SafeJSONResponse)
 def get_cluster_group_waveforms(
     clustering_id: str,
@@ -592,6 +616,69 @@ def get_cluster_group_waveforms(
             cluster_label=cluster_label,
             max_waveforms=max_waveforms,
             max_points=max_points
+        )
+    except HTTPException:
+        raise
+    except (ValueError, FileNotFoundError) as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/group_waveforms/{clustering_id}/query", response_model=Dict[str, Any], response_class=SafeJSONResponse)
+def query_cluster_group_waveforms(clustering_id: str, payload: ClusterWaveformQueryRequest):
+    """
+    Queries filtered & multi-cluster waveforms in 'overlay' or 'pooled' mode
+    with optional server-side smoothing and metadata filter counts.
+    """
+    try:
+        return ClusteringService.get_filtered_cluster_waveforms(
+            clustering_id=clustering_id,
+            cluster_labels=payload.cluster_labels,
+            mode=payload.mode,
+            filters=payload.filters,
+            exclude_filters=payload.exclude_filters,
+            max_waveforms=payload.max_waveforms,
+            max_points=payload.max_points,
+            smooth_method=payload.smooth_method,
+            smooth_window=payload.smooth_window,
+            smooth_polyorder=payload.smooth_polyorder,
+        )
+    except HTTPException:
+        raise
+    except (ValueError, FileNotFoundError) as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/group_waveforms/{clustering_id}/export_csv")
+def export_cluster_group_waveforms_csv(clustering_id: str, payload: ClusterWaveformExportRequest):
+    """
+    Exports pulse shape waveform summary statistics (raw and optional smoothed mean/std/min/max)
+    for filtered & multi-cluster selections as CSV.
+    """
+    try:
+        csv_content = ClusteringService.export_cluster_waveforms_csv(
+            clustering_id=clustering_id,
+            cluster_labels=payload.cluster_labels,
+            mode=payload.mode,
+            filters=payload.filters,
+            exclude_filters=payload.exclude_filters,
+            max_points=payload.max_points,
+            smooth_method=payload.smooth_method,
+            smooth_window=payload.smooth_window,
+            smooth_polyorder=payload.smooth_polyorder,
+        )
+        mode_slug = "pooled" if str(payload.mode or "overlay").strip().lower() == "pooled" else "overlay"
+        return Response(
+            content=csv_content,
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="pulse_shape_{clustering_id[:8]}_{mode_slug}.csv"'
+            },
         )
     except HTTPException:
         raise

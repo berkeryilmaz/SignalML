@@ -362,21 +362,98 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
 
     async def get_cluster_group_waveforms(
         clustering_id: str,
-        cluster_label: int,
+        cluster_label: Optional[int] = None,
+        cluster_labels: Optional[List[int]] = None,
+        mode: str = "overlay",
+        filters: Optional[Dict[str, List[Any]]] = None,
+        exclude_filters: Optional[Dict[str, List[Any]]] = None,
         max_waveforms: int = 50,
         max_points: int = 500,
+        smooth_method: str = "none",
+        smooth_window: int = 11,
+        smooth_polyorder: int = 3,
     ) -> Dict[str, Any]:
-        """Retrieves bounded individual waveforms and mean/std summaries for a cluster group."""
-        return await run_sync(
-            lambda: unwrap_response_data(
-                api_clustering.get_cluster_group_waveforms(
-                    clustering_id,
-                    cluster_label,
-                    max_waveforms=max_waveforms,
-                    max_points=max_points,
+        """
+        Retrieves bounded individual waveforms and mean/std summaries for one or more
+        cluster groups, supporting overlay/pooled modes, metadata include/exclude
+        filters, and optional waveform smoothing.
+        """
+        if (
+            cluster_label is not None
+            and cluster_labels is None
+            and not filters
+            and not exclude_filters
+            and str(mode or "overlay").strip().lower() == "overlay"
+            and str(smooth_method or "none").strip().lower() == "none"
+        ):
+            return await run_sync(
+                lambda: unwrap_response_data(
+                    api_clustering.get_cluster_group_waveforms(
+                        clustering_id,
+                        cluster_label,
+                        max_waveforms=max_waveforms,
+                        max_points=max_points,
+                    )
                 )
             )
+
+        merged_labels: Optional[List[int]] = list(cluster_labels) if cluster_labels is not None else None
+        if cluster_label is not None:
+            if merged_labels is None:
+                merged_labels = [int(cluster_label)]
+            elif int(cluster_label) not in merged_labels:
+                merged_labels.append(int(cluster_label))
+
+        return await run_sync(
+            ClusteringService.get_filtered_cluster_waveforms,
+            clustering_id=clustering_id,
+            cluster_labels=merged_labels,
+            mode=mode,
+            filters=filters,
+            exclude_filters=exclude_filters,
+            max_waveforms=max_waveforms,
+            max_points=max_points,
+            smooth_method=smooth_method,
+            smooth_window=smooth_window,
+            smooth_polyorder=smooth_polyorder,
         )
+
+    async def export_cluster_waveforms_csv(
+        clustering_id: str,
+        cluster_labels: Optional[List[int]] = None,
+        mode: str = "overlay",
+        filters: Optional[Dict[str, List[Any]]] = None,
+        exclude_filters: Optional[Dict[str, List[Any]]] = None,
+        max_points: int = 1000,
+        smooth_method: str = "none",
+        smooth_window: int = 11,
+        smooth_polyorder: int = 3,
+        filename: Optional[str] = None,
+        preview_rows: int = 10,
+    ) -> Dict[str, Any]:
+        """Exports filtered/multi-cluster pulse shape mean, std, min, max (and optional smoothed) waveforms to an artifact CSV."""
+
+        def _run() -> Dict[str, Any]:
+            csv_content = ClusteringService.export_cluster_waveforms_csv(
+                clustering_id=clustering_id,
+                cluster_labels=cluster_labels,
+                mode=mode,
+                filters=filters,
+                exclude_filters=exclude_filters,
+                max_points=max_points,
+                smooth_method=smooth_method,
+                smooth_window=smooth_window,
+                smooth_polyorder=smooth_polyorder,
+            )
+            mode_slug = "pooled" if str(mode or "overlay").strip().lower() == "pooled" else "overlay"
+            return save_export_artifact(
+                content=csv_content,
+                default_filename=f"pulse_shape_{clustering_id[:8]}_{mode_slug}.csv",
+                custom_filename=filename,
+                preview_rows=preview_rows,
+            )
+
+        return await run_sync(_run)
 
     async def export_clustering_csv(
         clustering_id: str,
@@ -467,6 +544,7 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
     register_tool(mcp, list_clusterings, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_clustering_detail, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_cluster_group_waveforms, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
+    register_tool(mcp, export_cluster_waveforms_csv, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, export_clustering_csv, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, delete_clustering, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)
     register_tool(mcp, list_analysis_clusterings, annotations=READ_ONLY_ANNOTATIONS, mutating=False)

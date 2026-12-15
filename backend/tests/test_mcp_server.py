@@ -91,8 +91,8 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 89
-        assert len(full_names) == 89
+        assert len(full_tools) == 90
+        assert len(full_names) == 90
         assert "split_dataset" in full_names
         assert "get_dataset_balance_preview" in full_names
         assert "balance_dataset" in full_names
@@ -100,6 +100,7 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         assert "get_clustering_tree" in full_names
         assert "merge_subclusters" in full_names
         assert "merge_clusters" in full_names
+        assert "export_cluster_waveforms_csv" in full_names
         for t in full_tools:
             assert t.description and t.description.strip()
             assert t.annotations is not None
@@ -136,6 +137,7 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
             "merge_clusters",
             "execute_workflow",
             "delete_export_file",
+            "export_cluster_waveforms_csv",
             "save_signal_pipeline",
             "delete_saved_signal_pipeline",
         ):
@@ -470,12 +472,75 @@ def test_mcp_end_to_end_pipeline():
         assert any(c["id"] == clust_id for c in clust_list)
 
         first_cluster_label = int(next(iter(clust["cluster_distribution"].keys())))
+        all_cluster_labels = sorted(int(k) for k in clust["cluster_distribution"].keys())
         cw = await _call_tool(
             mcp,
             "get_cluster_group_waveforms",
             {"clustering_id": clust_id, "cluster_label": first_cluster_label, "max_waveforms": 10},
         )
         assert cw["sample_count"] > 0
+        assert "mean" in cw and "std" in cw and "stats" in cw
+
+        cw_overlay = await _call_tool(
+            mcp,
+            "get_cluster_group_waveforms",
+            {
+                "clustering_id": clust_id,
+                "cluster_labels": all_cluster_labels,
+                "mode": "overlay",
+                "filters": {"ground_truth": ["0"]},
+                "exclude_filters": {"sample_id": [sample_ids_res["sample_ids"][0]]},
+                "max_waveforms": 10,
+                "smooth_method": "savgol",
+                "smooth_window": 5,
+                "smooth_polyorder": 2,
+            },
+        )
+        assert cw_overlay["mode"] == "overlay"
+        assert cw_overlay["smoothing"]["method"] == "savgol"
+        assert cw_overlay["matched_sample_count"] > 0
+        assert len(cw_overlay["groups"]) >= 1
+        assert cw_overlay["groups"][0]["smoothed_mean"] is not None
+
+        cw_pooled = await _call_tool(
+            mcp,
+            "get_cluster_group_waveforms",
+            {
+                "clustering_id": clust_id,
+                "cluster_labels": all_cluster_labels,
+                "mode": "pooled",
+                "filters": {"ground_truth": ["0", "1"]},
+                "exclude_filters": {"sample_id": [sample_ids_res["sample_ids"][0]]},
+                "max_waveforms": 10,
+                "smooth_method": "savgol",
+                "smooth_window": 5,
+                "smooth_polyorder": 2,
+            },
+        )
+        assert cw_pooled["mode"] == "pooled"
+        assert cw_pooled["matched_sample_count"] == 23
+        assert cw_pooled["pooled"] is not None
+        assert cw_pooled["pooled"]["sample_count"] == 23
+        assert cw_pooled["pooled"]["smoothed_mean"] is not None
+
+        wf_csv = await _call_tool(
+            mcp,
+            "export_cluster_waveforms_csv",
+            {
+                "clustering_id": clust_id,
+                "cluster_labels": all_cluster_labels,
+                "mode": "overlay",
+                "smooth_method": "savgol",
+                "smooth_window": 5,
+                "smooth_polyorder": 2,
+                "filename": "mcp_pulse_shape.csv",
+            },
+        )
+        assert Path(wf_csv["file_path"]).exists()
+        assert wf_csv["size_bytes"] > 0
+        assert wf_csv["preview_lines"][0].startswith("x,cluster_")
+        assert "_smoothed_mean" in wf_csv["preview_lines"][0]
+        assert len(wf_csv["preview_lines"]) >= 2
 
         clust_csv = await _call_tool(
             mcp, "export_clustering_csv", {"clustering_id": clust_id, "filename": "mcp_cluster.csv"}
@@ -752,7 +817,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 89
+                assert len(tools_res.tools) == 90
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True
