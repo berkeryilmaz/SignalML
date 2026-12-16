@@ -82,11 +82,23 @@
 {% block scripts %}
 <script>
     async function loadExports() {
+        const mTbody = document.getElementById("models-export-tbody");
+        const fTbody = document.getElementById("files-export-tbody");
         try {
+            const projectId = encodeURIComponent(SignalML.getProjectId ? SignalML.getProjectId() : SignalML.currentProjectId);
             const [mRes, fRes] = await Promise.all([
-                fetch(`/api/models/list/${SignalML.currentProjectId}`),
-                fetch(`/api/exports/list/${SignalML.currentProjectId}`)
+                fetch(`/api/models/list/${projectId}`),
+                fetch(`/api/exports/list/${projectId}`)
             ]);
+
+            if (!mRes.ok) {
+                const mErr = await SignalML.safeJson(mRes);
+                throw new Error(mErr.detail || `Failed to load models (HTTP ${mRes.status})`);
+            }
+            if (!fRes.ok) {
+                const fErr = await SignalML.safeJson(fRes);
+                throw new Error(fErr.detail || `Failed to load exported files (HTTP ${fRes.status})`);
+            }
 
             const models = await SignalML.safeJson(mRes);
             const files = await SignalML.safeJson(fRes);
@@ -94,50 +106,61 @@
             const mList = Array.isArray(models) ? models : [];
             const fList = Array.isArray(files) ? files : [];
 
-            const mTbody = document.getElementById("models-export-tbody");
             if (mList.length === 0) {
                 mTbody.innerHTML = `<tr><td colspan="4" class="text-center text-muted">No models available yet. Import a model above or train in <a href="/training" class="text-accent">Training</a>.</td></tr>`;
             } else {
-                mTbody.innerHTML = mList.map(m => `
+                mTbody.innerHTML = mList.map(m => {
+                    const safeId = SignalML.escapeHtml(m.id);
+                    const urlId = SignalML.escapeHtml(encodeURIComponent(m.id));
+                    return `
                     <tr>
                         <td>
-                            <strong>${m.name}</strong>
-                            <div class="text-muted text-xs">${m.task_type || 'custom'}</div>
+                            <strong>${SignalML.escapeHtml(m.name)}</strong>
+                            <div class="text-muted text-xs">${SignalML.escapeHtml(m.task_type || 'custom')}</div>
                         </td>
                         <td class="num mono">${(m.trainable_params || 0).toLocaleString()}</td>
                         <td><span class="badge badge-mono">KERAS</span></td>
                         <td>
                             <div class="cluster">
-                                <a href="/api/exports/model/${m.id}" class="btn btn-primary btn-sm" download title="Download .keras weights and model file">${SignalML.icon('download', 'icon-xs')} <span>.keras</span></a>
-                                <a href="/api/models/${m.id}/export_json" class="btn btn-secondary btn-sm" download title="Download architecture JSON graph">${SignalML.icon('file-code', 'icon-xs')} <span>JSON</span></a>
-                                <a href="/api/models/${m.id}/export_python" class="btn btn-secondary btn-sm text-success" download title="Download Keras Functional API Python (.py) code">${SignalML.icon('file-code', 'icon-xs')} <span>.py</span></a>
-                                <button type="button" class="btn btn-danger btn-sm btn-icon" onclick="deleteModelRow('${m.id}')" title="Delete model" aria-label="Delete model">${SignalML.icon('trash', 'icon-xs')}</button>
+                                <a href="/api/exports/model/${urlId}" class="btn btn-primary btn-sm" download title="Download .keras weights and model file">${SignalML.icon('download', 'icon-xs')} <span>.keras</span></a>
+                                <a href="/api/models/${urlId}/export_json" class="btn btn-secondary btn-sm" download title="Download architecture JSON graph">${SignalML.icon('file-code', 'icon-xs')} <span>JSON</span></a>
+                                <a href="/api/models/${urlId}/export_python" class="btn btn-secondary btn-sm text-success" download title="Download Keras Functional API Python (.py) code">${SignalML.icon('file-code', 'icon-xs')} <span>.py</span></a>
+                                <button type="button" class="btn btn-danger btn-sm btn-icon" data-action="delete-model" data-model-id="${safeId}" title="Delete model" aria-label="Delete model">${SignalML.icon('trash', 'icon-xs')}</button>
                             </div>
                         </td>
                     </tr>
-                `).join("");
+                `;
+                }).join("");
             }
 
-            const fTbody = document.getElementById("files-export-tbody");
             if (fList.length === 0) {
                 fTbody.innerHTML = `<tr><td colspan="4" class="text-center text-muted">No exported signal files found. Export signals in <a href="/signal-processing" class="text-accent">Signal Processing</a>.</td></tr>`;
             } else {
-                fTbody.innerHTML = fList.map(f => `
+                fTbody.innerHTML = fList.map(f => {
+                    const safeFileName = SignalML.escapeHtml(f.name);
+                    const safeExt = SignalML.escapeHtml(String(f.extension || '').toUpperCase().replace('.', ''));
+                    const safeUrl = SignalML.escapeHtml(f.download_url);
+                    return `
                     <tr>
-                        <td><strong>${f.name}</strong></td>
-                        <td class="num mono">${(f.size_bytes / 1024).toFixed(1)} KB</td>
-                        <td><span class="badge badge-mono">${f.extension.toUpperCase().replace('.', '')}</span></td>
+                        <td><strong>${safeFileName}</strong></td>
+                        <td class="num mono">${((Number(f.size_bytes) || 0) / 1024).toFixed(1)} KB</td>
+                        <td><span class="badge badge-mono">${safeExt}</span></td>
                         <td>
                             <div class="row">
-                                <a href="${f.download_url}" class="btn btn-secondary btn-sm" download>${SignalML.icon('download', 'icon-xs')} <span>Download</span></a>
-                                <button type="button" class="btn btn-danger btn-sm btn-icon" onclick="deleteExportFileRow('${f.name}')" title="Delete file" aria-label="Delete file">${SignalML.icon('trash', 'icon-xs')}</button>
+                                <a href="${safeUrl}" class="btn btn-secondary btn-sm" download>${SignalML.icon('download', 'icon-xs')} <span>Download</span></a>
+                                <button type="button" class="btn btn-danger btn-sm btn-icon" data-action="delete-file" data-filename="${safeFileName}" title="Delete file" aria-label="Delete file">${SignalML.icon('trash', 'icon-xs')}</button>
                             </div>
                         </td>
                     </tr>
-                `).join("");
+                `;
+                }).join("");
             }
         } catch (e) {
             console.error(e);
+            const msg = SignalML.escapeHtml(e.message || "Failed to load exports");
+            if (mTbody) mTbody.innerHTML = `<tr><td colspan="4" class="text-center text-danger">${msg}</td></tr>`;
+            if (fTbody) fTbody.innerHTML = `<tr><td colspan="4" class="text-center text-danger">${msg}</td></tr>`;
+            SignalML.toast(`Error loading exports: ${e.message || "Server error"}`, "error");
         }
     }
 
@@ -177,17 +200,18 @@
 
             if (res.ok) {
                 SignalML.toast(`Model '${data.name}' imported successfully (${(data.trainable_params || 0).toLocaleString()} params)`, "success");
-                statusEl.innerHTML = `<span class="text-success row">${SignalML.icon('circle-check', 'icon-xs')} '${data.name}' added to project (${data.task_type || 'custom'}).</span>`;
+                statusEl.innerHTML = `<span class="text-success row">${SignalML.icon('circle-check', 'icon-xs')} '${SignalML.escapeHtml(data.name)}' added to project (${SignalML.escapeHtml(data.task_type || 'custom')}).</span>`;
                 fileInput.value = "";
                 nameInput.value = "";
                 await loadExports();
             } else {
-                SignalML.toast(`Import error: ${data.detail || 'Failed to import model.'}`, "error");
-                statusEl.innerHTML = `<span class="text-danger row">${SignalML.icon('circle-x', 'icon-xs')} Error: ${data.detail || 'Failed to import model.'}</span>`;
+                const errDetail = data.detail || 'Failed to import model.';
+                SignalML.toast(`Import error: ${errDetail}`, "error");
+                statusEl.innerHTML = `<span class="text-danger row">${SignalML.icon('circle-x', 'icon-xs')} Error: ${SignalML.escapeHtml(errDetail)}</span>`;
             }
         } catch (e) {
             SignalML.toast(`Network error: ${e.message}`, "error");
-            statusEl.innerHTML = `<span class="text-danger row">${SignalML.icon('circle-x', 'icon-xs')} Network error: ${e.message}</span>`;
+            statusEl.innerHTML = `<span class="text-danger row">${SignalML.icon('circle-x', 'icon-xs')} Network error: ${SignalML.escapeHtml(e.message)}</span>`;
         } finally {
             btn.disabled = false;
             btn.innerHTML = `${SignalML.icon('upload')} <span>Import model</span>`;
@@ -196,26 +220,72 @@
 
     async function deleteModelRow(modelId) {
         if (!confirm("Are you sure you want to delete this model?")) return;
-        const res = await fetch(`/api/models/${modelId}`, { method: "DELETE" });
-        if (res.ok) {
-            SignalML.toast("Model deleted", "success");
-            await loadExports();
-        } else {
-            SignalML.toast("Failed to delete model", "error");
+        try {
+            const res = await fetch(`/api/models/${encodeURIComponent(modelId)}`, { method: "DELETE" });
+            if (res.ok) {
+                SignalML.toast("Model deleted", "success");
+                await loadExports();
+            } else {
+                const err = await SignalML.safeJson(res);
+                SignalML.toast(`Failed to delete model: ${err.detail || res.statusText}`, "error");
+            }
+        } catch (e) {
+            SignalML.toast(`Network error deleting model: ${e.message}`, "error");
         }
     }
 
     async function deleteExportFileRow(filename) {
         if (!confirm(`Are you sure you want to delete '${filename}'?`)) return;
-        const res = await fetch(`/api/exports/file/${encodeURIComponent(filename)}`, { method: "DELETE" });
-        if (res.ok) {
-            SignalML.toast("File deleted", "success");
-            await loadExports();
-        } else {
-            SignalML.toast("Failed to delete file", "error");
+        try {
+            const res = await fetch(`/api/exports/file/${encodeURIComponent(filename)}`, { method: "DELETE" });
+            if (res.ok) {
+                SignalML.toast("File deleted", "success");
+                await loadExports();
+            } else {
+                const err = await SignalML.safeJson(res);
+                SignalML.toast(`Failed to delete file: ${err.detail || res.statusText}`, "error");
+            }
+        } catch (e) {
+            SignalML.toast(`Network error deleting file: ${e.message}`, "error");
         }
     }
 
-    document.addEventListener("DOMContentLoaded", loadExports);
+    document.addEventListener("DOMContentLoaded", async () => {
+        const mTbody = document.getElementById("models-export-tbody");
+        if (mTbody) {
+            mTbody.addEventListener("click", (e) => {
+                const btn = e.target.closest('button[data-action="delete-model"]');
+                if (!btn) return;
+                const modelId = btn.getAttribute("data-model-id");
+                if (modelId) deleteModelRow(modelId);
+            });
+        }
+
+        const fTbody = document.getElementById("files-export-tbody");
+        if (fTbody) {
+            fTbody.addEventListener("click", (e) => {
+                const btn = e.target.closest('button[data-action="delete-file"]');
+                if (!btn) return;
+                const filename = btn.getAttribute("data-filename");
+                if (filename) deleteExportFileRow(filename);
+            });
+        }
+
+        document.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") {
+                document.querySelectorAll(".modal-overlay").forEach(modalEl => {
+                    if (modalEl.style.display === "flex" || modalEl.classList.contains("is-open")) {
+                        modalEl.style.display = "none";
+                        modalEl.classList.remove("is-open");
+                    }
+                });
+            }
+        });
+
+        if (window.SignalML && window.SignalML.ready) {
+            await SignalML.ready;
+        }
+        await loadExports();
+    });
 </script>
 {% endblock %}

@@ -1,11 +1,24 @@
 // Global SignalML Client Application State & Utilities
 
+let _resolveSignalMLReady;
+const _signalMLReadyPromise = new Promise((resolve) => {
+    _resolveSignalMLReady = resolve;
+});
+
 const SignalML = {
     currentProjectId: localStorage.getItem("signalml_active_project") || "default-project",
     projects: [],
     activeDataset: null,
     activeModel: null,
     _graphCanvases: new Set(),
+    ready: _signalMLReadyPromise,
+    _readyResolved: false,
+    _resolveReady: function() {
+        if (!this._readyResolved) {
+            this._readyResolved = true;
+            _resolveSignalMLReady(this);
+        }
+    },
 
     _iconAliases: {
         "alert-triangle": "triangle-exclamation-point",
@@ -492,13 +505,18 @@ const SignalML = {
     },
 
     init: async function() {
-        this.updateThemeToggleButton(this.getTheme());
-        this.chartTheme();
-        this.applyGraphTheme(null);
-        this.setupHeaderNav();
-        await this.loadProjects();
-        this.setupProjectSwitcher();
-        this.checkSystemHealth();
+        try {
+            this.updateThemeToggleButton(this.getTheme());
+            this.chartTheme();
+            this.applyGraphTheme(null);
+            this.setupHeaderNav();
+            this.setupProjectSwitcher();
+            await this.loadProjects();
+            this.checkSystemHealth();
+        } finally {
+            this.updateProjectHeader();
+            this._resolveReady();
+        }
     },
 
     setupHeaderNav: function() {
@@ -612,7 +630,7 @@ const SignalML = {
         toast.setAttribute("role", "status");
         toast.innerHTML = `
             ${this.icon(iconName, "toast-icon")}
-            <span class="toast-message">${message}</span>
+            <span class="toast-message">${this.escapeHtml(String(message ?? ""))}</span>
             <button type="button" class="toast-close" aria-label="Dismiss notification">${this.icon("x", "icon-xs")}</button>
         `;
 
@@ -671,26 +689,35 @@ const SignalML = {
         try {
             const res = await fetch("/api/projects");
             if (res.ok) {
-                this.projects = await this.safeJson(res);
-                if (Array.isArray(this.projects) && this.projects.length > 0) {
+                const data = await this.safeJson(res);
+                this.projects = Array.isArray(data) ? data : [];
+                if (this.projects.length > 0) {
                     const exists = this.projects.find(p => p.id === this.currentProjectId);
                     if (!exists) {
                         this.currentProjectId = this.projects[0].id;
-                        localStorage.setItem("signalml_active_project", this.currentProjectId);
+                        try {
+                            localStorage.setItem("signalml_active_project", this.currentProjectId);
+                        } catch (_) {}
                     }
                 }
-                this.updateProjectHeader();
+            } else {
+                this.projects = [];
             }
         } catch (e) {
             console.error("Failed to load projects", e);
+            this.projects = [];
+        } finally {
+            this.updateProjectHeader();
         }
     },
 
     updateProjectHeader: function() {
         const el = document.getElementById("active-project-name");
         if (el) {
-            const current = this.projects.find(p => p.id === this.currentProjectId);
-            el.textContent = current ? current.name : "Default Project";
+            const current = Array.isArray(this.projects)
+                ? this.projects.find(p => p.id === this.currentProjectId)
+                : null;
+            el.textContent = current ? current.name : "No Project";
         }
     },
 
@@ -698,6 +725,10 @@ const SignalML = {
         const list = document.getElementById("project-modal-list");
         if (!list) return;
         list.innerHTML = "";
+        if (!Array.isArray(this.projects) || this.projects.length === 0) {
+            list.innerHTML = `<div class="text-xs text-muted p-2 text-center">No projects available.</div>`;
+            return;
+        }
         this.projects.forEach(p => {
             const isCur = p.id === this.currentProjectId;
             const btn = document.createElement("button");
@@ -760,7 +791,7 @@ const SignalML = {
 
     updateProject: async function(id, name, description = "") {
         try {
-            const res = await fetch(`/api/projects/${id}`, {
+            const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ name, description })
@@ -782,7 +813,7 @@ const SignalML = {
 
     deleteProject: async function(id) {
         try {
-            const res = await fetch(`/api/projects/${id}`, {
+            const res = await fetch(`/api/projects/${encodeURIComponent(id)}`, {
                 method: "DELETE"
             });
             if (res.ok) {
@@ -809,7 +840,7 @@ const SignalML = {
 
     duplicateProject: async function(id) {
         try {
-            const res = await fetch(`/api/projects/${id}/duplicate`, {
+            const res = await fetch(`/api/projects/${encodeURIComponent(id)}/duplicate`, {
                 method: "POST"
             });
             if (res.ok) {

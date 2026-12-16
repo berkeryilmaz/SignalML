@@ -61,7 +61,7 @@ PYTHONPATH=backend uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
 
 ---
 
-## Platform Modules (12 Core Screens)
+## Platform Modules (13 Core Screens)
 
 ### 1. Dashboard (`/dashboard`)
 System health overview, active project telemetry, dataset/model counters, CPU/GPU runtime status, and recent training run summaries.
@@ -118,10 +118,14 @@ Visual Keras Functional API architecture studio:
 - **Metrics**: Silhouette Score, Davies-Bouldin Index, Calinski-Harabasz Index, cluster confidence, assignment entropy, and per-cluster waveform mean/std envelopes.
 - **Interactive 3D PCA Canvas**: Hardware-accelerated 3D/2D scatter plot with orbit/zoom controls, outlier highlighting, sample tooltips, and customizable CSV export.
 
-### 11. Model Evaluation (`/model-evaluation`)
+### 11. Pivot & Charts (`/cluster-analysis`)
+- Sample-ID-aligned interactive pivot table and chart explorer across saved clustering runs and hierarchical subclusters.
+- Multi-dimensional row/column grouping, aggregation (`count`, `mean`, `median`, `min`, `max`, `sum`), include/exclude filters, and chart export.
+
+### 12. Model Evaluation (`/model-evaluation`)
 - Confusion matrix, precision/recall/F1 classification report, regression metrics ($R^2$, MSE, MAE), historical run comparison, and batch prediction CSV export (`GET /api/training/predict_csv/{model_id}/{dataset_id}`).
 
-### 12. Exports (`/exports`)
+### 13. Exports (`/exports`)
 Centralized download and model import hub for `.keras` weights, architecture JSON, Python scripts, preprocessed signals, and extracted feature sets.
 
 ---
@@ -136,7 +140,7 @@ See [docs/MCP_SERVER.md](docs/MCP_SERVER.md) for client configuration, environme
 
 ## Testing
 
-The repository includes **98 Pytest unit/integration tests** and **18 Node.js visual editor tests**:
+The repository includes **240+ Pytest unit/integration tests across 26+ test suites and Node.js visual editor tests**:
 
 ```bash
 # Run full Python backend test suite
@@ -144,6 +148,9 @@ PYTHONPATH=backend pytest backend/tests -v
 
 # Run NN Builder graph flow & snapping tests
 node backend/tests/test_nn_flow_and_snap.js
+
+# Run NN Builder MCP connection tests
+node backend/tests/test_nn_mcp_connections.js
 ```
 
 ### Test Modules (`backend/tests/`)
@@ -164,11 +171,12 @@ node backend/tests/test_nn_flow_and_snap.js
 SignalML/
 ├── backend/
 │   ├── app/
-│   │   ├── api/              # FastAPI REST routers (data, signals, models, training, features, clustering, workflow, projects, exports)
+│   │   ├── api/              # FastAPI REST routers (data, signals, models, training, features, clustering, analysis, workflow, projects, exports)
 │   │   ├── core/             # Config, SQLite database schema, path security, SafeJSONResponse
+│   │   ├── mcp/              # In-process MCP Server (Streamable HTTP + stdio tools, resources, and prompts)
 │   │   ├── schemas/          # Pydantic request/response schemas
-│   │   ├── services/         # DataManager, SignalProcessing, KerasModelBuilder, TrainingService, FeatureExtractor, ClusteringService, WorkflowEngine
-│   │   ├── templates/        # 12 Jinja2 HTML application views
+│   │   ├── services/         # DataManager, SignalProcessing, KerasModelBuilder, TrainingService, FeatureExtractor, ClusteringService, AnalysisService, WorkflowEngine
+│   │   ├── templates/        # 13 Jinja2 HTML application views
 │   │   ├── static/
 │   │   │   ├── css/          # Design system & node editor stylesheets
 │   │   │   ├── js/           # Frontend controllers (nn_editor.js, pca_visualizer.js, workflow_editor.js, etc.)
@@ -179,9 +187,13 @@ SignalML/
 ├── data/                     # Mounted host dataset directory (/data)
 ├── docs/                     # Design system & UI architecture docs
 ├── storage/                  # Persistent SQLite database, datasets, models, features, clusters, and exports
+├── .env.example              # Sample environment configuration
 ├── Dockerfile                # Single-container Python 3.12 image
+├── Dockerfile.gpu            # CUDA GPU-enabled Python 3.12 image
 ├── compose.yaml              # Docker Compose configuration
 ├── compose.gpu.yaml          # NVIDIA GPU override configuration
 ├── run.sh                    # Local startup script
+├── run_mcp.sh                # Local MCP stdio server startup script
+├── start_gpu.bat             # Windows GPU Docker Compose launcher
 └── README.md
 ```

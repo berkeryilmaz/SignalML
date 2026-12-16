@@ -14,9 +14,24 @@ from app.schemas.clustering import (
     MergeClustersRequest,
 )
 from app.core.database import get_db_connection
+from app.core.security import SecurityError
 from app.services.data_manager import DataManager
 
 router = APIRouter(prefix="/api/clustering", tags=["Clustering & PCA"], default_response_class=SafeJSONResponse)
+
+
+def _to_clustering_http_exception(exc: Exception, prefix: str = "") -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ValueError):
+        status = 404 if "not found" in str(exc).lower() else 400
+        return HTTPException(status_code=status, detail=str(exc))
+    if isinstance(exc, SecurityError):
+        return HTTPException(status_code=400, detail=str(exc))
+    msg = f"{prefix}: {exc}" if prefix else str(exc)
+    return HTTPException(status_code=500, detail=msg)
 
 
 DELETED_DATASET_LABEL = "(Deleted Dataset)"
@@ -214,7 +229,7 @@ def run_clustering(payload: ClusteringRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Clustering execution failed: {str(e)}")
+        raise _to_clustering_http_exception(e, "Clustering execution failed")
 
 
 @router.post("/{clustering_id}/subcluster", response_class=SafeJSONResponse)
@@ -280,13 +295,8 @@ def run_subclustering(clustering_id: str, payload: SubClusteringRequest):
         return result
     except HTTPException:
         raise
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Sub-clustering execution failed: {str(e)}")
+        raise _to_clustering_http_exception(e, "Sub-clustering execution failed")
 
 
 @router.get("/{clustering_id}/tree", response_class=SafeJSONResponse)
@@ -296,13 +306,8 @@ def get_clustering_tree(clustering_id: str):
         return ClusteringService.get_clustering_tree(clustering_id)
     except HTTPException:
         raise
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise _to_clustering_http_exception(e)
 
 
 @router.post("/{clustering_id}/merge_subclusters", response_class=SafeJSONResponse)
@@ -342,13 +347,8 @@ def merge_subclusters(clustering_id: str, payload: MergeSubClustersRequest):
         return result
     except HTTPException:
         raise
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Merging sub-clusters failed: {str(e)}")
+        raise _to_clustering_http_exception(e, "Merging sub-clusters failed")
 
 
 @router.post("/{clustering_id}/merge_clusters", response_class=SafeJSONResponse)
@@ -393,13 +393,8 @@ def merge_clusters(clustering_id: str, payload: MergeClustersRequest):
         return result
     except HTTPException:
         raise
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Merging clusters failed: {str(e)}")
+        raise _to_clustering_http_exception(e, "Merging clusters failed")
 
 
 @router.post("/{clustering_id}/reproject", response_class=SafeJSONResponse)
@@ -422,13 +417,8 @@ def reproject_clustering(clustering_id: str, payload: ClusteringReprojectRequest
         )
     except HTTPException:
         raise
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Re-projection failed: {str(e)}")
+        raise _to_clustering_http_exception(e, "Re-projection failed")
 
 
 @router.get("/detail/{clustering_id}", response_class=SafeJSONResponse)
@@ -453,11 +443,8 @@ def get_clustering_detail(clustering_id: str):
         return detail
     except HTTPException:
         raise
-    except (ValueError, FileNotFoundError) as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise _to_clustering_http_exception(e)
 
 
 @router.get("/{clustering_id}/export_csv")
@@ -489,11 +476,8 @@ def export_clustering_csv(
         )
     except HTTPException:
         raise
-    except (ValueError, FileNotFoundError) as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise _to_clustering_http_exception(e)
 
 
 @router.delete("/{clustering_id}", response_class=SafeJSONResponse)
@@ -504,11 +488,8 @@ def delete_clustering(clustering_id: str):
         return {"status": "success", "deleted_id": clustering_id}
     except HTTPException:
         raise
-    except (ValueError, FileNotFoundError) as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise _to_clustering_http_exception(e)
 
 
 @router.get("/list/{project_id}", response_class=SafeJSONResponse)
@@ -619,11 +600,8 @@ def get_cluster_group_waveforms(
         )
     except HTTPException:
         raise
-    except (ValueError, FileNotFoundError) as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise _to_clustering_http_exception(e)
 
 
 @router.post("/group_waveforms/{clustering_id}/query", response_model=Dict[str, Any], response_class=SafeJSONResponse)
@@ -647,11 +625,8 @@ def query_cluster_group_waveforms(clustering_id: str, payload: ClusterWaveformQu
         )
     except HTTPException:
         raise
-    except (ValueError, FileNotFoundError) as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise _to_clustering_http_exception(e)
 
 
 @router.post("/group_waveforms/{clustering_id}/export_csv")
@@ -682,8 +657,5 @@ def export_cluster_group_waveforms_csv(clustering_id: str, payload: ClusterWavef
         )
     except HTTPException:
         raise
-    except (ValueError, FileNotFoundError) as e:
-        status = 404 if "not found" in str(e).lower() else 400
-        raise HTTPException(status_code=status, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise _to_clustering_http_exception(e)

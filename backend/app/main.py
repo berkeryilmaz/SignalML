@@ -1,9 +1,10 @@
+import logging
 import os
 import sys
 from pathlib import Path
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
@@ -11,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import tensorflow as tf
 
 from app.core.responses import SafeJSONResponse, patch_starlette_json_response
-from app.core.config import APP_DIR, STORAGE_DIR, DATA_DIR, HOST, PORT, DEBUG
+from app.core.config import APP_DIR, STORAGE_DIR, DATA_DIR, HOST, PORT, DEBUG, CORS_ALLOW_ORIGINS
 from app.core.database import init_database, ensure_default_project
 from app.api import (
     projects,
@@ -25,6 +26,8 @@ from app.api import (
     workflow,
     exports
 )
+
+logger = logging.getLogger(__name__)
 
 # Apply global defense-in-depth monkey patch to JSONResponse.render
 patch_starlette_json_response()
@@ -41,7 +44,13 @@ if MCP_ENABLED:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initializes SQLite database, ensures default project workspace, and manages MCP lifespan."""
+    """Initializes SQLite database, configures TF GPU memory growth, ensures default project workspace, and manages MCP lifespan."""
+    try:
+        import tensorflow as tf
+        for gpu in tf.config.list_physical_devices("GPU"):
+            tf.config.experimental.set_memory_growth(gpu, True)
+    except Exception as exc:
+        logger.warning("Could not configure TensorFlow GPU memory growth: %s", exc)
     init_database()
     ensure_default_project()
     async with AsyncExitStack() as stack:
@@ -61,8 +70,8 @@ app = FastAPI(
 # CORS configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ALLOW_ORIGINS,
+    allow_credentials=("*" not in CORS_ALLOW_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -87,11 +96,11 @@ async def global_exception_handler(request: Request, exc: Exception):
     Catches all unhandled exceptions and guarantees a JSON response.
     Prevents plain-text 'Internal Server Error' which breaks browser JSON parsers.
     """
-    import traceback
-    traceback.print_exc()
+    logger.exception("Unhandled exception on %s %s", request.method, request.url.path, exc_info=exc)
+    detail = str(exc) if DEBUG else "Internal server error"
     return SafeJSONResponse(
         status_code=500,
-        content={"detail": f"Internal Server Error: {str(exc)}"}
+        content={"detail": detail}
     )
 
 # Mount static files
@@ -219,6 +228,8 @@ def page_exports(request: Request):
 
 @app.get("/styleguide", response_class=HTMLResponse)
 def page_styleguide(request: Request):
+    if not DEBUG:
+        raise HTTPException(status_code=404, detail="Not found")
     return templates.TemplateResponse(request=request, name="_styleguide.html", context={"active_page": "styleguide"})
 
 

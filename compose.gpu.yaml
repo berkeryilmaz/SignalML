@@ -4,6 +4,9 @@ services:
       context: .
       dockerfile: Dockerfile.gpu
     image: signalml:gpu
+    env_file:
+      - path: .env
+        required: false
     deploy:
       resources:
         reservations:

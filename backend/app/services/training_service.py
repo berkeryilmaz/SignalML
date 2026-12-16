@@ -1,7 +1,10 @@
 import os
+import gc
+import copy
 import time
 import json
 import uuid
+import logging
 import threading
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Union
@@ -16,7 +19,9 @@ from sklearn.metrics import (
     mean_squared_error,
     mean_absolute_error,
     r2_score,
-    silhouette_score
+    silhouette_score,
+    balanced_accuracy_score,
+    roc_auc_score,
 )
 
 from app.core.config import MODELS_DIR, CHECKPOINTS_DIR, DATASETS_DIR, resolve_storage_path
@@ -34,6 +39,34 @@ from app.services.keras_model_builder import (
     CustomSignalLayer,
 )
 from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
+
+_TF_ACTIVE_COUNT = 0
+_TF_COUNT_LOCK = threading.Lock()
+
+
+def acquire_tf_session() -> None:
+    """Marks a TensorFlow/Keras execution scope as active."""
+    global _TF_ACTIVE_COUNT
+    with _TF_COUNT_LOCK:
+        _TF_ACTIVE_COUNT += 1
+
+
+def release_tf_session_if_idle(decrement: bool = False) -> bool:
+    """
+    Clears the Keras/TensorFlow backend session and triggers GC ONLY when no TF jobs are active.
+    When decrement=True, atomically decrements _TF_ACTIVE_COUNT under _TF_COUNT_LOCK first.
+    """
+    global _TF_ACTIVE_COUNT
+    with _TF_COUNT_LOCK:
+        if decrement:
+            _TF_ACTIVE_COUNT = max(0, _TF_ACTIVE_COUNT - 1)
+        if _TF_ACTIVE_COUNT == 0:
+            keras.backend.clear_session()
+            gc.collect()
+            return True
+    return False
 
 
 def _sanitize_json_floats(obj: Any) -> Any:
@@ -73,6 +106,8 @@ def _build_custom_objects(model_record: Optional[Dict[str, Any]] = None) -> Dict
     if isinstance(nodes, dict):
         nodes = list(nodes.values())
 
+    from app.core.security import safe_exec_custom_layer
+
     for node in nodes:
         if not isinstance(node, dict):
             continue
@@ -89,8 +124,9 @@ def _build_custom_objects(model_record: Optional[Dict[str, Any]] = None) -> Dict
             "np": np,
         }
         try:
-            exec(code, scope)
-        except Exception:
+            safe_exec_custom_layer(code, scope)
+        except Exception as exc:
+            logger.warning("Skipping invalid or unsafe custom layer code for model %s: %s", model_record.get("id"), exc)
             continue
         for name, obj in scope.items():
             if isinstance(obj, type) and issubclass(obj, keras.layers.Layer):
@@ -98,6 +134,73 @@ def _build_custom_objects(model_record: Optional[Dict[str, Any]] = None) -> Dict
                 custom_objects[obj.__name__] = obj
 
     return custom_objects
+
+
+def _encode_labels_deterministically(raw_labels: Any, record: Optional[Dict[str, Any]] = None) -> Optional[np.ndarray]:
+    """
+    Converts raw label arrays into numeric arrays.
+    Numeric arrays are sanitized via nan_to_num; string/object categorical labels
+    (e.g., datasets registered without schema_config) are deterministically encoded
+    in sorted order (0..K-1) instead of failing with float conversion errors.
+    """
+    if raw_labels is None:
+        return None
+    arr = np.asarray(raw_labels)
+    if arr.size == 0:
+        return arr.astype(np.float32)
+    if np.issubdtype(arr.dtype, np.bool_):
+        return arr.astype(np.int32)
+    if np.issubdtype(arr.dtype, np.number):
+        return np.nan_to_num(arr, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+
+    flat = arr.reshape(-1)
+    if arr.dtype == object and not any(isinstance(v, (str, bytes, np.bytes_)) for v in flat if v is not None):
+        num_vals: List[float] = []
+        all_num = True
+        for v in flat:
+            if v is None:
+                num_vals.append(0.0)
+            else:
+                try:
+                    fv = float(v)
+                    num_vals.append(fv if np.isfinite(fv) else 0.0)
+                except (TypeError, ValueError):
+                    all_num = False
+                    break
+        if all_num:
+            return np.asarray(num_vals, dtype=np.float32).reshape(arr.shape)
+
+    str_vals: List[str] = []
+    for v in flat:
+        if isinstance(v, (bytes, np.bytes_)):
+            s = v.decode("utf-8", errors="ignore").strip()
+        elif v is None:
+            s = ""
+        elif isinstance(v, (float, np.floating)) and not np.isfinite(float(v)):
+            s = ""
+        else:
+            s = str(v).strip()
+        str_vals.append(s)
+
+    known_classes: Optional[List[str]] = None
+    if isinstance(record, dict):
+        meta = record.get("metadata")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except Exception:
+                meta = {}
+        if isinstance(meta, dict):
+            ps = meta.get("pipeline_state") or {}
+            if isinstance(ps, dict) and isinstance(ps.get("classes"), list) and ps["classes"]:
+                known_classes = [str(c).strip() for c in ps["classes"]]
+
+    if known_classes and all(s in known_classes for s in str_vals):
+        c_map = {c: i for i, c in enumerate(known_classes)}
+    else:
+        unique_sorted = sorted(set(str_vals))
+        c_map = {c: i for i, c in enumerate(unique_sorted)}
+    return np.asarray([c_map[s] for s in str_vals], dtype=np.int32).reshape(arr.shape)
 
 
 def _loss_to_str(loss_obj: Any) -> str:
@@ -171,7 +274,8 @@ class TrainingJob:
         self.model_id = model_id
         self.dataset_id = dataset_id
         self.config = config
-        
+
+        self._lock = threading.Lock()
         self.status = "pending"  # pending, running, completed, stopped, failed
         self.current_epoch = 0
         self.total_epochs = config.get("epochs", 20)
@@ -181,28 +285,40 @@ class TrainingJob:
         self.history: Dict[str, List[Optional[float]]] = {}
         self.evaluation: Optional[Dict[str, Any]] = None
         self.error_message: Optional[str] = None
-        
+
         self.start_time: float = 0.0
         self.elapsed_seconds: float = 0.0
+        self.finished_at: float = 0.0
         self.cancel_requested = threading.Event()
         self.thread: Optional[threading.Thread] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        with self._lock:
+            status = self.status
+            current_epoch = self.current_epoch
+            total_epochs = self.total_epochs
+            current_batch = self.current_batch
+            total_batches = self.total_batches
+            live_loss = self.live_loss
+            history_snap = {k: list(v) for k, v in self.history.items()}
+            eval_snap = copy.deepcopy(self.evaluation)
+            error_msg = self.error_message
+            elapsed = round(self.elapsed_seconds, 2)
         return {
             "job_id": self.job_id,
             "project_id": self.project_id,
             "model_id": self.model_id,
             "dataset_id": self.dataset_id,
-            "status": self.status,
-            "current_epoch": self.current_epoch,
-            "total_epochs": self.total_epochs,
-            "current_batch": self.current_batch,
-            "total_batches": self.total_batches,
-            "live_loss": _sanitize_json_floats(self.live_loss),
-            "history": _sanitize_json_floats(self.history),
-            "evaluation": _sanitize_json_floats(self.evaluation),
-            "error": self.error_message,
-            "elapsed_seconds": round(self.elapsed_seconds, 2)
+            "status": status,
+            "current_epoch": current_epoch,
+            "total_epochs": total_epochs,
+            "current_batch": current_batch,
+            "total_batches": total_batches,
+            "live_loss": _sanitize_json_floats(live_loss),
+            "history": _sanitize_json_floats(history_snap),
+            "evaluation": _sanitize_json_floats(eval_snap),
+            "error": error_msg,
+            "elapsed_seconds": elapsed,
         }
 
 
@@ -225,6 +341,9 @@ class CancelCallback(keras.callbacks.Callback):
         y_train_var: Optional[float] = None,
         y_val_var: Optional[float] = None,
         is_regression_task: bool = False,
+        is_idec: bool = False,
+        initial_epoch_applied: bool = False,
+        best_checkpoint_path: Optional[Path] = None,
     ):
         super().__init__()
         self.job = job
@@ -232,44 +351,64 @@ class CancelCallback(keras.callbacks.Callback):
         self.y_train_var = y_train_var
         self.y_val_var = y_val_var
         self.is_regression_task = is_regression_task
+        self.is_idec = is_idec
+        self.initial_epoch_applied = initial_epoch_applied
+        self.best_checkpoint_path = Path(best_checkpoint_path) if best_checkpoint_path is not None else None
+        self.best_val_loss: float = float("inf")
+        self.completed_epochs: int = 0
+        self.cancelled_mid_epoch: bool = False
 
     def on_epoch_begin(self, epoch, logs=None):
-        self.job.current_batch = 0
+        self.cancelled_mid_epoch = False
         steps = self.params.get("steps") if isinstance(self.params, dict) else None
-        if steps is not None:
-            self.job.total_batches = int(steps)
+        with self.job._lock:
+            self.job.current_batch = 0
+            if steps is not None:
+                self.job.total_batches = int(steps)
 
     def on_train_batch_end(self, batch, logs=None):
         logs = logs or {}
-        self.job.current_batch = int(batch) + 1
         steps = self.params.get("steps") if isinstance(self.params, dict) else None
-        if steps is not None:
-            self.job.total_batches = int(steps)
-
         loss_val = logs.get("loss")
+        loss_rounded: Optional[float] = None
         if loss_val is not None:
             try:
                 loss_f = float(loss_val)
                 if np.isfinite(loss_f):
-                    self.job.live_loss = round(loss_f, 6)
+                    loss_rounded = round(loss_f, 6)
             except (TypeError, ValueError):
                 pass
 
-        self.job.elapsed_seconds = time.time() - self.job.start_time
-        if self.job.cancel_requested.is_set():
+        cancelled = self.job.cancel_requested.is_set()
+        with self.job._lock:
+            self.job.current_batch = int(batch) + 1
+            if steps is not None:
+                self.job.total_batches = int(steps)
+            if loss_rounded is not None:
+                self.job.live_loss = loss_rounded
+            self.job.elapsed_seconds = time.time() - self.job.start_time
+            if cancelled:
+                self.job.status = "stopped"
+        if cancelled:
+            self.cancelled_mid_epoch = True
             self.model.stop_training = True
-            self.job.status = "stopped"
 
     def on_epoch_end(self, epoch, logs=None):
         logs = logs or {}
-        actual_epoch = epoch + self.epoch_offset + 1
-        self.job.current_epoch = actual_epoch
-        self.job.elapsed_seconds = time.time() - self.job.start_time
-        
+        if self.cancelled_mid_epoch:
+            self.model.stop_training = True
+            with self.job._lock:
+                self.job.status = "stopped"
+                self.job.elapsed_seconds = time.time() - self.job.start_time
+            return
+
+        actual_epoch = (epoch + 1) if self.initial_epoch_applied else (epoch + self.epoch_offset + 1)
+
         # In reconstruction / regression models where native classification accuracy doesn't exist,
         # compute Explained Variance (R^2 reconstruction accuracy) bounded between 0.0 and 1.0 (0% - 100%)
         # so the accuracy curve reflects true reconstruction fidelity instead of an error metric.
-        if self.is_regression_task or ("accuracy" not in logs and "acc" not in logs):
+        # For IDEC models, accuracy reflects cluster confidence logged by the IDEC loop, NOT R^2 of total loss.
+        if not self.is_idec and (self.is_regression_task or ("accuracy" not in logs and "acc" not in logs)):
             train_acc = _compute_r2_accuracy(logs.get("loss"), self.y_train_var)
             if train_acc is not None:
                 logs["accuracy"] = train_acc
@@ -279,33 +418,74 @@ class CancelCallback(keras.callbacks.Callback):
                 logs["val_accuracy"] = val_acc
 
         has_diverged = False
+        parsed_entries: List[tuple] = []
         for k, v in logs.items():
-            if k not in self.job.history:
-                self.job.history[k] = []
             if v is not None and np.isfinite(v):
                 val = float(round(v, 6))
             else:
                 val = None
                 has_diverged = True
-            self.job.history[k].append(val)
+            parsed_entries.append((k, val))
+
+        with self.job._lock:
+            self.job.current_epoch = actual_epoch
+            self.job.elapsed_seconds = time.time() - self.job.start_time
+            for k, val in parsed_entries:
+                if k not in self.job.history:
+                    self.job.history[k] = []
+                self.job.history[k].append(val)
+            if has_diverged:
+                self.job.status = "failed"
+                self.job.error_message = (
+                    f"Eğitim {actual_epoch}. epokta durduruldu: Kayıp (loss) değeri 'NaN' oldu (divergence). "
+                    "Lütfen öğrenme oranını (learning rate) düşürün veya veri kümesini kontrol edin."
+                )
 
         if has_diverged:
             self.model.stop_training = True
-            self.job.status = "failed"
-            self.job.error_message = (
-                f"Eğitim {actual_epoch}. epokta durduruldu: Kayıp (loss) değeri 'NaN' oldu (divergence). "
-                "Lütfen öğrenme oranını (learning rate) düşürün veya veri kümesini kontrol edin."
-            )
             return
+
+        self.completed_epochs += 1
+
+        val_loss_raw = logs.get("val_loss")
+        if self.best_checkpoint_path is not None and val_loss_raw is not None:
+            try:
+                val_loss_f = float(val_loss_raw)
+                if np.isfinite(val_loss_f) and val_loss_f < self.best_val_loss:
+                    self.best_val_loss = val_loss_f
+                    from app.core.security import atomic_write_keras_model
+                    atomic_write_keras_model(self.model, self.best_checkpoint_path)
+            except Exception:
+                logger.exception("Failed to write best validation checkpoint for job %s", self.job.job_id)
 
         if self.job.cancel_requested.is_set():
             self.model.stop_training = True
-            self.job.status = "stopped"
+            with self.job._lock:
+                self.job.status = "stopped"
 
 
 class TrainingService:
     _active_jobs: Dict[str, TrainingJob] = {}
     _lock = threading.Lock()
+    _MAX_FINISHED_JOBS = 50
+    _build_custom_objects = staticmethod(_build_custom_objects)
+
+    @classmethod
+    def _prune_finished_jobs_locked(cls) -> None:
+        """Prunes finished jobs when _active_jobs exceeds 50, keeping all active and the 50 newest finished."""
+        if len(cls._active_jobs) <= cls._MAX_FINISHED_JOBS:
+            return
+        finished = [
+            (idx, jid, j)
+            for idx, (jid, j) in enumerate(cls._active_jobs.items())
+            if j.status not in ("running", "pending")
+        ]
+        if len(finished) <= cls._MAX_FINISHED_JOBS:
+            return
+        finished.sort(key=lambda item: (item[2].finished_at, item[0]))
+        to_remove = len(finished) - cls._MAX_FINISHED_JOBS
+        for _, jid, _ in finished[:to_remove]:
+            cls._active_jobs.pop(jid, None)
 
     @classmethod
     def get_job(cls, job_id: str) -> Optional[TrainingJob]:
@@ -316,10 +496,30 @@ class TrainingService:
     def cancel_job(cls, job_id: str) -> bool:
         with cls._lock:
             job = cls._active_jobs.get(job_id)
-            if job and job.status == "running":
-                job.cancel_requested.set()
-                return True
+            if not job:
+                return False
+            with job._lock:
+                if job.status in ("running", "pending"):
+                    job.cancel_requested.set()
+                    if job.status == "pending":
+                        job.status = "stopped"
+                    return True
         return False
+
+    @classmethod
+    def cancel_jobs_for_model(cls, model_id: str) -> int:
+        """Signals cancellation for all pending or running jobs targeting model_id."""
+        cancelled = 0
+        with cls._lock:
+            for job in cls._active_jobs.values():
+                if job.model_id == model_id:
+                    with job._lock:
+                        if job.status in ("running", "pending"):
+                            job.cancel_requested.set()
+                            if job.status == "pending":
+                                job.status = "stopped"
+                            cancelled += 1
+        return cancelled
 
     @classmethod
     def start_training(
@@ -334,6 +534,7 @@ class TrainingService:
 
         with cls._lock:
             cls._active_jobs[job_id] = job
+            cls._prune_finished_jobs_locked()
 
         # Record in DB and update active_dataset_id on the project
         now = datetime.now(timezone.utc).isoformat()
@@ -440,7 +641,7 @@ class TrainingService:
 
             with np.load(str(f_path), allow_pickle=False) as npz:
                 raw_labels = npz["labels"] if "labels" in npz else (npz["y"] if "y" in npz else None)
-                cleaned_labels = np.nan_to_num(np.array(raw_labels), copy=False, nan=0.0, posinf=0.0, neginf=0.0) if raw_labels is not None else None
+                cleaned_labels = _encode_labels_deterministically(raw_labels, rec)
                 entry = {
                     "record": rec,
                     "file_path": str(f_path),
@@ -738,10 +939,38 @@ class TrainingService:
 
     @classmethod
     def _run_training_worker(cls, job: TrainingJob):
-        job.status = "running"
-        job.start_time = time.time()
+        model = None
+        encoder = None
+        ae_model = None
+        tf_acquired = False
+
+        with job._lock:
+            if job.cancel_requested.is_set() or job.status == "stopped":
+                job.status = "stopped"
+                job.start_time = job.start_time or time.time()
+                cancelled_before_start = True
+            else:
+                job.status = "running"
+                job.start_time = time.time()
+                cancelled_before_start = False
 
         try:
+            if cancelled_before_start:
+                return
+
+            try:
+                with get_db_connection() as conn:
+                    conn.execute(
+                        "UPDATE training_runs SET status = ? WHERE id = ?",
+                        ("running", job.job_id),
+                    )
+                    conn.commit()
+            except Exception:
+                logger.exception("Failed to persist running status for training job %s", job.job_id)
+
+            acquire_tf_session()
+            tf_acquired = True
+
             # Apply deterministic PRNG seeds across Python, NumPy, TensorFlow, and Keras
             seed = apply_random_seed(job.config.get("seed", 42))
 
@@ -776,14 +1005,16 @@ class TrainingService:
                         try:
                             prev_hist = json.loads(prev_run["history_json"])
                             if isinstance(prev_hist, dict):
-                                for k, v in prev_hist.items():
-                                    if isinstance(v, list):
-                                        job.history[k] = list(v)
-                                if "loss" in job.history:
-                                    epoch_offset = len(job.history["loss"])
+                                with job._lock:
+                                    for k, v in prev_hist.items():
+                                        if isinstance(v, list):
+                                            job.history[k] = list(v)
+                                    if "loss" in job.history:
+                                        epoch_offset = len(job.history["loss"])
                         except Exception:
                             pass
-                job.total_epochs = int(job.config.get("epochs", 20)) + epoch_offset
+                with job._lock:
+                    job.total_epochs = int(job.config.get("epochs", 20)) + epoch_offset
             else:
                 # Weight sanity check: if fresh training and loaded model has NaN weights, rebuild from graph
                 has_corrupt_weights = any(
@@ -804,6 +1035,11 @@ class TrainingService:
 
             # Prepare dataset inputs (supports single and multi-input)
             X, y, dataset_record = cls.prepare_model_inputs(model, job.dataset_id, model_record=model_record)
+
+            if job.cancel_requested.is_set():
+                with job._lock:
+                    job.status = "stopped"
+                return
 
             # Determine task type and targets
             task_type = model_record.get("task_type", "classification")
@@ -856,9 +1092,11 @@ class TrainingService:
                     with get_db_connection() as conn:
                         conn.execute("UPDATE models SET task_type = ? WHERE id = ?", ("idec_clustering", job.model_id))
                         conn.commit()
-                    model.save(str(weights_path))
+                    from app.core.security import get_model_file_lock, atomic_write_keras_model
+                    with get_model_file_lock(job.model_id):
+                        atomic_write_keras_model(model, Path(weights_path))
                 except Exception:
-                    pass
+                    logger.exception("Failed to persist IDEC model conversion for model %s", job.model_id)
 
             is_idec = False
             if clustering_layer is not None or idec_mode or task_type == "idec_clustering":
@@ -887,7 +1125,15 @@ class TrainingService:
             opt_name = job.config.get("optimizer", "adam")
             lr = float(job.config.get("learning_rate", 0.001))
 
-            callbacks = [CancelCallback(job, epoch_offset=epoch_offset)]
+            best_checkpoint_path = CHECKPOINTS_DIR / job.project_id / f"{job.job_id}_best.keras"
+            cancel_cb = CancelCallback(
+                job,
+                epoch_offset=epoch_offset,
+                is_idec=is_idec,
+                initial_epoch_applied=is_idec,
+                best_checkpoint_path=best_checkpoint_path,
+            )
+            callbacks = [cancel_cb]
 
             if is_idec:
                 recon_out_idx = 1 - clustering_out_idx
@@ -1050,21 +1296,24 @@ class TrainingService:
                     cl_conf_train = float(np.mean(np.max(q_train, axis=1)))
                     cl_conf_val = float(np.mean(np.max(q_val, axis=1))) if q_val is not None else None
 
-                    if "accuracy" not in job.history or len(job.history["accuracy"]) < job.current_epoch:
+                    with job._lock:
+                        cur_ep = job.current_epoch
                         if "accuracy" not in job.history:
                             job.history["accuracy"] = []
-                        job.history["accuracy"].append(round(cl_conf_train, 4))
-                    if val_data is not None and ("val_accuracy" not in job.history or len(job.history["val_accuracy"]) < job.current_epoch):
-                        if "val_accuracy" not in job.history:
-                            job.history["val_accuracy"] = []
-                        job.history["val_accuracy"].append(round(cl_conf_val, 4) if cl_conf_val is not None else None)
+                        while len(job.history["accuracy"]) < cur_ep:
+                            job.history["accuracy"].append(round(cl_conf_train, 4))
+                        if val_data is not None:
+                            if "val_accuracy" not in job.history:
+                                job.history["val_accuracy"] = []
+                            while len(job.history["val_accuracy"]) < cur_ep:
+                                job.history["val_accuracy"].append(round(cl_conf_val, 4) if cl_conf_val is not None else None)
 
-                    # Early stopping check
-                    current_loss = None
-                    if val_data is not None and "val_loss" in job.history and job.history["val_loss"]:
-                        current_loss = job.history["val_loss"][-1]
-                    elif "loss" in job.history and job.history["loss"]:
-                        current_loss = job.history["loss"][-1]
+                        # Early stopping check
+                        current_loss = None
+                        if val_data is not None and "val_loss" in job.history and job.history["val_loss"]:
+                            current_loss = job.history["val_loss"][-1]
+                        elif "loss" in job.history and job.history["loss"]:
+                            current_loss = job.history["loss"][-1]
 
                     if early_stopping and current_loss is not None and np.isfinite(current_loss):
                         if current_loss < best_monitor_loss - 1e-4:
@@ -1122,7 +1371,8 @@ class TrainingService:
                 }
                 if sil_score is not None:
                     evaluation_results["silhouette_score"] = round(sil_score, 4)
-                job.evaluation = evaluation_results
+                with job._lock:
+                    job.evaluation = evaluation_results
 
             else:
                 # Standard Classification / Regression / Reconstruction Pipeline (supports single or multi-input X)
@@ -1305,32 +1555,54 @@ class TrainingService:
                     evaluation_results = {"info": f"Multi-output evaluation completed: {str(e)}"}
                 evaluation_results["evaluated_on"] = split_info["evaluated_on"]
                 evaluation_results["split_info"] = split_info
-                job.evaluation = evaluation_results
+                with job._lock:
+                    job.evaluation = evaluation_results
 
-            # Save updated trained model weights as long as weights are finite
-            # Save weights even when cancelled early (job.cancel_requested.is_set())
+            # Save updated trained model weights as long as weights are finite and
+            # job was not cancelled before completing at least 1 epoch.
             has_nan_weights = any(
                 np.isnan(w).any() or np.isinf(w).any()
                 for layer in model.layers
                 for w in layer.get_weights()
             )
-            if not has_nan_weights:
+            cancelled_before_epoch = job.cancel_requested.is_set() and cancel_cb.completed_epochs < 1
+            if not has_nan_weights and not cancelled_before_epoch:
+                from app.core.security import get_model_file_lock, atomic_write_keras_model
                 dest_model_path = Path(weights_path)
-                model.save(str(dest_model_path))
+                with get_model_file_lock(job.model_id):
+                    atomic_write_keras_model(model, dest_model_path)
+                try:
+                    from app.services.workflow_model_ops import invalidate_model_cache
+                    invalidate_model_cache(dest_model_path)
+                except Exception:
+                    pass
 
-            if job.cancel_requested.is_set():
-                job.status = "stopped"
-            elif job.status != "failed":
-                job.status = "completed"
+            with job._lock:
+                if job.cancel_requested.is_set():
+                    job.status = "stopped"
+                elif job.status != "failed":
+                    job.status = "completed"
 
         except Exception as e:
-            job.status = "failed"
-            job.error_message = str(e)
+            logger.exception("Training worker failed for job %s", job.job_id)
+            with job._lock:
+                job.status = "failed"
+                job.error_message = str(e)
 
         finally:
-            job.elapsed_seconds = time.time() - job.start_time
+            now_ts = time.time()
+            with job._lock:
+                job.elapsed_seconds = now_ts - job.start_time if job.start_time else 0.0
+                job.finished_at = now_ts
+                final_status = job.status
+                final_history = copy.deepcopy(job.history)
+                final_eval = copy.deepcopy(job.evaluation or {})
+                final_error = job.error_message
+
+            with cls._lock:
+                cls._prune_finished_jobs_locked()
+
             now = datetime.now(timezone.utc).isoformat()
-            
             # Update SQLite database
             try:
                 with get_db_connection() as conn:
@@ -1342,17 +1614,23 @@ class TrainingService:
                         WHERE id = ?
                         """,
                         (
-                            job.status,
-                            json.dumps(_sanitize_json_floats(job.history)),
-                            json.dumps(_sanitize_json_floats(job.evaluation or {})),
-                            job.error_message,
+                            final_status,
+                            json.dumps(_sanitize_json_floats(final_history)),
+                            json.dumps(_sanitize_json_floats(final_eval)),
+                            final_error,
                             now,
                             job.job_id
                         )
                     )
                     conn.commit()
             except Exception:
-                pass
+                logger.exception("Failed to update training_runs record for job %s", job.job_id)
+
+            model = None
+            encoder = None
+            ae_model = None
+            if tf_acquired:
+                release_tf_session_if_idle(decrement=True)
 
     @staticmethod
     def _compute_evaluation_metrics(
@@ -1391,6 +1669,33 @@ class TrainingService:
                     true_classes, pred_classes, labels=unique_classes, output_dict=True, zero_division=0
                 )
                 eval_metrics["accuracy"] = float(round(np.mean(true_classes == pred_classes), 4))
+                try:
+                    if len(true_classes) > 0:
+                        eval_metrics["balanced_accuracy"] = float(round(balanced_accuracy_score(true_classes, pred_classes), 4))
+                except Exception:
+                    pass
+                try:
+                    present_classes = np.unique(true_classes)
+                    if len(present_classes) >= 2:
+                        if y_pred.ndim == 1 or (y_pred.ndim == 2 and y_pred.shape[1] == 1):
+                            if len(present_classes) == 2:
+                                auc_val = float(roc_auc_score(true_classes, y_pred.reshape(-1)))
+                                if np.isfinite(auc_val):
+                                    eval_metrics["roc_auc"] = round(auc_val, 4)
+                        elif y_pred.ndim == 2 and y_pred.shape[1] >= 2:
+                            if np.all(y_pred >= -1e-6) and np.all(y_pred <= 1.0 + 1e-3):
+                                if np.all((present_classes >= 0) & (present_classes < y_pred.shape[1])):
+                                    probs = np.clip(y_pred[:, present_classes], 0.0, None)
+                                    row_sums = probs.sum(axis=1, keepdims=True)
+                                    probs = np.where(row_sums > 0, probs / np.maximum(row_sums, 1e-12), 1.0 / len(present_classes))
+                                    if len(present_classes) == 2:
+                                        auc_val = float(roc_auc_score((true_classes == present_classes[1]).astype(int), probs[:, 1]))
+                                    else:
+                                        auc_val = float(roc_auc_score(true_classes, probs, multi_class="ovr", average="macro", labels=present_classes))
+                                    if np.isfinite(auc_val):
+                                        eval_metrics["roc_auc"] = round(auc_val, 4)
+                except Exception:
+                    pass
             except Exception as e:
                 eval_metrics["error"] = str(e)
         else:

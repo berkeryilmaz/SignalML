@@ -13,6 +13,8 @@ SignalTagger-main/
 # Environment & logs
 .env
 *.log
+server.log
+host_*_screenshot.png
 
 # Runtime storage (keep directory structure with .gitkeep)
 storage/*

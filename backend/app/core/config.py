@@ -7,6 +7,34 @@ APP_DIR = Path(__file__).resolve().parent.parent
 BACKEND_DIR = APP_DIR.parent
 PROJECT_ROOT = BACKEND_DIR.parent
 
+
+def _load_dotenv(env_path: Path) -> None:
+    """Auto-loads KEY=VALUE pairs from a .env file into os.environ without overwriting existing vars."""
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+                if "=" not in line:
+                    continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if not k:
+                continue
+            if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                v = v[1:-1]
+            os.environ.setdefault(k, v)
+    except OSError:
+        pass
+
+
+_load_dotenv(PROJECT_ROOT / ".env")
+
 DATA_DIR = Path(os.getenv("SIGNALML_DATA_DIR", PROJECT_ROOT / "data"))
 STORAGE_DIR = Path(os.getenv("SIGNALML_STORAGE_DIR", PROJECT_ROOT / "storage"))
 
@@ -41,9 +69,23 @@ _raw_max_upload = os.getenv("MAX_UPLOAD_SIZE", "0").strip()
 MAX_UPLOAD_SIZE = int(_raw_max_upload) if _raw_max_upload else 0
 ALLOWED_DATA_EXTENSIONS = {".csv", ".txt", ".tsv", ".json", ".jsonl", ".npy", ".npz", ".bin"}
 ALLOWED_ARCHIVE_EXTENSIONS = {".zip"}
+ALLOW_CUSTOM_LAYER_EXEC = os.getenv("SIGNALML_ALLOW_CUSTOM_LAYER_EXEC", "true").lower() in ("true", "1", "yes")
+
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:8080",
+    "http://127.0.0.1:8080",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
+_raw_cors_origins = os.getenv("SIGNALML_CORS_ORIGINS", "").strip()
+CORS_ALLOW_ORIGINS = (
+    [origin.strip() for origin in _raw_cors_origins.split(",") if origin.strip()]
+    if _raw_cors_origins
+    else list(_DEFAULT_CORS_ORIGINS)
+) or list(_DEFAULT_CORS_ORIGINS)
 
 # Server configuration
-HOST = os.getenv("HOST", "0.0.0.0")
+HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", 8080))
 DEBUG = os.getenv("DEBUG", "false").lower() in ("true", "1", "yes")
 

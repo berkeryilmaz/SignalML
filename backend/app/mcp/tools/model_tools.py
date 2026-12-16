@@ -382,35 +382,49 @@ def register_model_tools(mcp: FastMCP) -> None:
         graph: Optional[Dict[str, Any]] = None,
         model_name: str = "SignalML_Model",
         task_type: str = "classification",
+        val_split: Optional[float] = None,
+        test_split: Optional[float] = None,
+        seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Generates standalone runnable Keras Functional API Python code from a saved model or graph."""
 
         def _do_export() -> Dict[str, Any]:
             if model_id:
+                resp = api_models.export_model_python(
+                    model_id,
+                    val_split=val_split,
+                    test_split=test_split,
+                    seed=seed,
+                )
+                body = getattr(resp, "body", b"")
+                code = body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else str(body)
                 with get_db_connection() as conn:
-                    row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
-                if not row:
-                    raise ValueError(f"Model not found: {model_id}")
-                model_record = dict(row)
-                resolved_graph = json.loads(model_record.get("graph_json") or "{}")
-                resolved_name = model_record.get("name") or model_name
-                resolved_task_type = model_record.get("task_type") or task_type
-            else:
-                if graph is None:
-                    raise ValueError("Either model_id or graph must be provided.")
-                resolved_graph = graph
-                resolved_name = model_name
-                resolved_task_type = task_type
+                    row = conn.execute("SELECT name FROM models WHERE id = ?", (model_id,)).fetchone()
+                resolved_name = (row["name"] if row and row["name"] else None) or model_name
+                return {
+                    "code": code,
+                    "model_id": model_id,
+                    "model_name": resolved_name,
+                }
 
+            if graph is None:
+                raise ValueError("Either model_id or graph must be provided.")
+
+            eff_val = float(val_split) if val_split is not None else 0.2
+            eff_test = float(test_split) if test_split is not None else 0.0
+            eff_seed = int(seed) if seed is not None else 42
             code = KerasModelBuilder.generate_functional_python_code(
-                graph_data=resolved_graph,
-                model_name=resolved_name,
-                task_type=resolved_task_type,
+                graph_data=graph,
+                model_name=model_name,
+                task_type=task_type,
+                val_split=eff_val,
+                test_split=eff_test,
+                seed=eff_seed,
             )
             return {
                 "code": code,
-                "model_id": model_id,
-                "model_name": resolved_name,
+                "model_id": None,
+                "model_name": model_name,
             }
 
         return await run_sync(_do_export)
@@ -475,6 +489,7 @@ def register_model_tools(mcp: FastMCP) -> None:
         epochs: int = 0,
         max_samples_preview: int = 50,
         include_pca_points: bool = False,
+        include_cluster_waveforms: bool = False,
     ) -> Dict[str, Any]:
         """Computes IDEC soft cluster probabilities, clustering metrics, and cluster waveform summaries."""
         if is_read_only_mode() and epochs > 0:
@@ -500,6 +515,14 @@ def register_model_tools(mcp: FastMCP) -> None:
             result["pca_points_omitted"] = True
         else:
             result["pca_points_omitted"] = False
+
+        if not include_cluster_waveforms:
+            for stat in result.get("cluster_stats") or []:
+                if isinstance(stat, dict) and "waveforms" in stat:
+                    stat["waveforms"] = []
+            result["cluster_waveforms_omitted"] = True
+        else:
+            result["cluster_waveforms_omitted"] = False
 
         return result
 
@@ -552,5 +575,10 @@ def register_model_tools(mcp: FastMCP) -> None:
     register_tool(mcp, create_custom_layer, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, update_custom_layer, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, delete_custom_layer, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)
-    register_tool(mcp, get_idec_probabilities, annotations=UPDATE_ANNOTATIONS, mutating=False)
+    register_tool(
+        mcp,
+        get_idec_probabilities,
+        annotations=READ_ONLY_ANNOTATIONS if is_read_only_mode() else UPDATE_ANNOTATIONS,
+        mutating=False,
+    )
     register_tool(mcp, export_idec_probabilities_csv, annotations=CREATE_ANNOTATIONS, mutating=True)

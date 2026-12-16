@@ -37,6 +37,7 @@
     <script src="/static/vendor/highcharts.js"></script>
     <script src="/static/vendor/papaparse.min.js"></script>
     <script src="/static/js/app.js"></script>
+    <script src="/static/js/column_filter.js"></script>
     <script src="/static/js/chart_export.js"></script>
     {% block head %}{% endblock %}
 </head>
@@ -90,7 +91,7 @@
                     </a>
                     <a href="/signal-tagger" role="menuitem" class="nav-item {% if active_page == 'signal_tagger' %}active{% endif %}">
                         {{ icon('audio-waveform') }}
-                        <span>Signal Tagger</span>
+                        <span>Waveform Inspector</span>
                     </a>
                     <a href="/signal-processing" role="menuitem" class="nav-item {% if active_page in ['signal_processing', 'preprocessing'] %}active{% endif %}">
                         {{ icon('sliders-horizontal') }}
@@ -204,19 +205,9 @@
 
     <script>
         (function () {
-            var switcherBtn = document.getElementById("project-switcher-btn");
             var modal = document.getElementById("project-modal");
             var createBtn = document.getElementById("create-project-btn");
             var nameInput = document.getElementById("new-project-name");
-
-            if (switcherBtn) {
-                switcherBtn.addEventListener("click", function () {
-                    if (window.SignalML && typeof window.SignalML.renderProjectModalList === "function") {
-                        window.SignalML.renderProjectModalList();
-                    }
-                    if (modal) modal.style.display = "flex";
-                });
-            }
 
             if (createBtn) {
                 createBtn.addEventListener("click", function () {

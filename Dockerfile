@@ -18,12 +18,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY backend/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application source code and test suite
+# Copy application source code
 COPY backend/app /app/app
-COPY backend/tests /app/tests
 
-# Ensure directories for storage and host data exist
-RUN mkdir -p /app/storage /data
+# Create non-root user and ensure directories for storage and host data exist
+RUN useradd -m -u 1000 signalml \
+    && mkdir -p /app/storage /data \
+    && chown -R signalml:signalml /app
 
 # Define persistent volumes
 VOLUME ["/app/storage", "/data"]
@@ -41,5 +42,6 @@ ENV SIGNALML_DATA_DIR=/data
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -f http://localhost:8080/health || exit 1
 
-# Start Uvicorn serving FastAPI backend and frontend
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080", "--reload", "--reload-dir", "/app/app"]
+# Start Uvicorn serving FastAPI backend and frontend as non-root user
+USER signalml
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]

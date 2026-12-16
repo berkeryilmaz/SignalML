@@ -194,6 +194,19 @@ class PCAVisualizer {
         };
     }
 
+    escapeHtml(val) {
+        if (typeof SignalML !== "undefined" && typeof SignalML.escapeHtml === "function") {
+            return SignalML.escapeHtml(val);
+        }
+        if (val === null || val === undefined) return "";
+        return String(val)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
     getClusterColor(clusterId) {
         const p = typeof SignalML !== "undefined" ? SignalML.getThemePalette() : null;
         if (clusterId === -1) {
@@ -292,19 +305,21 @@ class PCAVisualizer {
             },
             tooltip: {
                 formatter: function() {
-                    const idLabel = this.point.input_id ? `ID: ${this.point.input_id} (#${this.point.sample_id})` : `Sample #${this.point.sample_id}`;
+                    const idLabel = this.point.input_id
+                        ? `ID: ${self.escapeHtml(this.point.input_id)} (#${self.escapeHtml(this.point.sample_id)})`
+                        : `Sample #${self.escapeHtml(this.point.sample_id)}`;
                     let s = `<b>${idLabel}</b><br/>`;
                     const clusterVal = this.point.cluster !== undefined ? this.point.cluster : this.series.userOptions.clusterId;
                     if (clusterVal !== undefined) {
                         const cLabel = this.point.cluster_path
-                            ? `Cluster ${this.point.cluster_path}`
-                            : self.getClusterDisplayName(clusterVal, "short");
+                            ? `Cluster ${self.escapeHtml(this.point.cluster_path)}`
+                            : self.escapeHtml(self.getClusterDisplayName(clusterVal, "short"));
                         s += `${cLabel}<br/>`;
                     }
                     if (this.point.parent_cluster !== undefined && this.point.parent_cluster !== null && this.point.parent_cluster !== "") {
-                        s += `Parent: Cluster ${this.point.parent_cluster}<br/>`;
+                        s += `Parent: Cluster ${self.escapeHtml(this.point.parent_cluster)}<br/>`;
                     }
-                    s += `${axisLabels.short2d[0]}: ${this.x.toFixed(3)}, ${axisLabels.short2d[1]}: ${this.y.toFixed(3)}<br/>`;
+                    s += `${self.escapeHtml(axisLabels.short2d[0])}: ${this.x.toFixed(3)}, ${self.escapeHtml(axisLabels.short2d[1])}: ${this.y.toFixed(3)}<br/>`;
                     s += `<span style="color: var(--accent); font-size: 10px;">Click point to view group waveforms</span>`;
                     return s;
                 }
@@ -762,20 +777,22 @@ class PCAVisualizer {
             tooltip.style.display = "block";
             tooltip.style.left = `${Math.min(mx + 14, (this._cssWidth || 600) - 180)}px`;
             tooltip.style.top = `${Math.max(10, my + 10)}px`;
-            const idLabel = hit.pt.input_id ? `ID: ${hit.pt.input_id} (#${hit.pt.sample_id})` : `Sample #${hit.pt.sample_id}`;
+            const idLabel = hit.pt.input_id
+                ? `ID: ${this.escapeHtml(hit.pt.input_id)} (#${this.escapeHtml(hit.pt.sample_id)})`
+                : `Sample #${this.escapeHtml(hit.pt.sample_id)}`;
             const coords = this.get3DPointCoords(hit.pt);
             const axisLabels = this.getAxisLabels();
             const clusterLine = hit.pt.cluster_path
-                ? `Cluster ${hit.pt.cluster_path}`
-                : this.getClusterDisplayName(hit.pt.cluster, "short");
+                ? `Cluster ${this.escapeHtml(hit.pt.cluster_path)}`
+                : this.escapeHtml(this.getClusterDisplayName(hit.pt.cluster, "short"));
             const parentLine = (hit.pt.parent_cluster !== undefined && hit.pt.parent_cluster !== null && hit.pt.parent_cluster !== "")
-                ? `<div class="text-muted text-micro">Parent: Cluster ${hit.pt.parent_cluster}</div>`
+                ? `<div class="text-muted text-micro">Parent: Cluster ${this.escapeHtml(hit.pt.parent_cluster)}</div>`
                 : "";
             tooltip.innerHTML = `
                 <div class="fw-600">${idLabel}</div>
                 <div class="text-secondary">${clusterLine}</div>
                 ${parentLine}
-                <div class="mono text-micro text-muted">${axisLabels.short3d[0]}: ${coords.x.toFixed(2)}, ${axisLabels.short3d[1]}: ${coords.y.toFixed(2)}, ${axisLabels.short3d[2]}: ${coords.z.toFixed(2)}</div>
+                <div class="mono text-micro text-muted">${this.escapeHtml(axisLabels.short3d[0])}: ${coords.x.toFixed(2)}, ${this.escapeHtml(axisLabels.short3d[1])}: ${coords.y.toFixed(2)}, ${this.escapeHtml(axisLabels.short3d[2])}: ${coords.z.toFixed(2)}</div>
                 <div class="text-accent text-micro mt-1">Click to inspect cluster waveforms</div>
             `;
         } else if (tooltip) {

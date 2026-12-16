@@ -7,6 +7,9 @@ services:
     container_name: signalml_app
     ports:
       - "8080:8080"
+    env_file:
+      - path: .env
+        required: false
     environment:
       - HOST=0.0.0.0
       - PORT=8080

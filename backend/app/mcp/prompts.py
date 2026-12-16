@@ -36,7 +36,8 @@ def register_prompts(mcp: FastMCP) -> None:
             "4. Verify the registered dataset:\n"
             "   - Read `signalml://datasets/{dataset_id}/schema` to verify sequence length, channels, tabular dimensions, and target classes.\n"
             "   - Read `signalml://datasets/{dataset_id}/preview` to inspect sample rows, waveforms, and summary statistics.\n"
-            "   - If the dataset needs train/validation/test partitioning or feature/signal splitting, recommend or execute the dataset split tool.\n"
+            "   - If the dataset needs train/validation/test partitioning or feature/signal splitting, recommend or execute the dataset split tool (`split_dataset` / `split_dataset_columns`).\n"
+            "   - If class or metadata groups are imbalanced, call `get_dataset_balance_preview` to inspect group counts and `balance_dataset` to generate a balanced dataset.\n"
             "5. Summarize the resulting `dataset_id`, shape, target info, and suggested next steps."
         )
 
@@ -55,16 +56,18 @@ def register_prompts(mcp: FastMCP) -> None:
             "1. Inspect the input dataset:\n"
             f"   - Read `signalml://datasets/{dataset_id}/schema` to check sample count, sequence length, channels, and missing/target metadata.\n"
             f"   - Read `signalml://datasets/{dataset_id}/preview` to inspect baseline offsets, noise, amplitude range, and waveform alignment.\n"
-            "2. Review supported preprocessing operations:\n"
+            "2. Review supported preprocessing operations and saved presets:\n"
             "   - Read `signalml://signals/operations` to obtain the exact operation names, step format "
             "`{\"name\": \"<operation_name>\", \"params\": {...}}`, and parameter schemas.\n"
+            "   - Optionally call `list_saved_signal_pipelines` (and `get_saved_signal_pipeline`) to reuse an existing project pipeline preset.\n"
             "3. Construct a clean sequential pipeline tailored to the goal:\n"
             "   - Cleaning: `handle_missing` (if NaN/Inf values may exist).\n"
             "   - Length/Windowing: `to_fixed_length`, `peak_window`, `peak_asymmetric_window`, `align_starts`, or `slice`.\n"
             "   - Baseline & Polarity: `subtract_linear_baseline`, `subtract_polynomial_baseline`, `subtract_rolling_baseline`, `subtract_median`, `subtract_mean`, or `reverse`.\n"
             "   - Normalization/Scaling & Shape: `normalize_zscore`, `normalize_minmax`, `normalize_l1`, `normalize_l2`, `scale_min`, `scale_max` (supports `scope`: `row`, `column` for tabular/feature-wise scaling, or `global`), and `transpose`.\n"
-            "4. Preview or execute the pipeline:\n"
-            f"   - Run the signal processing pipeline tool on `{dataset_id}` (start with a preview/dry run if available, then persist as a new processed dataset version when satisfied).\n"
+            "4. Preview, execute, and optionally save the pipeline:\n"
+            f"   - Run `preview_signal_pipeline` on `{dataset_id}` first, then call `apply_signal_pipeline` to persist a new processed dataset version when satisfied.\n"
+            "   - Optionally call `save_signal_pipeline` to store the reusable pipeline preset in the project.\n"
             "5. Validate the output:\n"
             "   - Read `signalml://datasets/{new_dataset_id}/schema` and `signalml://datasets/{new_dataset_id}/preview` to confirm finite values, expected sequence length, and normalized scale."
         )
@@ -90,11 +93,11 @@ def register_prompts(mcp: FastMCP) -> None:
             "   - Build a LiteGraph JSON with integer node IDs (`1, 2, ...`), canonical `keras/<layer>` types (e.g., `keras/input`, `keras/conv1d`, `keras/maxpooling1d`, `keras/global_averagepooling1d`, `keras/dense`, `keras/concatenate`, `keras/output`), and directed `links` tuples `[link_id, origin_id, origin_slot, target_id, target_slot, \"Tensor\"]` (assigning distinct target slots `0, 1, ...` for multi-input merge/attention layers).\n"
             "   - Call `validate_model_graph` to verify intermediate tensor shapes, then call `build_model` to compile and persist the model in project `{project_id}` (`build_model` automatically normalizes and wires NNBuilder slot links and layout so the model opens connected in NNBuilder).\n"
             "   - Read `signalml://models/{model_id}` and `signalml://models/{model_id}/layers` to verify layer shapes, parameter counts, and bottleneck/embedding layer names.\n"
-            "3. Train the model:\n"
-            f"   - Launch training with dataset `{dataset_id}`, specifying optimizer, loss, metrics, batch size, epochs, and validation split.\n"
-            "   - Poll training status/metrics until completion and report final train/validation loss and task metrics.\n"
-            "4. Evaluate and run inference:\n"
-            "   - Run model evaluation / batch prediction tools on test or validation splits and summarize key performance metrics."
+            "3. Train and evaluate the model:\n"
+            f"   - Launch `start_training` with dataset `{dataset_id}`, specifying optimizer, loss, metrics, batch size, epochs, and validation/test splits (`val_split`/`test_split` or `val_dataset_id`/`test_dataset_id`).\n"
+            "   - Poll `get_training_status` (or inspect `get_training_history`) until completion and read final train, validation, and test evaluation metrics.\n"
+            "4. Run batch inference and summarize results:\n"
+            "   - Call `run_batch_predictions` on target or test datasets to generate prediction CSVs in `EXPORTS_DIR` (inspecting via `read_export_file` if needed) and summarize key performance metrics."
         )
 
     @mcp.prompt(
@@ -118,11 +121,15 @@ def register_prompts(mcp: FastMCP) -> None:
             "2. Extract intermediate representations (when using a neural model):\n"
             "   - Read `signalml://models/{model_id}/layers` to identify a suitable latent/embedding layer (e.g., bottleneck Dense or GlobalAveragePooling1D layer).\n"
             "   - Run the feature extraction tool on `model_id` and `dataset_id` for the chosen layer(s) to generate a feature artifact.\n"
-            "3. Run clustering and dimensionality reduction:\n"
-            "   - Execute clustering (e.g., `kmeans`, `dbscan`, `hdbscan`, `optics`, or deep `idec`) with 2D/3D reduction (`pca`, `tsne`, or `umap`) and review cluster quality metrics (such as silhouette score, cluster counts, and noise ratio).\n"
-            "4. Inspect sample-aligned cluster analysis:\n"
+            "3. Run clustering, refinement, and dimensionality reduction:\n"
+            "   - Execute `run_clustering` (e.g., `kmeans`, `dbscan`, `hdbscan`, `optics`, or deep `idec`) with 2D/3D reduction (`pca`, `tsne`, or `umap`) and review cluster quality metrics (such as silhouette score, cluster counts, and noise ratio).\n"
+            "   - For IDEC models, optionally call `get_idec_probabilities` to inspect soft cluster assignment probabilities, latent quality metrics, and cluster waveform summaries.\n"
+            "   - Use `reproject_clustering` to recompute 2D/3D projections with different reduction parameters without re-running clustering.\n"
+            "   - Use `run_subclustering` to recursively split selected clusters, `get_clustering_tree` to inspect hierarchy lineage, `merge_subclusters` to fold child sub-clusters back into a full-dataset run, or `merge_clusters` to combine/reassign selected or micro-clusters.\n"
+            "4. Inspect waveforms and sample-aligned cluster analysis:\n"
+            "   - Use `get_cluster_group_waveforms` (and `export_cluster_waveforms_csv`) to compare per-cluster waveform envelopes, metadata-filtered overlays/pooled groups, and smoothed averages.\n"
             "   - Read `signalml://clusterings/{clustering_id}/schema` to inspect available categorical, numeric, and metadata columns.\n"
-            "   - Use the cluster analysis / pivot / summary tools to compare cluster distributions against ground-truth labels or metadata attributes, and export cluster assignments if needed."
+            "   - Use `get_clustering_analysis_rows`, `compute_clustering_pivot`, and `export_clustering_csv` to compare cluster distributions against ground-truth labels or metadata attributes."
         )
 
     @mcp.prompt(

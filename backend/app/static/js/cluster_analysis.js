@@ -52,6 +52,9 @@
      * ------------------------------------------------------------------------ */
 
     function isMissing(v) {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.isMissing === "function") {
+            return SignalML.ColumnFilter.isMissing(v);
+        }
         if (v === null || v === undefined) return true;
         if (typeof v === "number") return !Number.isFinite(v);
         if (typeof v === "boolean") return false;
@@ -60,6 +63,9 @@
     }
 
     function toFiniteNumber(v) {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.toFiniteNumber === "function") {
+            return SignalML.ColumnFilter.toFiniteNumber(v);
+        }
         if (isMissing(v) || typeof v === "boolean") return null;
         if (typeof v === "number") return Number.isFinite(v) ? v : null;
         let s = String(v).trim();
@@ -71,6 +77,9 @@
     }
 
     function formatGroupKey(v) {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.formatGroupKey === "function") {
+            return SignalML.ColumnFilter.formatGroupKey(v);
+        }
         if (isMissing(v)) return MISSING_LABEL;
         if (typeof v === "boolean") return v ? "True" : "False";
         if (typeof v === "number") {
@@ -82,6 +91,9 @@
     }
 
     function naturalCompare(a, b) {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.naturalCompare === "function") {
+            return SignalML.ColumnFilter.naturalCompare(a, b);
+        }
         if (a === b) return 0;
         if (a === MISSING_LABEL) return 1;
         if (b === MISSING_LABEL) return -1;
@@ -633,6 +645,14 @@
     }
 
     function buildGroupedColumnOptions(columns, includeBlankLabel = null, selectedVal = "") {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.buildGroupedColumnOptions === "function") {
+            return SignalML.ColumnFilter.buildGroupedColumnOptions(
+                columns,
+                selectedVal,
+                typeof SignalML.escapeHtml === "function" ? SignalML.escapeHtml.bind(SignalML) : null,
+                includeBlankLabel
+            );
+        }
         const groupLabels = {
             clustering: "Clustering Results",
             id: "Identifiers",
@@ -754,6 +774,13 @@
 
     function getMatchingFilterValues(colName) {
         const distinct = getColumnDistinctValues(colName);
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.getMatchingValues === "function") {
+            return SignalML.ColumnFilter.getMatchingValues(
+                distinct,
+                state.filterSearchQuery,
+                (val) => displayCategoryValue(colName, val)
+            );
+        }
         const q = (state.filterSearchQuery || "").trim().toLowerCase();
         if (!q) return { all: distinct, matched: distinct };
         const matched = distinct.filter((val) => {
@@ -762,6 +789,26 @@
             return rawLower.includes(q) || dispLower.includes(q);
         });
         return { all: distinct, matched };
+    }
+
+    function updateFilterSearchHint(distinct, matched, maxRendered) {
+        const hintEl = document.getElementById("ca-filter-search-hint");
+        if (!hintEl) return;
+        const q = (state.filterSearchQuery || "").trim();
+        if (q || matched.length > maxRendered || state.filterDraftSelected.size < distinct.length) {
+            const parts = [];
+            if (matched.length > maxRendered) {
+                parts.push(`Showing first ${maxRendered} of ${matched.length.toLocaleString("en-US")} matching values`);
+            } else {
+                parts.push(`Showing ${matched.length.toLocaleString("en-US")} of ${distinct.length.toLocaleString("en-US")} values`);
+            }
+            if (q) parts.push(`matching "${q}"`);
+            parts.push(`(${state.filterDraftSelected.size.toLocaleString("en-US")} / ${distinct.length.toLocaleString("en-US")} selected)`);
+            hintEl.textContent = parts.join(" · ");
+            hintEl.style.display = "block";
+        } else {
+            hintEl.style.display = "none";
+        }
     }
 
     function renderFilterValueCheckboxes(colName, keepDraft = false) {
@@ -797,23 +844,7 @@
         const MAX_RENDERED = 200;
         const visible = matched.slice(0, MAX_RENDERED);
         const q = (state.filterSearchQuery || "").trim();
-
-        if (hintEl) {
-            if (q || matched.length > MAX_RENDERED) {
-                const parts = [];
-                if (matched.length > MAX_RENDERED) {
-                    parts.push(`Showing first ${MAX_RENDERED} of ${matched.length.toLocaleString("en-US")} matching values`);
-                } else {
-                    parts.push(`Showing ${matched.length.toLocaleString("en-US")} of ${distinct.length.toLocaleString("en-US")} values`);
-                }
-                if (q) parts.push(`matching "${q}"`);
-                parts.push(`(${state.filterDraftSelected.size.toLocaleString("en-US")} / ${distinct.length.toLocaleString("en-US")} selected)`);
-                hintEl.textContent = parts.join(" · ");
-                hintEl.style.display = "block";
-            } else {
-                hintEl.style.display = "none";
-            }
-        }
+        updateFilterSearchHint(distinct, matched, MAX_RENDERED);
 
         if (visible.length === 0) {
             list.innerHTML = `<span class="text-xs text-muted">No values match "${SignalML.escapeHtml(q)}"</span>`;
@@ -842,6 +873,7 @@
                     state.filterDraftSelected.add(v);
                     btn.classList.add("selected");
                 }
+                updateFilterSearchHint(distinct, matched, MAX_RENDERED);
             });
         });
     }
@@ -2833,21 +2865,32 @@
             const col = document.getElementById("ca-filter-col-select").value;
             if (!col || !state.colMap[col]) return;
             const allDistinct = getColumnDistinctValues(col);
-            const selected = allDistinct.filter((v) => state.filterDraftSelected.has(v));
-            const unchecked = allDistinct.filter((v) => !state.filterDraftSelected.has(v));
+            let update;
+            if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.computeFilterUpdate === "function") {
+                update = SignalML.ColumnFilter.computeFilterUpdate(allDistinct, state.filterDraftSelected);
+            } else {
+                const selected = allDistinct.filter((v) => state.filterDraftSelected.has(v));
+                const unchecked = allDistinct.filter((v) => !state.filterDraftSelected.has(v));
+                if (unchecked.length === 0) {
+                    update = { mode: "clear", values: [] };
+                } else if (selected.length === 0) {
+                    update = { mode: "exclude", values: allDistinct.slice() };
+                } else if (unchecked.length < selected.length) {
+                    update = { mode: "exclude", values: unchecked };
+                } else {
+                    update = { mode: "include", values: selected };
+                }
+            }
 
-            if (unchecked.length === 0) {
+            if (update.mode === "clear") {
                 delete state.filters[col];
                 delete state.excludeFilters[col];
-            } else if (selected.length === 0) {
+            } else if (update.mode === "exclude") {
                 delete state.filters[col];
-                state.excludeFilters[col] = allDistinct.slice();
-            } else if (unchecked.length < selected.length || allDistinct.length > 200) {
-                delete state.filters[col];
-                state.excludeFilters[col] = unchecked;
+                state.excludeFilters[col] = update.values;
             } else {
                 delete state.excludeFilters[col];
-                state.filters[col] = selected;
+                state.filters[col] = update.values;
             }
             await onGlobalFiltersChanged();
         });
@@ -2905,8 +2948,11 @@
         });
     }
 
-    document.addEventListener("DOMContentLoaded", () => {
+    document.addEventListener("DOMContentLoaded", async () => {
         bindEvents();
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ready) {
+            await SignalML.ready;
+        }
         loadClusteringRuns();
     });
 })();

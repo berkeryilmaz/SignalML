@@ -5,11 +5,12 @@ import os
 import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+import anyio
 import numpy as np
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import StreamingResponse
-from app.core.config import DATA_DIR, STORAGE_DIR, MAX_UPLOAD_SIZE, ALLOWED_DATA_EXTENSIONS, resolve_storage_path
-from app.core.security import resolve_safe_path, SecurityError
+from app.core.config import DATA_DIR, STORAGE_DIR, TEMP_DIR, MAX_UPLOAD_SIZE, ALLOWED_DATA_EXTENSIONS, resolve_storage_path
+from app.core.security import resolve_safe_path, resolve_allowed_input_path, validate_safe_id, SecurityError
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager, DatasetNotFoundError
 from app.schemas.data import (
@@ -47,18 +48,18 @@ async def upload_file(
     If ZIP, extracts safely with zip-slip and zip-bomb protection.
     Enforces filename sanitization and optional MAX_UPLOAD_SIZE limit (when > 0).
     """
-    safe_project_id = Path(project_id).name
-    if not safe_project_id or safe_project_id in (".", ".."):
-        raise HTTPException(status_code=400, detail="Invalid project_id")
+    try:
+        safe_project_id = validate_safe_id(project_id, "project_id")
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     safe_filename = Path(file.filename or "").name
-    if not safe_filename or safe_filename in (".", ".."):
+    if not safe_filename or safe_filename in (".", "..") or "\x00" in safe_filename:
         raise HTTPException(status_code=400, detail="Invalid filename")
 
-    temp_root = STORAGE_DIR / "temp"
-    temp_root.mkdir(parents=True, exist_ok=True)
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        temp_dir = resolve_safe_path(temp_root, safe_project_id)
+        temp_dir = resolve_safe_path(TEMP_DIR, safe_project_id)
         temp_dir.mkdir(parents=True, exist_ok=True)
         temp_path = resolve_safe_path(temp_dir, safe_filename)
     except SecurityError as e:
@@ -67,33 +68,45 @@ async def upload_file(
     # Stream uploaded file with optional MAX_UPLOAD_SIZE enforcement (0 = unlimited)
     total_bytes = 0
     chunk_size = 1024 * 1024
+    buffer = None
     try:
-        with open(temp_path, "wb") as buffer:
-            while True:
-                chunk = await file.read(chunk_size)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if MAX_UPLOAD_SIZE and MAX_UPLOAD_SIZE > 0 and total_bytes > MAX_UPLOAD_SIZE:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File exceeds maximum upload size of {MAX_UPLOAD_SIZE // (1024 * 1024)} MB"
-                    )
-                buffer.write(chunk)
+        buffer = await anyio.to_thread.run_sync(open, temp_path, "wb")
+        while True:
+            chunk = await file.read(chunk_size)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if MAX_UPLOAD_SIZE and MAX_UPLOAD_SIZE > 0 and total_bytes > MAX_UPLOAD_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File exceeds maximum upload size of {MAX_UPLOAD_SIZE // (1024 * 1024)} MB"
+                )
+            await anyio.to_thread.run_sync(buffer.write, chunk)
     except HTTPException:
+        if buffer is not None:
+            await anyio.to_thread.run_sync(buffer.close)
+            buffer = None
         if temp_path.exists():
-            os.remove(temp_path)
+            await anyio.to_thread.run_sync(os.remove, temp_path)
         raise
     except Exception as e:
+        if buffer is not None:
+            await anyio.to_thread.run_sync(buffer.close)
+            buffer = None
         if temp_path.exists():
-            os.remove(temp_path)
+            await anyio.to_thread.run_sync(os.remove, temp_path)
         raise HTTPException(status_code=500, detail=f"Failed to save file: {str(e)}")
+    finally:
+        if buffer is not None:
+            await anyio.to_thread.run_sync(buffer.close)
 
     ext = Path(safe_filename).suffix.lower()
 
     if ext == ".zip":
         try:
-            extracted_files = DataManager.handle_zip_upload(temp_path, safe_project_id)
+            extracted_files = await anyio.to_thread.run_sync(
+                DataManager.handle_zip_upload, temp_path, safe_project_id
+            )
             return {
                 "type": "zip",
                 "filename": safe_filename,
@@ -104,11 +117,11 @@ async def upload_file(
             raise HTTPException(status_code=400, detail=f"ZIP extraction error: {str(e)}")
         finally:
             if temp_path.exists():
-                os.remove(temp_path)
+                await anyio.to_thread.run_sync(os.remove, temp_path)
     else:
         analysis = {}
         if ext in (".csv", ".txt", ".tsv"):
-            analysis = DataManager.analyze_file_format(temp_path)
+            analysis = await anyio.to_thread.run_sync(DataManager.analyze_file_format, temp_path)
 
         return {
             "type": "file",
@@ -124,13 +137,14 @@ def preview_raw_file(payload: RawPreviewRequest):
     Previews a raw data file (CSV, TXT, TSV, JSON) before registration,
     allowing column toggling, pagination, and signal waveform previews.
     """
-    src = resolve_storage_path(payload.file_path) or Path(payload.file_path)
-    if not src.exists():
-        data_src = DATA_DIR / payload.file_path.lstrip("/")
-        if data_src.exists():
-            src = data_src
-        else:
-            raise HTTPException(status_code=404, detail=f"Source file not found: {payload.file_path}")
+    try:
+        src = resolve_allowed_input_path(payload.file_path)
+    except SecurityError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     try:
         return DataManager.preview_raw_file(
@@ -145,6 +159,10 @@ def preview_raw_file(payload: RawPreviewRequest):
             transpose=payload.transpose,
             column_splits=payload.column_splits
         )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Error previewing file: {str(e)}")
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error previewing file: {str(e)}")
 
@@ -170,16 +188,22 @@ def register_dataset(
     Supports excluding columns (e.g. ID, timestamp), specifying label columns, missing value strategy,
     train/val split config, and multi-modal schema config.
     """
+    try:
+        project_id = validate_safe_id(project_id, "project_id")
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     if not file_path or not file_path.strip():
         raise HTTPException(status_code=400, detail="file_path is required")
-    src = resolve_storage_path(file_path) or Path(file_path)
-    if not src.exists():
-        # Check in DATA_DIR
-        data_src = DATA_DIR / file_path.lstrip("/")
-        if data_src.exists():
-            src = data_src
-        else:
-            raise HTTPException(status_code=404, detail=f"Source file not found: {file_path}")
+
+    try:
+        src = resolve_allowed_input_path(file_path)
+    except SecurityError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     try:
         res = DataManager.register_dataset(
@@ -197,9 +221,28 @@ def register_dataset(
             split_config=split_config,
             column_splits=column_splits if column_splits and column_splits.strip() else None
         )
-        return res
-    except Exception as e:
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except SecurityError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Error registering dataset: {str(e)}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error registering dataset: {str(e)}")
+
+    # Clean up temporary upload file after successful registration
+    try:
+        src.resolve().relative_to(TEMP_DIR.resolve())
+        in_temp = True
+    except ValueError:
+        in_temp = False
+    if in_temp and src.suffix.lower() != ".zip":
+        try:
+            src.unlink()
+        except OSError:
+            pass
+
+    return res
 
 
 @router.put("/{dataset_id}")
@@ -207,22 +250,18 @@ def update_dataset(
     dataset_id: str,
     payload: DatasetUpdateConfig
 ):
-    """Renames dataset or updates its schema_config / metadata_json / row_count."""
+    """Renames dataset or updates its schema_config / metadata_json."""
     try:
-        rc = payload.row_count if payload.row_count is not None else payload.num_rows
-        cc = payload.col_count if payload.col_count is not None else payload.num_cols
         return DataManager.update_dataset(
             dataset_id=dataset_id,
             name=payload.name,
             metadata=payload.metadata,
             schema_config=payload.schema_config,
-            row_count=rc,
-            col_count=cc
         )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.delete("/{dataset_id}")
@@ -523,8 +562,13 @@ def preview_dataset(
     """Returns sample rows, waveform previews, and statistics for a dataset with pagination."""
     try:
         return DataManager.get_preview(dataset_id, offset=offset, max_rows=max_rows)
-    except Exception as e:
+    except (DatasetNotFoundError, FileNotFoundError) as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to preview dataset: {str(e)}")
 
 
 @router.get("/list/{project_id}")

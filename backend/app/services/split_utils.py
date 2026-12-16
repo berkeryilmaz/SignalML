@@ -173,6 +173,8 @@ def compute_train_val_test_split(
         strat_arr = _resolve_stratify_target(remaining_idx, labels_1d, n_val, bool(shuffle))
         if strat_arr is not None:
             stratify_applied = True
+        else:
+            stratify_applied = False
         val_seed = (seed_int + 1) if (seed_int is not None and test_idx is not None) else seed_int
         try:
             train_idx, val_idx = train_test_split(
@@ -190,6 +192,7 @@ def compute_train_val_test_split(
                 random_state=val_seed if shuffle else None,
                 stratify=None,
             )
+            stratify_applied = False
     else:
         train_idx = remaining_idx
 

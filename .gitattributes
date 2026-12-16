@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.sh text eol=lf
+*.png binary
+*.npz binary
+*.keras binary
+*.h5 binary
+*.pdf binary

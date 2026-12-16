@@ -378,6 +378,8 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
         cluster groups, supporting overlay/pooled modes, metadata include/exclude
         filters, and optional waveform smoothing.
         """
+        max_waveforms = max(0, min(int(max_waveforms), 500))
+        max_points = max(50, min(int(max_points), 5000))
         if (
             cluster_label is not None
             and cluster_labels is None
@@ -502,6 +504,7 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
         columns: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Returns paginated sample_id-aligned clustering analysis rows."""
+        limit = max(1, min(int(limit), 5000))
         cols_param = ",".join(columns) if columns else None
         return await run_sync(
             lambda: unwrap_response_data(

@@ -6,9 +6,22 @@ from fastapi import APIRouter, HTTPException, UploadFile, File
 from pydantic import BaseModel
 from datetime import datetime, timezone
 
-from app.core.config import DATASETS_DIR, MODELS_DIR, CLUSTERS_DIR, FEATURES_DIR, TEMP_DIR
+from app.core.config import (
+    DATASETS_DIR,
+    MODELS_DIR,
+    CLUSTERS_DIR,
+    FEATURES_DIR,
+    CHECKPOINTS_DIR,
+    WORKFLOWS_DIR,
+    EXPORTS_DIR,
+    TEMP_DIR,
+    resolve_storage_path,
+)
 from app.core.database import get_db_connection, ensure_default_project
+from app.core.security import validate_safe_id, SecurityError
 from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectResponse
+from app.services.training_service import TrainingService
+from app.services.analysis_service import AnalysisService
 
 router = APIRouter(prefix="/api/projects", tags=["Projects"])
 
@@ -99,20 +112,81 @@ def update_project(project_id: str, payload: ProjectUpdate):
 @router.delete("/{project_id}")
 def delete_project(project_id: str):
     """Deletes a project, its database records, and associated disk files."""
+    try:
+        project_id = validate_safe_id(project_id, "project_id")
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     with get_db_connection() as conn:
         row = conn.execute("SELECT id, name FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Project not found")
+        model_ids = [
+            r["id"]
+            for r in conn.execute("SELECT id FROM models WHERE project_id = ?", (project_id,)).fetchall()
+        ]
+        export_paths = [
+            r["file_path"]
+            for r in conn.execute("SELECT file_path FROM exports WHERE project_id = ?", (project_id,)).fetchall()
+            if r["file_path"]
+        ]
 
+    # Cancel active training jobs for all models in the project before removing records/files
+    cancel_for_model = getattr(TrainingService, "cancel_jobs_for_model", None)
+    if callable(cancel_for_model):
+        for mid in model_ids:
+            try:
+                cancel_for_model(mid)
+            except Exception:
+                pass
+    else:
+        with TrainingService._lock:
+            for job in list(TrainingService._active_jobs.values()):
+                if job.project_id == project_id or job.model_id in model_ids:
+                    job.cancel_requested.set()
+
+    # Invalidate workflow model cache entries if helper exists
+    try:
+        from app.services import workflow_model_ops
+        invalidate_fn = getattr(workflow_model_ops, "invalidate_model_cache", None)
+        if callable(invalidate_fn):
+            invalidate_fn(None)
+    except Exception:
+        pass
+
+    with get_db_connection() as conn:
         # Cascade deletes datasets, models, runs, workflows, etc.
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         conn.commit()
 
     # Clean up project directories on disk
-    for dir_base in [DATASETS_DIR, MODELS_DIR, CLUSTERS_DIR, FEATURES_DIR, TEMP_DIR]:
+    for dir_base in [
+        DATASETS_DIR,
+        MODELS_DIR,
+        CLUSTERS_DIR,
+        FEATURES_DIR,
+        CHECKPOINTS_DIR,
+        WORKFLOWS_DIR,
+        EXPORTS_DIR,
+        TEMP_DIR,
+    ]:
         proj_dir = dir_base / project_id
         if proj_dir.exists():
             shutil.rmtree(proj_dir, ignore_errors=True)
+
+    # Remove any flat export files tracked in DB for this project
+    exports_root = EXPORTS_DIR.resolve()
+    for raw_fp in export_paths:
+        resolved_fp = resolve_storage_path(raw_fp)
+        if resolved_fp is not None:
+            try:
+                resolved_fp.resolve().relative_to(exports_root)
+                if resolved_fp.exists() and resolved_fp.is_file():
+                    resolved_fp.unlink()
+            except (ValueError, OSError):
+                pass
+
+    AnalysisService.invalidate_cache()
 
     # Ensure at least one default project remains
     ensure_default_project()
@@ -122,7 +196,12 @@ def delete_project(project_id: str):
 
 @router.post("/{project_id}/duplicate", response_model=Dict[str, Any])
 def duplicate_project(project_id: str):
-    """Clones a project workspace including its datasets, models, workflows, features, and clusterings."""
+    """Clones a project workspace including its datasets, models, and workflows."""
+    try:
+        project_id = validate_safe_id(project_id, "project_id")
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     now = datetime.now(timezone.utc).isoformat()
     new_proj_id = str(uuid.uuid4())
 
@@ -142,8 +221,8 @@ def duplicate_project(project_id: str):
             (new_proj_id, new_name, orig_dict.get("description") or "", now, now)
         )
 
-        # Copy physical directories first
-        for dir_base in [DATASETS_DIR, MODELS_DIR, CLUSTERS_DIR, FEATURES_DIR]:
+        # Copy physical directories for cloned entities (skip CLUSTERS_DIR/FEATURES_DIR as DB rows are not cloned)
+        for dir_base in [DATASETS_DIR, MODELS_DIR]:
             src_dir = dir_base / project_id
             dst_dir = dir_base / new_proj_id
             if src_dir.exists():

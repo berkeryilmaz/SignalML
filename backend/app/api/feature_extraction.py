@@ -4,9 +4,24 @@ from app.services.feature_extraction import FeatureExtractor, FeatureExtractionE
 from app.schemas.clustering import FeatureExtractionRequest
 from app.core.database import get_db_connection
 from app.core.config import resolve_storage_path
+from app.core.security import SecurityError
 from app.services.data_manager import DataManager
 
 router = APIRouter(prefix="/api/features", tags=["Feature Extraction"])
+
+
+def _to_feature_http_exception(exc: Exception, prefix: str = "") -> HTTPException:
+    if isinstance(exc, HTTPException):
+        return exc
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, (FeatureExtractionError, ValueError)):
+        status = 404 if "not found" in str(exc).lower() else 400
+        return HTTPException(status_code=status, detail=str(exc))
+    if isinstance(exc, SecurityError):
+        return HTTPException(status_code=400, detail=str(exc))
+    msg = f"{prefix}: {exc}" if prefix else str(exc)
+    return HTTPException(status_code=500, detail=msg)
 
 
 @router.get("/layers/{model_id}")
@@ -20,10 +35,8 @@ def get_model_layers(model_id: str):
             "model_id": model_id,
             "layers": layers_info
         }
-    except FeatureExtractionError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Layer inspection failed: {str(e)}")
+        raise _to_feature_http_exception(e, "Layer inspection failed")
 
 
 @router.post("/extract")
@@ -52,10 +65,8 @@ def extract_features(payload: FeatureExtractionRequest):
             batch_size=payload.batch_size
         )
         return res
-    except FeatureExtractionError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Feature extraction failed: {str(e)}")
+        raise _to_feature_http_exception(e, "Feature extraction failed")
 
 
 @router.get("/list/{project_id}")
@@ -93,10 +104,8 @@ def save_features_as_dataset(feature_id: str, payload: Dict[str, Any] = Body(def
         custom_name = payload.get("name") or payload.get("custom_name")
         res = FeatureExtractor.save_as_dataset(feature_id, custom_name=custom_name)
         return res
-    except FeatureExtractionError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to save features as dataset: {str(e)}")
+        raise _to_feature_http_exception(e, "Failed to save features as dataset")
 
 
 @router.get("/{feature_id}/export_csv")
@@ -108,7 +117,7 @@ def export_features_csv(
     try:
         features, labels, record = FeatureExtractor.load_feature_matrix(feature_id)
     except Exception as e:
-        raise HTTPException(status_code=404, detail=f"Feature not found: {str(e)}")
+        raise _to_feature_http_exception(e, "Failed to load features")
 
     import io
     import csv

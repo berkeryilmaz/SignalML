@@ -13,6 +13,7 @@ from app.api import exports as api_exports
 from app.api import projects as api_projects
 from app.core import config as app_config
 from app.core.database import get_db_connection
+from app.core.security import resolve_safe_path
 from app.mcp.helpers import (
     CREATE_ANNOTATIONS,
     DESTRUCTIVE_ANNOTATIONS,
@@ -71,6 +72,37 @@ def _fetch_model_export_info(model_id: str) -> Dict[str, Any]:
         "exists_on_disk": exists_on_disk,
         "size_bytes": size_bytes,
         "download_url": f"/api/exports/model/{model_id}",
+    }
+
+
+def _read_export_file_sync(
+    filename: str,
+    offset_line: int = 0,
+    max_lines: int = 100,
+) -> Dict[str, Any]:
+    """Reads a bounded UTF-8 text line slice from an exported file in EXPORTS_DIR."""
+    clamped_offset = max(0, int(offset_line))
+    clamped_max_lines = max(1, min(int(max_lines), 500))
+    target_path = resolve_safe_path(app_config.EXPORTS_DIR, filename)
+    if not target_path.exists() or not target_path.is_file():
+        raise FileNotFoundError(f"Export file not found: {filename}")
+
+    lines: List[str] = []
+    total_lines = 0
+    end_line = clamped_offset + clamped_max_lines
+    with target_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for idx, raw_line in enumerate(fh):
+            total_lines = idx + 1
+            if clamped_offset <= idx < end_line:
+                lines.append(raw_line.rstrip("\r\n"))
+    returned_lines = len(lines)
+    return {
+        "filename": filename,
+        "total_lines": total_lines,
+        "offset_line": clamped_offset,
+        "returned_lines": returned_lines,
+        "has_more": (clamped_offset + returned_lines) < total_lines,
+        "lines": lines,
     }
 
 
@@ -135,6 +167,14 @@ def register_system_and_project_tools(mcp: FastMCP) -> None:
         """Returns saved .keras weights path, disk existence, size, and download URL for a model."""
         return await run_sync(_fetch_model_export_info, model_id)
 
+    async def read_export_file(
+        filename: str,
+        offset_line: int = 0,
+        max_lines: int = 100,
+    ) -> Dict[str, Any]:
+        """Reads a bounded UTF-8 text line range from an exported artifact in EXPORTS_DIR."""
+        return await run_sync(_read_export_file_sync, filename, offset_line, max_lines)
+
     async def delete_export_file(filename: str) -> Dict[str, Any]:
         """Deletes an exported file from EXPORTS_DIR."""
         return await run_sync(api_exports.delete_export_file, filename)
@@ -148,4 +188,5 @@ def register_system_and_project_tools(mcp: FastMCP) -> None:
     register_tool(mcp, delete_project, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)
     register_tool(mcp, list_exports, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_model_export_info, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
+    register_tool(mcp, read_export_file, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, delete_export_file, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)

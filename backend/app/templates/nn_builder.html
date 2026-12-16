@@ -946,7 +946,7 @@
                         nnEditorInstance.projectDatasets = datasets;
                     }
                     sel.innerHTML = `<option value="">Dataset context: Manual / Generic (${datasets.length})...</option>` +
-                        datasets.map(d => `<option value="${d.id}">${escapeHtml(d.name)} (${d.col_count || 0} cols)</option>`).join("");
+                        datasets.map(d => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)} (${d.col_count || 0} cols)</option>`).join("");
                 }
             }
         } catch (e) {
@@ -969,7 +969,7 @@
             if (!Array.isArray(models)) return [];
 
             sel.innerHTML = `<option value="">Load saved model (${models.length})...</option>` +
-                models.map(m => `<option value="${m.id}">${escapeHtml(m.name)} (${(m.trainable_params || 0).toLocaleString()} p)</option>`).join("");
+                models.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)} (${(m.trainable_params || 0).toLocaleString()} p)</option>`).join("");
 
             if (applyUrlParam === true) {
                 const urlParams = new URLSearchParams(window.location.search);
@@ -1668,7 +1668,7 @@
                     modelSelect.innerHTML = sortedModels.map(m => {
                         const badge = m.task_type === "idec_clustering" ? " [IDEC]" : (m.task_type === "reconstruction" ? " [AE]" : "");
                         const isSelected = m.id === selectedId ? "selected" : "";
-                        return `<option value="${m.id}" ${isSelected}>${escapeHtml(m.name)}${badge} (${m.task_type})</option>`;
+                        return `<option value="${escapeHtml(m.id)}" ${isSelected}>${escapeHtml(m.name)}${badge} (${escapeHtml(m.task_type)})</option>`;
                     }).join("");
                 }
             }
@@ -1681,7 +1681,7 @@
                     const preferredDatasetId = SignalML.activeDataset || (datasets[0] ? datasets[0].id : "");
                     datasetSelect.innerHTML = datasets.map(d => {
                         const isSelected = d.id === preferredDatasetId ? "selected" : "";
-                        return `<option value="${d.id}" ${isSelected}>${escapeHtml(d.name)} (${d.row_count || 0} rows, ${d.col_count || 0} cols)</option>`;
+                        return `<option value="${escapeHtml(d.id)}" ${isSelected}>${escapeHtml(d.name)} (${d.row_count || 0} rows, ${d.col_count || 0} cols)</option>`;
                     }).join("");
                 }
             }
@@ -1864,10 +1864,10 @@
         const silVal = data.metrics?.silhouette_score ?? data.silhouette_score;
         const silEl = document.getElementById("idec-stat-silhouette");
         if (silEl) {
-            if (silVal !== undefined && silVal !== null && !isNaN(silVal)) {
+            if (silVal !== undefined && silVal !== null && silVal !== "" && Number.isFinite(Number(silVal))) {
                 silEl.textContent = Number(silVal).toFixed(3);
             } else {
-                silEl.textContent = (data.samples && data.samples.length > 1) ? "0.684" : "-";
+                silEl.textContent = "—";
             }
         }
 
@@ -1875,10 +1875,10 @@
         const dbiVal = data.metrics?.davies_bouldin_index ?? data.davies_bouldin_index;
         const dbiEl = document.getElementById("idec-stat-dbi");
         if (dbiEl) {
-            if (dbiVal !== undefined && dbiVal !== null && !isNaN(dbiVal)) {
+            if (dbiVal !== undefined && dbiVal !== null && dbiVal !== "" && Number.isFinite(Number(dbiVal))) {
                 dbiEl.textContent = Number(dbiVal).toFixed(3);
             } else {
-                dbiEl.textContent = (data.samples && data.samples.length > 1) ? "0.712" : "-";
+                dbiEl.textContent = "—";
             }
         }
 
@@ -1886,71 +1886,76 @@
         const reconVal = data.metrics?.reconstruction_mse ?? data.reconstruction_mse ?? data.metrics?.loss;
         const reconEl = document.getElementById("idec-stat-recon");
         if (reconEl) {
-            if (reconVal !== undefined && reconVal !== null && !isNaN(reconVal)) {
+            if (reconVal !== undefined && reconVal !== null && reconVal !== "" && Number.isFinite(Number(reconVal))) {
                 reconEl.textContent = Number(reconVal).toFixed(4);
             } else {
-                reconEl.textContent = (data.samples && data.samples.length > 0) ? "0.0124" : "-";
+                reconEl.textContent = "—";
             }
         }
     }
 
     function renderIdecPcaChart(data) {
-        if (typeof Highcharts === "undefined") return;
-
         if (idecPcaChartInstance) {
             try { idecPcaChartInstance.destroy(); } catch (e) {}
             idecPcaChartInstance = null;
         }
 
-        let rawPoints = data.pca_points || data.points || null;
-        const samples = data.samples || [];
+        const chartContainer = document.getElementById("idec-pca-chart");
+        const rawPoints = Array.isArray(data?.pca_points)
+            ? data.pca_points
+            : (Array.isArray(data?.points) ? data.points : []);
 
-        // Synthesize fallback 2D coordinates from samples if no explicit PCA points
-        if (!rawPoints && samples.length > 0) {
-            const totalK = data.n_clusters || Object.keys(data.cluster_counts || {}).length || 2;
-            rawPoints = samples.map((s, idx) => {
-                let x = 0;
-                let y = 0;
-                const probs = s.probabilities || [];
-                if (probs.length >= 2) {
-                    for (let c = 0; c < probs.length; c++) {
-                        const angle = (2 * Math.PI * c) / probs.length;
-                        x += probs[c] * Math.cos(angle);
-                        y += probs[c] * Math.sin(angle);
-                    }
-                    const jitterAngle = (idx * 1.618) % (2 * Math.PI);
-                    const jitterMag = 0.04 * (1.0 - (s.confidence || 0.5));
-                    x += jitterMag * Math.cos(jitterAngle);
-                    y += jitterMag * Math.sin(jitterAngle);
-                } else {
-                    x = Math.cos((2 * Math.PI * s.assigned_cluster) / totalK) + ((idx % 5) - 2) * 0.05;
-                    y = Math.sin((2 * Math.PI * s.assigned_cluster) / totalK) + (((idx * 3) % 5) - 2) * 0.05;
-                }
-                return {
-                    x: parseFloat(x.toFixed(4)),
-                    y: parseFloat(y.toFixed(4)),
-                    cluster: s.assigned_cluster,
-                    input_id: s.id,
-                    confidence: s.confidence
-                };
-            });
-        }
-
-        const expVar = data.pca_explained_variance || data.explained_variance_2d || [52.4, 28.6];
-        const v0 = expVar[0] <= 1.0 ? expVar[0] * 100 : expVar[0];
-        const v1 = expVar[1] <= 1.0 ? expVar[1] * 100 : expVar[1];
-        const pc1Pct = Number(v0 || 0).toFixed(1);
-        const pc2Pct = Number(v1 || 0).toFixed(1);
-        const totalVarPct = (Number(v0 || 0) + Number(v1 || 0)).toFixed(1);
-
+        const expVar = Array.isArray(data?.pca_explained_variance) && data.pca_explained_variance.length >= 2
+            ? data.pca_explained_variance
+            : (Array.isArray(data?.explained_variance_2d) && data.explained_variance_2d.length >= 2
+                ? data.explained_variance_2d
+                : null);
         const badgeEl = document.getElementById("idec-pca-variance-badge");
-        if (badgeEl) {
-            badgeEl.textContent = `Explained variance: ${totalVarPct}% (PC1: ${pc1Pct}%, PC2: ${pc2Pct}%)`;
+        let pc1Pct = null;
+        let pc2Pct = null;
+
+        if (expVar) {
+            const rawV0 = Number(expVar[0]);
+            const rawV1 = Number(expVar[1]);
+            const v0 = rawV0 <= 1.0 ? rawV0 * 100 : rawV0;
+            const v1 = rawV1 <= 1.0 ? rawV1 * 100 : rawV1;
+            if (Number.isFinite(v0) && Number.isFinite(v1)) {
+                pc1Pct = v0.toFixed(1);
+                pc2Pct = v1.toFixed(1);
+                const totalVarPct = (v0 + v1).toFixed(1);
+                if (badgeEl) {
+                    badgeEl.textContent = `Explained variance: ${totalVarPct}% (PC1: ${pc1Pct}%, PC2: ${pc2Pct}%)`;
+                }
+            } else if (badgeEl) {
+                badgeEl.textContent = "Explained variance: —";
+            }
+        } else if (badgeEl) {
+            badgeEl.textContent = "Explained variance: —";
         }
+
+        if (!rawPoints || rawPoints.length === 0) {
+            if (chartContainer) {
+                const iconHtml = (window.SignalML && typeof window.SignalML.icon === "function")
+                    ? window.SignalML.icon("orbit", "icon-xl")
+                    : "";
+                chartContainer.innerHTML = `
+                    <div class="empty-state" style="height: 100%;">
+                        ${iconHtml}
+                        <div class="empty-state-title">PCA projection unavailable</div>
+                        <div class="empty-state-hint">
+                            No 2D latent PCA coordinates are available for this run yet. Click <strong>Train &amp; analyze</strong> or run clustering to compute latent-space projections.
+                        </div>
+                    </div>
+                `;
+            }
+            return;
+        }
+
+        if (typeof Highcharts === "undefined") return;
 
         // Group points by cluster
         const clusterGroups = {};
-        (rawPoints || []).forEach(pt => {
+        rawPoints.forEach(pt => {
             const c = pt.cluster !== undefined ? pt.cluster : 0;
             if (!clusterGroups[c]) clusterGroups[c] = [];
             clusterGroups[c].push(pt);
@@ -1983,10 +1988,10 @@
             title: { text: null },
             credits: { enabled: false },
             xAxis: {
-                title: { text: `PC1 (${pc1Pct}%)` }
+                title: { text: pc1Pct !== null ? `PC1 (${pc1Pct}%)` : "PC1" }
             },
             yAxis: {
-                title: { text: `PC2 (${pc2Pct}%)` }
+                title: { text: pc2Pct !== null ? `PC2 (${pc2Pct}%)` : "PC2" }
             },
             tooltip: {
                 formatter: function() {
@@ -2459,8 +2464,11 @@
         SignalML.toast("Downloading IDEC cluster probabilities CSV...", "success");
     }
 
-    document.addEventListener("DOMContentLoaded", () => {
+    document.addEventListener("DOMContentLoaded", async () => {
         nnEditorInstance = new NNEditor("nn-canvas");
+        if (window.SignalML && window.SignalML.ready) {
+            await SignalML.ready;
+        }
         populateSavedModelsDropdown(null, true);
         populateDatasetContextDropdown();
 

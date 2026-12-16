@@ -9,6 +9,7 @@ class SignalViewer {
         this.totalSamples = 0;
         this.overlayIndices = [0];
         this.isOverlayMode = false;
+        this._waveformSeq = 0;
         this.init();
     }
 
@@ -51,6 +52,7 @@ class SignalViewer {
     }
 
     async loadWaveforms() {
+        const seq = ++this._waveformSeq;
         const indices = this.isOverlayMode ? this.overlayIndices : [this.currentIndex];
         try {
             const res = await fetch("/api/signals/waveform", {
@@ -64,6 +66,7 @@ class SignalViewer {
             });
 
             const data = await SignalML.safeJson(res);
+            if (seq !== this._waveformSeq) return;
             if (!res.ok) {
                 SignalML.toast(`Failed to load waveforms: ${data.detail || data.error || res.statusText}`, "error");
                 return;
@@ -76,11 +79,13 @@ class SignalViewer {
             }
             this.updateNavigationUI();
         } catch (e) {
+            if (seq !== this._waveformSeq) return;
             SignalML.toast(`Error: ${e.message}`, "error");
         }
     }
 
     renderSeries(waveforms) {
+        if (!this.chart || !Array.isArray(this.chart.series)) return;
         while (this.chart.series.length > 0) {
             this.chart.series[0].remove(false);
         }
@@ -165,6 +170,7 @@ class SignalViewer {
     }
 
     async loadGroupAnalysis(labelValue = null) {
+        const seq = ++this._waveformSeq;
         try {
             const payload = {
                 dataset_id: this.datasetId,
@@ -182,10 +188,13 @@ class SignalViewer {
             });
 
             const data = await SignalML.safeJson(res);
+            if (seq !== this._waveformSeq) return;
             if (!res.ok) {
                 SignalML.toast(`Group analysis failed: ${data.detail || data.error || res.statusText}`, "error");
                 return;
             }
+
+            if (!this.chart || !Array.isArray(this.chart.series)) return;
 
             // Clear chart
             while (this.chart.series.length > 0) {

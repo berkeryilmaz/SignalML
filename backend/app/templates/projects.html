@@ -85,37 +85,49 @@
     let projectsCache = [];
 
     async function loadProjectsTable() {
-        const res = await fetch("/api/projects");
-        if (res.ok) {
+        const tbody = document.getElementById("projects-tbody");
+        try {
+            const res = await fetch("/api/projects");
+            if (!res.ok) {
+                const err = await SignalML.safeJson(res);
+                throw new Error(err.detail || `HTTP ${res.status}`);
+            }
             const data = await SignalML.safeJson(res);
             projectsCache = Array.isArray(data) ? data : [];
-            const tbody = document.getElementById("projects-tbody");
             if (projectsCache.length === 0) {
                 tbody.innerHTML = `<tr><td colspan="5" class="text-center text-muted">No projects found.</td></tr>`;
                 return;
             }
             tbody.innerHTML = projectsCache.map(p => {
                 const isActive = p.id === SignalML.currentProjectId;
-                const safeName = p.name.replace(/'/g, "\\'");
-                const safeDesc = (p.description || "").replace(/'/g, "\\'").replace(/\n/g, " ");
                 const trClass = isActive ? ' class="is-selected"' : '';
+                const safeId = SignalML.escapeHtml(p.id);
+                const safeName = SignalML.escapeHtml(p.name);
+                const safeDesc = p.description ? SignalML.escapeHtml(p.description) : "—";
+                const safeDate = p.created_at ? SignalML.escapeHtml(new Date(p.created_at).toLocaleString()) : "—";
                 return `
                     <tr${trClass}>
-                        <td><strong>${p.name}</strong> ${isActive ? '<span class="status-badge success ml-1">Active</span>' : ''}</td>
-                        <td class="mono text-muted text-sm">${p.id}</td>
-                        <td class="text-secondary">${p.description || "—"}</td>
-                        <td class="mono text-muted text-sm">${new Date(p.created_at).toLocaleString()}</td>
+                        <td><strong>${safeName}</strong> ${isActive ? '<span class="status-badge success ml-1">Active</span>' : ''}</td>
+                        <td class="mono text-muted text-sm">${safeId}</td>
+                        <td class="text-secondary">${safeDesc}</td>
+                        <td class="mono text-muted text-sm">${safeDate}</td>
                         <td>
                             <div class="row">
-                                ${!isActive ? `<button type="button" class="btn btn-secondary btn-sm" onclick="SignalML.switchProject('${p.id}')">Switch</button>` : '<span class="badge badge-accent">Active</span>'}
-                                <button type="button" class="btn btn-secondary btn-sm" onclick="openEditModal('${p.id}', '${safeName}', '${safeDesc}')" title="Edit Name & Description">${SignalML.icon('pencil', 'icon-xs')} <span>Edit</span></button>
-                                <button type="button" class="btn btn-secondary btn-sm" onclick="duplicateProjectRow('${p.id}')" title="Duplicate Project">${SignalML.icon('copy', 'icon-xs')} <span>Duplicate</span></button>
-                                <button type="button" class="btn btn-danger btn-sm" onclick="openDeleteModal('${p.id}', '${safeName}')" title="Delete Project">${SignalML.icon('trash', 'icon-xs')} <span>Delete</span></button>
+                                ${!isActive ? `<button type="button" class="btn btn-secondary btn-sm" data-action="switch" data-project-id="${safeId}">Switch</button>` : '<span class="badge badge-accent">Active</span>'}
+                                <button type="button" class="btn btn-secondary btn-sm" data-action="edit" data-project-id="${safeId}" title="Edit Name & Description">${SignalML.icon('pencil', 'icon-xs')} <span>Edit</span></button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-action="duplicate" data-project-id="${safeId}" title="Duplicate Project">${SignalML.icon('copy', 'icon-xs')} <span>Duplicate</span></button>
+                                <button type="button" class="btn btn-danger btn-sm" data-action="delete" data-project-id="${safeId}" title="Delete Project">${SignalML.icon('trash', 'icon-xs')} <span>Delete</span></button>
                             </div>
                         </td>
                     </tr>
                 `;
             }).join("");
+        } catch (e) {
+            console.error("Failed to load projects", e);
+            if (tbody) {
+                tbody.innerHTML = `<tr><td colspan="5" class="text-center text-danger">Failed to load projects: ${SignalML.escapeHtml(e.message || "Network error")}</td></tr>`;
+            }
+            SignalML.toast(`Failed to load projects: ${e.message || "Network error"}`, "error");
         }
     }
 
@@ -149,7 +161,7 @@
     function openDeleteModal(id, name) {
         document.getElementById("delete-project-id").value = id;
         document.getElementById("delete-confirm-text").innerHTML = `
-            Are you sure you want to delete project <strong>"${name}"</strong>?<br/>
+            Are you sure you want to delete project <strong>"${SignalML.escapeHtml(name)}"</strong>?<br/>
             <span class="text-danger text-sm mt-2 block">
                 All associated datasets, neural network models, and training logs will be permanently deleted from disk.
             </span>
@@ -177,6 +189,50 @@
         }
     }
 
-    document.addEventListener("DOMContentLoaded", loadProjectsTable);
+    document.addEventListener("DOMContentLoaded", async () => {
+        const tbody = document.getElementById("projects-tbody");
+        if (tbody) {
+            tbody.addEventListener("click", (e) => {
+                const btn = e.target.closest("button[data-action]");
+                if (!btn) return;
+                const action = btn.getAttribute("data-action");
+                const id = btn.getAttribute("data-project-id");
+                if (!id) return;
+                const proj = projectsCache.find(p => String(p.id) === String(id));
+                if (action === "switch") {
+                    SignalML.switchProject(id);
+                } else if (action === "edit") {
+                    openEditModal(id, proj ? proj.name : "", proj ? (proj.description || "") : "");
+                } else if (action === "duplicate") {
+                    duplicateProjectRow(id);
+                } else if (action === "delete") {
+                    openDeleteModal(id, proj ? proj.name : id);
+                }
+            });
+        }
+
+        ["edit-project-modal", "delete-project-modal"].forEach(modalId => {
+            const modalEl = document.getElementById(modalId);
+            if (modalEl) {
+                modalEl.addEventListener("click", (e) => {
+                    if (e.target === modalEl) {
+                        modalEl.style.display = "none";
+                    }
+                });
+            }
+        });
+
+        document.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") {
+                closeEditModal();
+                closeDeleteModal();
+            }
+        });
+
+        if (window.SignalML && window.SignalML.ready) {
+            await SignalML.ready;
+        }
+        await loadProjectsTable();
+    });
 </script>
 {% endblock %}
