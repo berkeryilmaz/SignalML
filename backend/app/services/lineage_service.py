@@ -1,0 +1,1548 @@
+"""
+Lineage, Research Flow DAG, Provenance Reporting, and Raw Signal Alignment/Export Service.
+
+Provides:
+  - Project-wide Research Flow DAG across raw files, datasets, preprocessing, splits,
+    balancing, models, training runs, extracted features, clusterings, sub-clusterings,
+    and merged clusterings.
+  - Entity-specific upstream provenance subgraphs, chronological step lists, and
+    academic Methods & Provenance reports (Markdown + JSON).
+  - Exact hop-by-hop row alignment from any clustering/sub-clustering run back to its
+    root raw dataset (or any ancestor signal dataset), with full retroactive fallback
+    for legacy datasets that lack `source_row_indices`.
+  - Raw/ancestor signal export joined with cluster assignments, probabilities,
+    ground truth, and extra metadata columns as CSV or compressed NPZ.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import re
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from app.core.config import DATASETS_DIR, resolve_storage_path
+from app.core.database import get_db_connection
+from app.core.responses import sanitize_for_json
+from app.services.data_manager import DataManager
+
+
+VALID_ENTITY_TYPES = ("clustering", "dataset", "feature", "training_run", "model")
+
+_STAGE_LABELS = {
+    "raw_file": "Raw Source File",
+    "raw_dataset": "Raw Dataset",
+    "signal_processing": "Signal Processing",
+    "signal_processed": "Signal Processing",
+    "split": "Dataset Split",
+    "balance": "Dataset Balancing",
+    "balanced": "Dataset Balancing",
+    "workflow_dataset": "Workflow Dataset",
+    "model": "Model Architecture",
+    "training_run": "Model Training",
+    "feature_extraction": "Feature Extraction",
+    "feature_dataset": "Feature Dataset",
+    "clustering": "Clustering",
+    "subclustering": "Sub-Clustering",
+    "merged_clustering": "Merged Clustering",
+}
+
+
+def _safe_json_loads(raw: Any, default: Any = None) -> Any:
+    if raw is None:
+        return default if default is not None else {}
+    if isinstance(raw, (dict, list)):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return default if default is not None else {}
+        try:
+            return json.loads(s)
+        except Exception:
+            return default if default is not None else {}
+    return default if default is not None else {}
+
+
+def _raw_file_node_id(filename: str) -> str:
+    digest = hashlib.sha1(filename.encode("utf-8")).hexdigest()[:12]
+    return f"raw_file:{digest}"
+
+
+def _format_shape(rows: Optional[int], cols: Optional[int]) -> Optional[str]:
+    if rows is None:
+        return None
+    if cols is not None and cols > 0:
+        return f"{int(rows)} × {int(cols)}"
+    return f"{int(rows)}"
+
+
+def _resolve_dataset_npz_path(record: Dict[str, Any]) -> Optional[Path]:
+    fpath = resolve_storage_path(record.get("file_path"))
+    if fpath and fpath.exists():
+        return fpath
+    ds_id = str(record.get("id") or record.get("dataset_id") or "")
+    proj_id = str(record.get("project_id") or "")
+    if ds_id and proj_id:
+        cand = DATASETS_DIR / proj_id / f"{ds_id}.npz"
+        if cand.exists():
+            return cand
+    return None
+
+
+def _decode_str_array(arr: Any) -> List[str]:
+    out: List[str] = []
+    for item in arr:
+        if isinstance(item, (bytes, np.bytes_)):
+            out.append(item.decode("utf-8", errors="replace"))
+        else:
+            out.append(str(item))
+    return out
+
+
+def _dataset_kind_to_node_kind(kind: str) -> str:
+    mapping = {
+        "raw_dataset": "raw_dataset",
+        "signal_processed": "signal_processing",
+        "split": "split",
+        "balanced": "balance",
+        "feature_dataset": "feature_dataset",
+        "workflow_dataset": "workflow_dataset",
+    }
+    return mapping.get(kind, "raw_dataset")
+
+
+def _extract_signal_columns(meta: Dict[str, Any], seq_len: int) -> List[str]:
+    candidates = []
+    ps = meta.get("pipeline_state")
+    if isinstance(ps, dict) and isinstance(ps.get("sequence_columns"), list):
+        candidates.append(ps["sequence_columns"])
+    if isinstance(meta.get("sequence_columns"), list):
+        candidates.append(meta["sequence_columns"])
+    if isinstance(meta.get("columns"), list):
+        candidates.append(meta["columns"])
+    for cand in candidates:
+        if len(cand) == seq_len:
+            return [str(c) for c in cand]
+    return [f"raw_s{i}" for i in range(seq_len)]
+
+
+def _sanitize_slug(text: str, fallback: str = "export") -> str:
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text or "").strip()).strip("._-")
+    return clean[:64] if clean else fallback
+
+
+class LineageService:
+    """Builds project research flow DAGs, entity lineage reports, and raw signal alignments."""
+
+    @staticmethod
+    def get_project_research_flow(project_id: str) -> Dict[str, Any]:
+        """
+        Queries all artifacts in a project and builds a typed, staged DAG
+        connecting raw files -> datasets -> preprocessing/splits/balancing ->
+        models/training -> feature extraction -> clustering -> subclustering/merges.
+        """
+        with get_db_connection() as conn:
+            proj = conn.execute("SELECT id, name FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if not proj:
+                raise ValueError(f"Project '{project_id}' not found.")
+
+            ds_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM datasets WHERE project_id = ? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()]
+            model_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM models WHERE project_id = ? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()]
+            run_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM training_runs WHERE project_id = ? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()]
+            feat_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM features WHERE project_id = ? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()]
+            clust_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM clusterings WHERE project_id = ? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()]
+            wf_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM workflows WHERE project_id = ? ORDER BY created_at ASC", (project_id,)
+            ).fetchall()]
+
+        nodes: List[Dict[str, Any]] = []
+        node_ids: set = set()
+        edges: List[Dict[str, Any]] = []
+        edge_keys: set = set()
+
+        def _add_node(node: Dict[str, Any]) -> None:
+            nid = node["id"]
+            if nid not in node_ids:
+                node_ids.add(nid)
+                nodes.append(node)
+
+        def _add_edge(source: str, target: str, relation: str, label: str = "") -> None:
+            if not source or not target or source == target:
+                return
+            key = (source, target, relation)
+            if key in edge_keys:
+                return
+            edge_keys.add(key)
+            edges.append({
+                "id": f"e:{source}->{target}:{relation}",
+                "source": source,
+                "target": target,
+                "relation": relation,
+                "label": label or relation.replace("_", " "),
+            })
+
+        ds_by_id: Dict[str, Dict[str, Any]] = {str(d["id"]): d for d in ds_rows}
+        model_by_id: Dict[str, Dict[str, Any]] = {str(m["id"]): m for m in model_rows}
+        feat_by_id: Dict[str, Dict[str, Any]] = {str(f["id"]): f for f in feat_rows}
+        clust_by_id: Dict[str, Dict[str, Any]] = {str(c["id"]): c for c in clust_rows}
+
+        raw_files_seen: Dict[str, str] = {}
+        derived_dataset_targets: List[Dict[str, Any]] = []
+
+        # 1. Datasets (Stage 0 raw_file, Stage 1 raw_dataset, Stage 2 derived, Stage 4 feature_dataset)
+        for d in ds_rows:
+            ds_id = str(d["id"])
+            meta = _safe_json_loads(d.get("metadata_json"), {})
+            lineage = DataManager.resolve_full_dataset_lineage(ds_id)
+            self_entry = lineage[-1] if lineage else {
+                "kind": "raw_dataset",
+                "parent_dataset_id": None,
+                "parent_link_type": None,
+                "is_feature_dataset": False,
+                "original_filename": meta.get("original_filename"),
+            }
+            kind = self_entry.get("kind", "raw_dataset")
+            node_kind = _dataset_kind_to_node_kind(kind)
+            parent_ds_id = self_entry.get("parent_dataset_id")
+            parent_link_type = self_entry.get("parent_link_type")
+
+            if node_kind == "raw_dataset":
+                stage = 1
+            elif node_kind == "feature_dataset":
+                stage = 4
+            else:
+                stage = 2
+
+            params: Dict[str, Any] = {}
+            badges: List[str] = []
+            subtitle_parts: List[str] = []
+
+            if d.get("label_col"):
+                params["label_col"] = d["label_col"]
+            if meta.get("original_filename"):
+                params["original_filename"] = meta["original_filename"]
+
+            if node_kind == "signal_processing":
+                steps = meta.get("pipeline") or []
+                params["pipeline_steps"] = steps
+                subtitle_parts.append(f"{len(steps)} signal op(s)")
+                badges.append("Processed")
+            elif node_kind == "split":
+                sinfo = meta.get("split_info") or {}
+                params["split_info"] = sinfo
+                role = sinfo.get("split_role", "split")
+                subtitle_parts.append(f"Split: {role}")
+                if sinfo.get("seed") is not None:
+                    subtitle_parts.append(f"seed={sinfo['seed']}")
+                badges.append(str(role).upper())
+            elif node_kind == "balance":
+                binfo = meta.get("balance_info") or {}
+                params["balance_info"] = binfo
+                strat = binfo.get("strategy", "balanced")
+                subtitle_parts.append(f"Balance: {strat}")
+                if binfo.get("n_synthetic"):
+                    badges.append(f"{binfo['n_synthetic']} synth")
+                badges.append(str(strat))
+            elif node_kind == "feature_dataset":
+                feat_id = meta.get("source_feature_id") or meta.get("feature_id")
+                if feat_id:
+                    params["source_feature_id"] = feat_id
+                subtitle_parts.append("Saved feature dataset")
+                badges.append("Features")
+            elif node_kind == "workflow_dataset":
+                subtitle_parts.append("Workflow output")
+                badges.append("Workflow")
+            else:
+                if meta.get("original_filename"):
+                    subtitle_parts.append(str(meta["original_filename"]))
+                badges.append(str(d.get("file_format") or "npz").upper())
+
+            shape_str = _format_shape(d.get("row_count"), d.get("col_count"))
+            ds_node = {
+                "id": f"dataset:{ds_id}",
+                "entity_id": ds_id,
+                "entity_type": "dataset",
+                "node_kind": node_kind,
+                "label": str(d.get("name") or ds_id),
+                "subtitle": " · ".join(subtitle_parts) if subtitle_parts else _STAGE_LABELS.get(node_kind, "Dataset"),
+                "stage": stage,
+                "created_at": d.get("created_at"),
+                "params": params,
+                "metrics": meta.get("stats") if isinstance(meta.get("stats"), dict) else {},
+                "badges": badges,
+                "shape": shape_str,
+            }
+            _add_node(ds_node)
+
+            # Virtual Stage 0 raw_file node for root datasets with original_filename
+            if node_kind == "raw_dataset" and not parent_ds_id:
+                orig_fn = str(meta.get("original_filename") or "").strip()
+                if orig_fn:
+                    rf_id = _raw_file_node_id(orig_fn)
+                    if orig_fn not in raw_files_seen:
+                        raw_files_seen[orig_fn] = rf_id
+                        _add_node({
+                            "id": rf_id,
+                            "entity_id": orig_fn,
+                            "entity_type": "raw_file",
+                            "node_kind": "raw_file",
+                            "label": Path(orig_fn).name,
+                            "subtitle": orig_fn,
+                            "stage": 0,
+                            "created_at": d.get("created_at"),
+                            "params": {"original_filename": orig_fn, "file_format": d.get("file_format")},
+                            "metrics": {},
+                            "badges": ["Raw File"],
+                            "shape": None,
+                        })
+                    _add_edge(rf_id, f"dataset:{ds_id}", "ingested_as", "ingest")
+
+            # Link dataset -> parent dataset or feature
+            if node_kind == "feature_dataset":
+                feat_id = str(meta.get("source_feature_id") or meta.get("feature_id") or "").strip()
+                if feat_id and feat_id in feat_by_id:
+                    _add_edge(f"feature:{feat_id}", f"dataset:{ds_id}", "saved_as_dataset", "save as dataset")
+                elif parent_ds_id and parent_ds_id in ds_by_id:
+                    _add_edge(f"dataset:{parent_ds_id}", f"dataset:{ds_id}", "derived_from", "derive")
+            elif parent_ds_id and parent_ds_id in ds_by_id:
+                rel = parent_link_type or "derived_from"
+                lbl = {
+                    "signal_processing": "preprocess",
+                    "split": "split",
+                    "balance": "balance",
+                    "workflow": "workflow",
+                }.get(rel, "derive")
+                _add_edge(f"dataset:{parent_ds_id}", f"dataset:{ds_id}", rel, lbl)
+
+            if node_kind != "raw_dataset":
+                derived_dataset_targets.append({
+                    "entity_type": "dataset",
+                    "entity_id": ds_id,
+                    "node_id": f"dataset:{ds_id}",
+                    "label": ds_node["label"],
+                    "subtitle": ds_node["subtitle"],
+                    "node_kind": node_kind,
+                    "created_at": d.get("created_at"),
+                })
+
+        # 2. Models (Stage 3)
+        for m in model_rows:
+            mid = str(m["id"])
+            graph = _safe_json_loads(m.get("graph_json"), {})
+            summary = _safe_json_loads(m.get("summary_json"), {})
+            layer_nodes = graph.get("nodes") if isinstance(graph, dict) else []
+            layer_types = [str(n.get("type", "")) for n in (layer_nodes or []) if isinstance(n, dict)]
+            total_params = int(m.get("trainable_params") or 0) + int(m.get("non_trainable_params") or 0)
+            _add_node({
+                "id": f"model:{mid}",
+                "entity_id": mid,
+                "entity_type": "model",
+                "node_kind": "model",
+                "label": str(m.get("name") or mid),
+                "subtitle": f"{m.get('task_type') or 'model'} · {len(layer_types)} layers",
+                "stage": 3,
+                "created_at": m.get("created_at"),
+                "params": {
+                    "task_type": m.get("task_type"),
+                    "layer_count": len(layer_types),
+                    "layer_types": layer_types,
+                    "trainable_params": int(m.get("trainable_params") or 0),
+                    "non_trainable_params": int(m.get("non_trainable_params") or 0),
+                },
+                "metrics": {
+                    "total_params": total_params,
+                    "input_shape": summary.get("input_shape") if isinstance(summary, dict) else None,
+                    "output_shape": summary.get("output_shape") if isinstance(summary, dict) else None,
+                },
+                "badges": [str(m.get("task_type") or "model")],
+                "shape": f"{total_params:,} params" if total_params else None,
+            })
+
+        # 3. Training Runs (Stage 3)
+        for tr in run_rows:
+            tid = str(tr["id"])
+            mid = str(tr.get("model_id") or "")
+            ds_id = str(tr.get("dataset_id") or "")
+            cfg = _safe_json_loads(tr.get("config_json"), {})
+            hist = _safe_json_loads(tr.get("history_json"), {})
+            eval_res = _safe_json_loads(tr.get("evaluation_json"), {})
+
+            final_metrics: Dict[str, Any] = {}
+            if isinstance(hist, dict):
+                for mk, mv in hist.items():
+                    if isinstance(mv, list) and mv:
+                        final_metrics[f"final_{mk}"] = mv[-1]
+            if isinstance(eval_res, dict):
+                for ek, ev in eval_res.items():
+                    if isinstance(ev, (int, float, str, bool)):
+                        final_metrics[ek] = ev
+
+            model_name = model_by_id.get(mid, {}).get("name") or mid[:8]
+            epochs = cfg.get("epochs")
+            lr = cfg.get("learning_rate")
+            sub_parts = [str(tr.get("status") or "unknown")]
+            if epochs is not None:
+                sub_parts.append(f"{epochs} ep")
+            if lr is not None:
+                sub_parts.append(f"lr={lr}")
+
+            _add_node({
+                "id": f"training_run:{tid}",
+                "entity_id": tid,
+                "entity_type": "training_run",
+                "node_kind": "training_run",
+                "label": f"Train: {model_name}",
+                "subtitle": " · ".join(sub_parts),
+                "stage": 3,
+                "created_at": tr.get("created_at"),
+                "params": cfg,
+                "metrics": final_metrics,
+                "badges": [str(tr.get("status") or "unknown")],
+                "shape": f"{epochs} epochs" if epochs is not None else None,
+            })
+            if ds_id and ds_id in ds_by_id:
+                _add_edge(f"dataset:{ds_id}", f"training_run:{tid}", "trained_on", "train data")
+            if mid and mid in model_by_id:
+                _add_edge(f"training_run:{tid}", f"model:{mid}", "trains_model", "updates weights")
+
+        # 4. Feature Extractions (Stage 4)
+        for f in feat_rows:
+            fid = str(f["id"])
+            mid = str(f.get("model_id") or "")
+            ds_id = str(f.get("dataset_id") or "")
+            layer_id = str(f.get("layer_id") or "")
+            shape_val = _safe_json_loads(f.get("shape_json"), [])
+            sample_cnt = int(f.get("sample_count") or 0)
+            feat_dim = int(f.get("feature_dim") or 0)
+            model_name = model_by_id.get(mid, {}).get("name") or (mid[:8] if mid else "Model")
+
+            _add_node({
+                "id": f"feature:{fid}",
+                "entity_id": fid,
+                "entity_type": "feature",
+                "node_kind": "feature_extraction",
+                "label": f"Features ({layer_id or 'layer'})",
+                "subtitle": f"{model_name} · dim={feat_dim}",
+                "stage": 4,
+                "created_at": f.get("created_at"),
+                "params": {
+                    "model_id": mid,
+                    "dataset_id": ds_id,
+                    "layer_id": layer_id,
+                    "shape": shape_val,
+                },
+                "metrics": {
+                    "sample_count": sample_cnt,
+                    "feature_dim": feat_dim,
+                },
+                "badges": [layer_id] if layer_id else ["Features"],
+                "shape": _format_shape(sample_cnt, feat_dim),
+            })
+            if mid and mid in model_by_id:
+                _add_edge(f"model:{mid}", f"feature:{fid}", "extracts_features", "model")
+            if ds_id and ds_id in ds_by_id:
+                _add_edge(f"dataset:{ds_id}", f"feature:{fid}", "feature_input_dataset", "input signals")
+
+        # 5. Clusterings, Sub-clusterings, Merged Clusterings (Stage 5 & 6+)
+        clustering_targets: List[Dict[str, Any]] = []
+        for c in clust_rows:
+            cid = str(c["id"])
+            algo = str(c.get("algorithm") or "clustering")
+            run_kind = str(c.get("run_kind") or "standard").strip().lower()
+            h_depth = int(c.get("hierarchy_depth") or 0)
+            params = _safe_json_loads(c.get("params_json"), {})
+            metrics = _safe_json_loads(c.get("metrics_json"), {})
+            parent_cid = str(c.get("parent_clustering_id") or "").strip() or None
+            parent_clusters = _safe_json_loads(c.get("parent_clusters_json"), None)
+
+            if run_kind == "subcluster":
+                node_kind = "subclustering"
+                stage = 5 + max(1, h_depth)
+            elif run_kind in ("merged", "merge", "cluster_merge", "subcluster_merge"):
+                node_kind = "merged_clustering"
+                stage = 5 + max(1, h_depth)
+            else:
+                node_kind = "clustering"
+                stage = 5
+
+            n_clusters = metrics.get("n_clusters") or params.get("n_clusters")
+            sil = metrics.get("silhouette_score")
+            red_method = params.get("reduction_method") or "pca"
+            custom_name = params.get("name")
+            label = str(custom_name).strip() if custom_name else f"{algo.upper()} ({n_clusters} cl)" if n_clusters else algo.upper()
+
+            sub_parts = [algo.upper(), str(red_method).upper()]
+            if isinstance(sil, (int, float)):
+                sub_parts.append(f"sil={sil:.3f}")
+
+            badges = [algo.upper()]
+            if run_kind != "standard":
+                badges.append(run_kind)
+            if h_depth > 0:
+                badges.append(f"depth {h_depth}")
+
+            c_node = {
+                "id": f"clustering:{cid}",
+                "entity_id": cid,
+                "entity_type": "clustering",
+                "node_kind": node_kind,
+                "label": label,
+                "subtitle": " · ".join(sub_parts),
+                "stage": stage,
+                "created_at": c.get("created_at"),
+                "params": {
+                    **params,
+                    "algorithm": algo,
+                    "source_type": c.get("source_type"),
+                    "source_id": c.get("source_id"),
+                    "run_kind": run_kind,
+                    "hierarchy_depth": h_depth,
+                    "parent_clusters": parent_clusters,
+                },
+                "metrics": metrics,
+                "badges": badges,
+                "shape": f"{metrics.get('n_samples', '?')} × {n_clusters or '?'} cl" if metrics.get("n_samples") else None,
+            }
+            _add_node(c_node)
+
+            # Connect clustering to its parent clustering or source dataset/feature
+            if parent_cid and parent_cid in clust_by_id:
+                rel = "subcluster_of" if node_kind == "subclustering" else "merged_from"
+                lbl = f"split {parent_clusters}" if (node_kind == "subclustering" and parent_clusters) else rel.replace("_", " ")
+                _add_edge(f"clustering:{parent_cid}", f"clustering:{cid}", rel, lbl)
+
+            src_type = str(c.get("source_type") or "").strip().lower()
+            src_id = str(c.get("source_id") or "").strip()
+            if not parent_cid:
+                if src_type in ("features", "feature") and src_id in feat_by_id:
+                    _add_edge(f"feature:{src_id}", f"clustering:{cid}", "clustered_from", "features")
+                elif src_type in ("dataset", "processed") and src_id in ds_by_id:
+                    _add_edge(f"dataset:{src_id}", f"clustering:{cid}", "clustered_from", "dataset")
+
+            # Also link IDEC model if specified
+            idec_model_id = str(params.get("model_id") or "").strip()
+            if idec_model_id and idec_model_id in model_by_id:
+                _add_edge(f"model:{idec_model_id}", f"clustering:{cid}", "idec_model", "IDEC model")
+
+            clustering_targets.append({
+                "entity_type": "clustering",
+                "entity_id": cid,
+                "node_id": f"clustering:{cid}",
+                "label": c_node["label"],
+                "subtitle": c_node["subtitle"],
+                "node_kind": node_kind,
+                "created_at": c.get("created_at"),
+            })
+
+        focus_targets = sorted(
+            clustering_targets + derived_dataset_targets,
+            key=lambda x: str(x.get("created_at") or ""),
+            reverse=True,
+        )
+
+        summary = {
+            "project_name": proj["name"],
+            "raw_file_count": len(raw_files_seen),
+            "dataset_count": len(ds_rows),
+            "model_count": len(model_rows),
+            "training_run_count": len(run_rows),
+            "feature_count": len(feat_rows),
+            "clustering_count": len(clust_rows),
+            "workflow_count": len(wf_rows),
+            "total_nodes": len(nodes),
+            "total_edges": len(edges),
+        }
+
+        return sanitize_for_json({
+            "project_id": project_id,
+            "summary": summary,
+            "nodes": nodes,
+            "edges": edges,
+            "focus_targets": focus_targets,
+        })
+
+    @staticmethod
+    def _lookup_entity_project_and_active_dataset(
+        entity_type: str, entity_id: str
+    ) -> Tuple[str, Optional[str]]:
+        from app.services.clustering_service import ClusteringService
+
+        table_map = {
+            "clustering": "clusterings",
+            "dataset": "datasets",
+            "feature": "features",
+            "training_run": "training_runs",
+            "model": "models",
+        }
+        tbl = table_map[entity_type]
+        with get_db_connection() as conn:
+            row = conn.execute(f"SELECT * FROM {tbl} WHERE id = ?", (entity_id,)).fetchone()
+            if not row:
+                raise ValueError(f"{entity_type} '{entity_id}' not found.")
+            rec = dict(row)
+            project_id = str(rec["project_id"])
+
+            active_ds_id: Optional[str] = None
+            if entity_type == "dataset":
+                active_ds_id = entity_id
+            elif entity_type == "feature":
+                active_ds_id = str(rec.get("dataset_id") or "") or None
+            elif entity_type == "training_run":
+                active_ds_id = str(rec.get("dataset_id") or "") or None
+            elif entity_type == "clustering":
+                active_ds_id = ClusteringService._resolve_dataset_id(
+                    str(rec.get("source_type") or ""), str(rec.get("source_id") or "")
+                )
+            elif entity_type == "model":
+                tr = conn.execute(
+                    "SELECT dataset_id FROM training_runs WHERE model_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (entity_id,),
+                ).fetchone()
+                if tr and tr["dataset_id"]:
+                    active_ds_id = str(tr["dataset_id"])
+
+        return project_id, active_ds_id
+
+    @staticmethod
+    def _build_step_summary_text(node: Dict[str, Any]) -> str:
+        nk = node.get("node_kind", "")
+        params = node.get("params") or {}
+        metrics = node.get("metrics") or {}
+        shape = node.get("shape")
+
+        if nk == "raw_file":
+            return f"Source data file `{params.get('original_filename') or node.get('label')}`."
+        if nk == "raw_dataset":
+            return f"Registered dataset '{node.get('label')}' ({shape or 'unknown shape'})."
+        if nk == "signal_processing":
+            steps = params.get("pipeline_steps") or []
+            op_names = [str(s.get("op") or s.get("type") or s.get("name") or "op") for s in steps if isinstance(s, dict)]
+            ops_str = ", ".join(op_names) if op_names else "none"
+            return f"Applied {len(steps)} signal processing step(s) [{ops_str}] producing {shape or 'processed signals'}."
+        if nk == "split":
+            sinfo = params.get("split_info") or {}
+            return (
+                f"Created '{sinfo.get('split_role', 'split')}' split ({shape or ''}) "
+                f"with seed={sinfo.get('seed')}, shuffle={sinfo.get('shuffle')}, stratify={sinfo.get('stratify_applied')}."
+            )
+        if nk == "balance":
+            binfo = params.get("balance_info") or {}
+            return (
+                f"Balanced dataset using '{binfo.get('strategy', 'unknown')}' on columns "
+                f"{binfo.get('balance_columns') or []} (seed={binfo.get('seed')}, "
+                f"n_before={binfo.get('n_before')}, n_after={binfo.get('n_after')}, "
+                f"n_synthetic={binfo.get('n_synthetic', 0)})."
+            )
+        if nk == "model":
+            return (
+                f"Built {params.get('task_type') or 'neural'} model '{node.get('label')}' "
+                f"with {params.get('layer_count', 0)} layer(s) ({shape or '0 params'})."
+            )
+        if nk == "training_run":
+            return (
+                f"Trained model for {params.get('epochs', '?')} epoch(s) "
+                f"(batch_size={params.get('batch_size', '?')}, optimizer={params.get('optimizer', '?')}, "
+                f"lr={params.get('learning_rate', '?')}, status={node.get('badges', [''])[0]})."
+            )
+        if nk == "feature_extraction":
+            return (
+                f"Extracted latent features from layer '{params.get('layer_id', '?')}' "
+                f"({shape or 'unknown shape'})."
+            )
+        if nk == "feature_dataset":
+            return f"Saved extracted features as dataset '{node.get('label')}' ({shape or ''})."
+        if nk in ("clustering", "subclustering", "merged_clustering"):
+            algo = params.get("algorithm", "clustering")
+            red = params.get("reduction_method", "pca")
+            sil = metrics.get("silhouette_score")
+            sil_txt = f", silhouette={sil:.4f}" if isinstance(sil, (int, float)) else ""
+            return (
+                f"Ran {nk} using {str(algo).upper()} "
+                f"(n_clusters={metrics.get('n_clusters', params.get('n_clusters', '?'))}, "
+                f"projection={str(red).upper()}{sil_txt})."
+            )
+        return str(node.get("subtitle") or node.get("label") or "")
+
+    @staticmethod
+    def _build_methods_markdown(
+        target_node: Dict[str, Any],
+        steps: List[Dict[str, Any]],
+        ancestor_datasets: List[Dict[str, Any]],
+        project_id: str,
+    ) -> str:
+        lines: List[str] = [
+            f"# Methods & Provenance Report: {target_node.get('label')}",
+            "",
+            f"- **Project ID**: `{project_id}`",
+            f"- **Target Entity**: `{target_node.get('entity_type')}` (`{target_node.get('entity_id')}`)",
+            f"- **Stage**: {_STAGE_LABELS.get(target_node.get('node_kind', ''), target_node.get('node_kind', ''))}",
+            f"- **Generated (UTC)**: `{datetime.now(timezone.utc).isoformat()}`",
+            "",
+        ]
+        if ancestor_datasets:
+            lines.append("## Signal Dataset Lineage")
+            lines.append("")
+            for idx, ds in enumerate(ancestor_datasets, 1):
+                tags = []
+                if ds.get("is_root_raw"):
+                    tags.append("Root Raw")
+                if ds.get("is_active_source"):
+                    tags.append("Active Source")
+                tag_str = f" _({', '.join(tags)})_" if tags else ""
+                lines.append(
+                    f"{idx}. **{ds['name']}** (`{ds['dataset_id']}`){tag_str} — "
+                    f"{ds.get('stage_label', 'Dataset')}, shape `{ds.get('row_count', 0)} × {ds.get('col_count', 0)}`"
+                )
+            lines.append("")
+
+        lines.append("## Chronological Pipeline Steps")
+        lines.append("")
+        for st in steps:
+            lines.append(f"### Step {st['step_number']}: {st['stage_label']} — {st['title']}")
+            lines.append("")
+            lines.append(st["summary_text"])
+            if st.get("shape"):
+                lines.append(f"- **Shape**: `{st['shape']}`")
+            if st.get("created_at"):
+                lines.append(f"- **Created**: `{st['created_at']}`")
+            params = st.get("parameters") or {}
+            if params:
+                lines.append("- **Parameters**:")
+                lines.append("```json")
+                lines.append(json.dumps(sanitize_for_json(params), indent=2))
+                lines.append("```")
+            metrics = st.get("metrics") or {}
+            if metrics:
+                lines.append("- **Metrics**:")
+                lines.append("```json")
+                lines.append(json.dumps(sanitize_for_json(metrics), indent=2))
+                lines.append("```")
+            lines.append("")
+
+        return "\n".join(lines).strip() + "\n"
+
+    @staticmethod
+    def get_entity_lineage(entity_type: str, entity_id: str) -> Dict[str, Any]:
+        """
+        Extracts the upstream provenance subgraph, chronological step list,
+        ancestor signal datasets, and academic Methods report (Markdown + JSON)
+        for a given entity.
+        """
+        et = str(entity_type or "").strip().lower()
+        if et not in VALID_ENTITY_TYPES:
+            raise ValueError(
+                f"Invalid entity_type '{entity_type}'. Expected one of: {', '.join(VALID_ENTITY_TYPES)}."
+            )
+
+        project_id, active_ds_id = LineageService._lookup_entity_project_and_active_dataset(et, entity_id)
+        flow = LineageService.get_project_research_flow(project_id)
+
+        nodes_by_id = {n["id"]: n for n in flow["nodes"]}
+        target_id = f"{et}:{entity_id}"
+        target_node = nodes_by_id.get(target_id)
+        if not target_node:
+            raise ValueError(f"Entity '{target_id}' not found in project '{project_id}' research flow.")
+
+        # Build reverse adjacency map
+        incoming: Dict[str, List[Dict[str, Any]]] = {}
+        for e in flow["edges"]:
+            incoming.setdefault(e["target"], []).append(e)
+
+        # Traverse all upstream ancestors (BFS)
+        visited: set = {target_id}
+        queue: deque = deque([target_id])
+        while queue:
+            curr = queue.popleft()
+            for edge in incoming.get(curr, []):
+                src = edge["source"]
+                if src not in visited:
+                    visited.add(src)
+                    queue.append(src)
+
+        sub_nodes = [n for n in flow["nodes"] if n["id"] in visited]
+        sub_edges = [e for e in flow["edges"] if e["source"] in visited and e["target"] in visited]
+
+        # Topological sort with deterministic (stage, created_at, id) tie-breaking
+        indeg: Dict[str, int] = {n["id"]: 0 for n in sub_nodes}
+        outgoing: Dict[str, List[str]] = {n["id"]: [] for n in sub_nodes}
+        for e in sub_edges:
+            if e["source"] in indeg and e["target"] in indeg:
+                outgoing[e["source"]].append(e["target"])
+                indeg[e["target"]] += 1
+
+        def _sort_key(nid: str) -> Tuple[int, str, str]:
+            nd = nodes_by_id[nid]
+            return (int(nd.get("stage", 0)), str(nd.get("created_at") or ""), nid)
+
+        ready = sorted([nid for nid, deg in indeg.items() if deg == 0], key=_sort_key)
+        ordered_ids: List[str] = []
+        while ready:
+            nid = ready.pop(0)
+            ordered_ids.append(nid)
+            for nxt in outgoing.get(nid, []):
+                indeg[nxt] -= 1
+                if indeg[nxt] == 0:
+                    ready.append(nxt)
+                    ready.sort(key=_sort_key)
+        # Append any remaining nodes in case of unexpected cycle
+        if len(ordered_ids) < len(sub_nodes):
+            remaining = sorted([n["id"] for n in sub_nodes if n["id"] not in set(ordered_ids)], key=_sort_key)
+            ordered_ids.extend(remaining)
+
+        steps: List[Dict[str, Any]] = []
+        for idx, nid in enumerate(ordered_ids, 1):
+            nd = nodes_by_id[nid]
+            nk = nd.get("node_kind", "")
+            steps.append({
+                "step_number": idx,
+                "stage_label": _STAGE_LABELS.get(nk, nk.replace("_", " ").title()),
+                "node_kind": nk,
+                "entity_type": nd.get("entity_type"),
+                "entity_id": nd.get("entity_id"),
+                "title": nd.get("label"),
+                "created_at": nd.get("created_at"),
+                "summary_text": LineageService._build_step_summary_text(nd),
+                "parameters": nd.get("params") or {},
+                "metrics": nd.get("metrics") or {},
+                "shape": nd.get("shape"),
+            })
+
+        # Ancestor non-feature signal datasets
+        ancestor_datasets: List[Dict[str, Any]] = []
+        if active_ds_id:
+            full_chain = DataManager.resolve_full_dataset_lineage(active_ds_id)
+            signal_chain = [item for item in full_chain if not item.get("is_feature_dataset")]
+            for i, item in enumerate(signal_chain):
+                kind = item.get("kind", "raw_dataset")
+                ancestor_datasets.append({
+                    "dataset_id": item["dataset_id"],
+                    "name": item["name"],
+                    "stage_label": _STAGE_LABELS.get(kind, kind.replace("_", " ").title()),
+                    "kind": kind,
+                    "is_root_raw": (i == 0),
+                    "is_active_source": (i == len(signal_chain) - 1),
+                    "row_count": item.get("row_count", 0),
+                    "col_count": item.get("col_count", 0),
+                    "original_filename": item.get("original_filename"),
+                })
+
+        root_raw_dataset = ancestor_datasets[0] if ancestor_datasets else None
+        methods_markdown = LineageService._build_methods_markdown(
+            target_node=target_node,
+            steps=steps,
+            ancestor_datasets=ancestor_datasets,
+            project_id=project_id,
+        )
+        methods_json = {
+            "project_id": project_id,
+            "entity_type": et,
+            "entity_id": entity_id,
+            "target_label": target_node.get("label"),
+            "target_node_kind": target_node.get("node_kind"),
+            "root_raw_dataset": root_raw_dataset,
+            "ancestor_datasets": ancestor_datasets,
+            "steps": steps,
+        }
+
+        return sanitize_for_json({
+            "entity_type": et,
+            "entity_id": entity_id,
+            "project_id": project_id,
+            "target_node": target_node,
+            "subgraph": {
+                "nodes": [nodes_by_id[nid] for nid in ordered_ids],
+                "edges": sub_edges,
+            },
+            "steps": steps,
+            "ancestor_datasets": ancestor_datasets,
+            "root_raw_dataset": root_raw_dataset,
+            "methods_markdown": methods_markdown,
+            "methods_json": methods_json,
+        })
+
+    @staticmethod
+    def _align_child_to_parent_hop(
+        child_entry: Dict[str, Any],
+        parent_entry: Dict[str, Any],
+    ) -> Tuple[np.ndarray, np.ndarray, str]:
+        """
+        Computes mapping arrays `(child_to_parent_idx, child_is_synthetic, method)` of length `child_n`.
+        Uses persisted `source_row_indices` (+ `is_synthetic`) when present, otherwise
+        retroactively aligns via exact `sample_ids` FIFO queue matching with positional fallback
+        only when lengths match and both sides are default zero-indexed.
+        """
+        child_id = child_entry["dataset_id"]
+        parent_id = parent_entry["dataset_id"]
+        child_rec = DataManager.get_dataset(child_id) or child_entry
+        parent_rec = DataManager.get_dataset(parent_id) or parent_entry
+
+        child_path = _resolve_dataset_npz_path(child_rec)
+        parent_path = _resolve_dataset_npz_path(parent_rec)
+
+        child_n = int(child_rec.get("row_count") or 0)
+        parent_n = int(parent_rec.get("row_count") or 0)
+
+        child_sri: Optional[np.ndarray] = None
+        child_is_syn: Optional[np.ndarray] = None
+        child_sids: Optional[List[str]] = None
+
+        if child_path and child_path.exists():
+            with np.load(str(child_path), allow_pickle=False) as cnpz:
+                if "data" in cnpz and child_n <= 0:
+                    child_n = int(len(cnpz["data"]))
+                elif "X_seq" in cnpz and child_n <= 0:
+                    child_n = int(len(cnpz["X_seq"]))
+                if "source_row_indices" in cnpz:
+                    arr = np.asarray(cnpz["source_row_indices"], dtype=np.int64).reshape(-1)
+                    if child_n <= 0 or len(arr) == child_n:
+                        child_sri = arr
+                        child_n = len(arr)
+                if "is_synthetic" in cnpz:
+                    syn_arr = np.asarray(cnpz["is_synthetic"], dtype=bool).reshape(-1)
+                    if len(syn_arr) == child_n:
+                        child_is_syn = syn_arr
+                if "sample_ids" in cnpz:
+                    sids = _decode_str_array(cnpz["sample_ids"])
+                    if child_n <= 0 or len(sids) == child_n:
+                        child_sids = sids
+                        if child_n <= 0:
+                            child_n = len(sids)
+
+        parent_sids: Optional[List[str]] = None
+        if parent_path and parent_path.exists():
+            with np.load(str(parent_path), allow_pickle=False) as pnpz:
+                if "data" in pnpz and parent_n <= 0:
+                    parent_n = int(len(pnpz["data"]))
+                elif "X_seq" in pnpz and parent_n <= 0:
+                    parent_n = int(len(pnpz["X_seq"]))
+                if "sample_ids" in pnpz:
+                    psids = _decode_str_array(pnpz["sample_ids"])
+                    if parent_n <= 0 or len(psids) == parent_n:
+                        parent_sids = psids
+                        if parent_n <= 0:
+                            parent_n = len(psids)
+
+        # Fast path: persisted source_row_indices
+        if child_sri is not None:
+            syn_mask = child_is_syn if child_is_syn is not None else (child_sri < 0)
+            valid = (child_sri >= 0) & (child_sri < parent_n) & (~syn_mask)
+            mapped = np.where(valid, child_sri, -1).astype(np.int64)
+            return mapped, np.asarray(syn_mask, dtype=bool), "source_row_indices"
+
+        # Retroactive path: sample_ids FIFO queue matching
+        if child_sids is None:
+            try:
+                child_sids = DataManager.load_sample_ids(child_id, expected_count=child_n or None)
+                child_n = len(child_sids)
+            except Exception:
+                child_sids = [str(i) for i in range(child_n)]
+        if parent_sids is None:
+            try:
+                parent_sids = DataManager.load_sample_ids(parent_id, expected_count=parent_n or None)
+                parent_n = len(parent_sids)
+            except Exception:
+                parent_sids = [str(i) for i in range(parent_n)]
+
+        child_meta = child_entry.get("metadata") or {}
+        is_balanced = bool(
+            child_entry.get("kind") == "balanced"
+            or (isinstance(child_meta.get("balance_info"), dict) and child_meta["balance_info"])
+        )
+
+        # Positional fallback only when lengths match and both are default zero-indexed (and not balanced)
+        if (
+            not is_balanced
+            and len(child_sids) == len(parent_sids)
+            and DataManager._is_default_zero_indexed(child_sids)
+            and DataManager._is_default_zero_indexed(parent_sids)
+        ):
+            return np.arange(len(child_sids), dtype=np.int64), np.zeros(len(child_sids), dtype=bool), "positional"
+
+        parent_queues: Dict[str, deque] = {}
+        parent_first: Dict[str, int] = {}
+        for p_idx, sid in enumerate(parent_sids):
+            parent_queues.setdefault(sid, deque()).append(p_idx)
+            if sid not in parent_first:
+                parent_first[sid] = p_idx
+
+        mapped = np.full(len(child_sids), -1, dtype=np.int64)
+        syn_mask = np.zeros(len(child_sids), dtype=bool)
+        dup_re = re.compile(r"__dup\d+$")
+
+        for c_idx, sid in enumerate(child_sids):
+            if is_balanced and ("__syn" in sid or "_syn_" in sid):
+                syn_mask[c_idx] = True
+                mapped[c_idx] = -1
+                continue
+            q = parent_queues.get(sid)
+            if q:
+                mapped[c_idx] = q.popleft()
+                continue
+            if is_balanced:
+                base_sid = dup_re.sub("", sid)
+                if base_sid != sid and base_sid in parent_first:
+                    mapped[c_idx] = parent_first[base_sid]
+                else:
+                    syn_mask[c_idx] = True
+                    mapped[c_idx] = -1
+            else:
+                mapped[c_idx] = -1
+
+        return mapped, syn_mask, "sample_id_match"
+
+    @staticmethod
+    def align_clustering_to_dataset(
+        clustering_id: str,
+        target_dataset_id: Optional[str] = None,
+        signal_source: str = "raw",
+    ) -> Dict[str, Any]:
+        """
+        Aligns every row of a clustering/sub-clustering run to a target signal dataset
+        (defaulting to the root raw dataset in its lineage chain).
+        """
+        from app.services.clustering_service import ClusteringService
+
+        with get_db_connection() as conn:
+            row = conn.execute("SELECT * FROM clusterings WHERE id = ?", (clustering_id,)).fetchone()
+            if not row:
+                raise ValueError(f"Clustering run '{clustering_id}' not found.")
+            c_data = dict(row)
+
+        project_id = str(c_data["project_id"])
+        source_type = str(c_data["source_type"])
+        source_id = str(c_data["source_id"])
+        active_dataset_id = ClusteringService._resolve_dataset_id(source_type, source_id)
+        if not active_dataset_id:
+            raise ValueError(f"Could not resolve active dataset for clustering '{clustering_id}'.")
+
+        full_chain = DataManager.resolve_full_dataset_lineage(active_dataset_id)
+        signal_chain = [item for item in full_chain if not item.get("is_feature_dataset")]
+
+        available_stages: List[Dict[str, Any]] = []
+        for idx, item in enumerate(signal_chain):
+            kind = item.get("kind", "raw_dataset")
+            available_stages.append({
+                "dataset_id": item["dataset_id"],
+                "name": item["name"],
+                "kind": kind,
+                "stage_label": _STAGE_LABELS.get(kind, kind.replace("_", " ").title()),
+                "is_root_raw": (idx == 0),
+                "is_active_source": (idx == len(signal_chain) - 1),
+                "row_count": item.get("row_count", 0),
+                "col_count": item.get("col_count", 0),
+            })
+
+        mode = str(signal_source or "raw").strip().lower()
+        resolved_target_id: Optional[str] = None
+        if target_dataset_id and str(target_dataset_id).strip():
+            resolved_target_id = str(target_dataset_id).strip()
+            t_rec = DataManager.get_dataset(resolved_target_id)
+            if not t_rec:
+                raise ValueError(f"Target dataset '{resolved_target_id}' not found.")
+            if str(t_rec.get("project_id")) != project_id:
+                raise ValueError(
+                    f"Target dataset '{resolved_target_id}' does not belong to project '{project_id}'."
+                )
+        elif mode == "raw":
+            resolved_target_id = signal_chain[0]["dataset_id"] if signal_chain else active_dataset_id
+        elif mode in ("active", "processed"):
+            resolved_target_id = active_dataset_id
+        elif mode == "dataset":
+            raise ValueError("target_dataset_id is required when signal_source='dataset'.")
+        else:
+            raise ValueError(
+                f"Unsupported signal_source '{signal_source}'. Expected 'raw', 'active', 'processed', or 'dataset'."
+            )
+
+        # Load clustering NPZ
+        result_path = ClusteringService._extract_npz_path(c_data, clustering_id)
+        with np.load(str(result_path), allow_pickle=False) as npz:
+            cluster_labels = np.asarray(npz["cluster_labels"], dtype=np.int64).reshape(-1)
+            n_rows = int(len(cluster_labels))
+            c_source_row_indices = (
+                np.asarray(npz["source_row_indices"], dtype=np.int64).reshape(-1)
+                if "source_row_indices" in npz and len(npz["source_row_indices"]) == n_rows
+                else None
+            )
+            c_sample_ids = (
+                _decode_str_array(npz["sample_ids"])
+                if "sample_ids" in npz and len(npz["sample_ids"]) == n_rows
+                else None
+            )
+            confidence = (
+                np.asarray(npz["confidence"], dtype=np.float64).reshape(-1)
+                if "confidence" in npz and len(npz["confidence"]) == n_rows
+                else np.full(n_rows, np.nan, dtype=np.float64)
+            )
+            uncertainty = (
+                np.asarray(npz["uncertainty"], dtype=np.float64).reshape(-1)
+                if "uncertainty" in npz and len(npz["uncertainty"]) == n_rows
+                else np.full(n_rows, np.nan, dtype=np.float64)
+            )
+            probabilities = (
+                np.asarray(npz["probabilities"], dtype=np.float64)
+                if "probabilities" in npz and len(npz["probabilities"]) == n_rows
+                else None
+            )
+            cluster_ids = (
+                np.asarray(npz["cluster_ids"], dtype=np.int64).reshape(-1).tolist()
+                if "cluster_ids" in npz
+                else sorted(int(c) for c in np.unique(cluster_labels)) if n_rows > 0 else []
+            )
+            cluster_path_labels = (
+                _decode_str_array(npz["cluster_path_labels"])
+                if "cluster_path_labels" in npz and len(npz["cluster_path_labels"]) == n_rows
+                else None
+            )
+            parent_cluster_paths = (
+                _decode_str_array(npz["parent_cluster_paths"])
+                if "parent_cluster_paths" in npz and len(npz["parent_cluster_paths"]) == n_rows
+                else None
+            )
+            ground_truth = (
+                npz["ground_truth"]
+                if "ground_truth" in npz and len(npz["ground_truth"]) == n_rows
+                else None
+            )
+            lineage_meta = ClusteringService._parse_lineage_metadata(c_data, npz, None)
+
+        # Load active dataset row count & sample_ids
+        active_rec = DataManager.get_dataset(active_dataset_id)
+        if not active_rec:
+            raise ValueError(f"Active dataset '{active_dataset_id}' not found.")
+        active_n = int(active_rec.get("row_count") or 0)
+        try:
+            active_sids = DataManager.load_sample_ids(active_dataset_id, expected_count=active_n or None)
+            if active_n <= 0:
+                active_n = len(active_sids)
+        except Exception:
+            active_sids = [str(i) for i in range(active_n)]
+
+        # Step 0: Map clustering rows -> active_dataset rows
+        methods_used: List[str] = []
+        synthetic_mask = np.zeros(n_rows, dtype=bool)
+        if c_source_row_indices is not None:
+            valid0 = (c_source_row_indices >= 0) & (c_source_row_indices < active_n)
+            active_row_indices = np.where(valid0, c_source_row_indices, -1).astype(np.int64)
+            methods_used.append("source_row_indices")
+        elif n_rows == active_n and (
+            c_sample_ids is None
+            or c_sample_ids == active_sids
+            or (DataManager._is_default_zero_indexed(c_sample_ids) and DataManager._is_default_zero_indexed(active_sids))
+        ):
+            active_row_indices = np.arange(n_rows, dtype=np.int64)
+            methods_used.append("positional")
+        elif c_sample_ids is not None:
+            q_map: Dict[str, deque] = {}
+            for a_idx, sid in enumerate(active_sids):
+                q_map.setdefault(sid, deque()).append(a_idx)
+            active_row_indices = np.full(n_rows, -1, dtype=np.int64)
+            for r_idx, sid in enumerate(c_sample_ids):
+                q = q_map.get(sid)
+                if q:
+                    active_row_indices[r_idx] = q.popleft()
+            methods_used.append("sample_id_match")
+        else:
+            active_row_indices = np.where(
+                np.arange(n_rows) < active_n, np.arange(n_rows), -1
+            ).astype(np.int64)
+            methods_used.append("positional")
+
+        # Resolve canonical sample_ids for clustering rows
+        if c_sample_ids is not None and not DataManager._is_default_zero_indexed(c_sample_ids):
+            canonical_sample_ids = c_sample_ids
+        else:
+            canonical_sample_ids = []
+            for r_idx in range(n_rows):
+                a_idx = int(active_row_indices[r_idx])
+                if 0 <= a_idx < len(active_sids):
+                    canonical_sample_ids.append(str(active_sids[a_idx]))
+                elif c_sample_ids is not None and r_idx < len(c_sample_ids):
+                    canonical_sample_ids.append(str(c_sample_ids[r_idx]))
+                else:
+                    canonical_sample_ids.append(str(r_idx))
+
+        # Walk hop-by-hop from active_dataset_id up to resolved_target_id
+        chain_ids = [item["dataset_id"] for item in full_chain]
+        curr_indices = active_row_indices.copy()
+
+        if resolved_target_id == active_dataset_id:
+            if not methods_used:
+                methods_used.append("identity")
+        elif resolved_target_id in chain_ids and active_dataset_id in chain_ids:
+            t_pos = chain_ids.index(resolved_target_id)
+            a_pos = chain_ids.index(active_dataset_id)
+            if t_pos <= a_pos:
+                for hop_i in range(a_pos, t_pos, -1):
+                    child_entry = full_chain[hop_i]
+                    parent_entry = full_chain[hop_i - 1]
+                    hop_map, hop_syn, hop_method = LineageService._align_child_to_parent_hop(
+                        child_entry, parent_entry
+                    )
+                    methods_used.append(hop_method)
+                    next_indices = np.full(n_rows, -1, dtype=np.int64)
+                    for r_idx in range(n_rows):
+                        if synthetic_mask[r_idx]:
+                            continue
+                        ci = int(curr_indices[r_idx])
+                        if 0 <= ci < len(hop_map):
+                            if hop_syn[ci]:
+                                synthetic_mask[r_idx] = True
+                                next_indices[r_idx] = -1
+                            else:
+                                next_indices[r_idx] = int(hop_map[ci])
+                    curr_indices = next_indices
+            else:
+                # Target is downstream of active — fall back to sample_id matching
+                resolved_target_sids = DataManager.load_sample_ids(resolved_target_id)
+                q_map = {}
+                for t_idx, sid in enumerate(resolved_target_sids):
+                    q_map.setdefault(sid, deque()).append(t_idx)
+                curr_indices = np.full(n_rows, -1, dtype=np.int64)
+                for r_idx, sid in enumerate(canonical_sample_ids):
+                    q = q_map.get(sid)
+                    if q:
+                        curr_indices[r_idx] = q.popleft()
+                methods_used.append("sample_id_match")
+        else:
+            # Target dataset is outside the direct lineage chain (same project): align by sample_ids
+            target_sids = DataManager.load_sample_ids(resolved_target_id)
+            if (
+                len(canonical_sample_ids) == len(target_sids)
+                and DataManager._is_default_zero_indexed(canonical_sample_ids)
+                and DataManager._is_default_zero_indexed(target_sids)
+            ):
+                curr_indices = np.arange(n_rows, dtype=np.int64)
+                methods_used.append("positional")
+            else:
+                q_map = {}
+                for t_idx, sid in enumerate(target_sids):
+                    q_map.setdefault(sid, deque()).append(t_idx)
+                curr_indices = np.full(n_rows, -1, dtype=np.int64)
+                for r_idx, sid in enumerate(canonical_sample_ids):
+                    q = q_map.get(sid)
+                    if q:
+                        curr_indices[r_idx] = q.popleft()
+                methods_used.append("sample_id_match")
+
+        # Load target dataset signal matrix
+        sig_data, _, target_rec = DataManager.load_dataset_arrays(resolved_target_id)
+        if sig_data.ndim == 1:
+            sig_data = sig_data.reshape(1, -1)
+        elif sig_data.ndim > 2:
+            sig_data = sig_data.reshape(sig_data.shape[0], -1)
+        sig_matrix = np.asarray(sig_data, dtype=np.float64)
+        target_n, seq_len = int(sig_matrix.shape[0]), int(sig_matrix.shape[1])
+
+        target_meta = target_rec.get("metadata") if isinstance(target_rec.get("metadata"), dict) else _safe_json_loads(target_rec.get("metadata_json"), {})
+        signal_columns = _extract_signal_columns(target_meta, seq_len)
+
+        matched_mask = (curr_indices >= 0) & (curr_indices < target_n) & (~synthetic_mask)
+        target_row_indices = np.where(matched_mask, curr_indices, -1).astype(np.int64)
+
+        aligned_signals = np.full((n_rows, seq_len), np.nan, dtype=np.float64)
+        if np.any(matched_mask):
+            aligned_signals[matched_mask] = sig_matrix[target_row_indices[matched_mask]]
+
+        if "sample_id_match" in methods_used:
+            alignment_method = "sample_id_match"
+        elif "source_row_indices" in methods_used:
+            alignment_method = "source_row_indices"
+        elif resolved_target_id == active_dataset_id:
+            alignment_method = "identity"
+        else:
+            alignment_method = methods_used[-1] if methods_used else "positional"
+
+        matched_count = int(np.sum(matched_mask))
+        synthetic_count = int(np.sum(synthetic_mask))
+        unmatched_count = int(n_rows - matched_count)
+
+        is_root_raw = bool(available_stages and available_stages[0]["dataset_id"] == resolved_target_id)
+        target_dataset_info = {
+            "dataset_id": resolved_target_id,
+            "name": str(target_rec.get("name") or resolved_target_id),
+            "row_count": target_n,
+            "col_count": seq_len,
+            "is_root_raw": is_root_raw,
+            "is_active_source": (resolved_target_id == active_dataset_id),
+            "original_filename": target_meta.get("original_filename"),
+        }
+
+        return {
+            "clustering_id": clustering_id,
+            "project_id": project_id,
+            "clustering_record": c_data,
+            "active_dataset_id": active_dataset_id,
+            "target_dataset": target_dataset_info,
+            "available_stages": available_stages,
+            "signal_matrix": sig_matrix,
+            "aligned_signals": aligned_signals,
+            "signal_columns": signal_columns,
+            "matched_mask": matched_mask,
+            "synthetic_mask": synthetic_mask,
+            "target_row_indices": target_row_indices,
+            "active_row_indices": active_row_indices,
+            "alignment_method": alignment_method,
+            "alignment_stats": {
+                "total_samples": n_rows,
+                "matched_count": matched_count,
+                "unmatched_count": unmatched_count,
+                "synthetic_count": synthetic_count,
+            },
+            "cluster_labels": cluster_labels,
+            "sample_ids": canonical_sample_ids,
+            "confidence": confidence,
+            "uncertainty": uncertainty,
+            "probabilities": probabilities,
+            "cluster_ids": cluster_ids,
+            "cluster_path_labels": cluster_path_labels,
+            "parent_cluster_paths": parent_cluster_paths,
+            "ground_truth": ground_truth,
+            "lineage_meta": lineage_meta,
+        }
+
+    @staticmethod
+    def export_clustering_raw_signals(
+        clustering_id: str,
+        output_format: str = "csv",
+        signal_source: str = "raw",
+        target_dataset_id: Optional[str] = None,
+        cluster_labels: Optional[List[int]] = None,
+        filters: Optional[Dict[str, List[Any]]] = None,
+        exclude_filters: Optional[Dict[str, List[Any]]] = None,
+        extra_columns: Optional[List[str]] = None,
+        include_probabilities: bool = False,
+        include_ground_truth: bool = True,
+        include_unmatched: bool = False,
+    ) -> Tuple[bytes, str, str, Dict[str, Any]]:
+        """
+        Exports raw (or selected ancestor) signals aligned 1:1 with clustering assignments,
+        confidence/uncertainty, optional probabilities, ground truth, and extra columns
+        in CSV or compressed NPZ format.
+        """
+        from app.services.analysis_service import AnalysisService
+        from app.services.clustering_service import ClusteringService
+
+        fmt = str(output_format or "csv").strip().lower()
+        if fmt not in ("csv", "npz"):
+            raise ValueError(f"Unsupported output_format '{output_format}'. Expected 'csv' or 'npz'.")
+
+        aligned = LineageService.align_clustering_to_dataset(
+            clustering_id=clustering_id,
+            target_dataset_id=target_dataset_id,
+            signal_source=signal_source,
+        )
+
+        cl_labels: np.ndarray = aligned["cluster_labels"]
+        n_total = len(cl_labels)
+        matched_mask: np.ndarray = aligned["matched_mask"]
+        target_row_indices: np.ndarray = aligned["target_row_indices"]
+        active_row_indices: np.ndarray = aligned["active_row_indices"]
+        aligned_signals: np.ndarray = aligned["aligned_signals"]
+        signal_columns: List[str] = aligned["signal_columns"]
+        sample_ids: List[str] = aligned["sample_ids"]
+        confidence: np.ndarray = aligned["confidence"]
+        uncertainty: np.ndarray = aligned["uncertainty"]
+        probabilities: Optional[np.ndarray] = aligned["probabilities"]
+        cluster_ids: List[int] = aligned["cluster_ids"]
+        cluster_path_labels: Optional[List[str]] = aligned["cluster_path_labels"]
+        parent_cluster_paths: Optional[List[str]] = aligned["parent_cluster_paths"]
+        ground_truth: Optional[np.ndarray] = aligned["ground_truth"]
+        lineage_meta: Dict[str, Any] = aligned["lineage_meta"]
+        c_data: Dict[str, Any] = aligned["clustering_record"]
+        active_ds_id: str = aligned["active_dataset_id"]
+
+        # 1. Apply optional metadata filters
+        if filters or exclude_filters:
+            filter_res = AnalysisService.filter_clustering_rows(
+                clustering_id=clustering_id,
+                filters=filters,
+                exclude_filters=exclude_filters,
+            )
+            sel_indices = np.asarray(filter_res["matched_indices"], dtype=np.int64)
+            sel_indices = sel_indices[(sel_indices >= 0) & (sel_indices < n_total)]
+        else:
+            sel_indices = np.arange(n_total, dtype=np.int64)
+
+        # 2. Apply optional cluster_labels subsetting
+        if cluster_labels is not None and len(cluster_labels) > 0:
+            wanted = {int(c) for c in cluster_labels}
+            sel_indices = sel_indices[np.isin(cl_labels[sel_indices], list(wanted))]
+
+        # 3. Drop unmatched rows unless include_unmatched=True
+        if not include_unmatched:
+            sel_indices = sel_indices[matched_mask[sel_indices]]
+
+        n_selected = int(len(sel_indices))
+
+        # 4. Resolve extra columns aligned to active dataset / feature NPZ
+        feature_npz_path: Optional[Path] = None
+        if str(c_data.get("source_type") or "").strip().lower() in ("features", "feature"):
+            with get_db_connection() as conn:
+                frow = conn.execute(
+                    "SELECT file_path FROM features WHERE id = ?", (c_data["source_id"],)
+                ).fetchone()
+                if frow and frow["file_path"]:
+                    feature_npz_path = resolve_storage_path(frow["file_path"])
+
+        active_rec = DataManager.get_dataset(active_ds_id)
+        active_n = int(active_rec.get("row_count") or 0) if active_rec else None
+        extra_col_names, raw_extra_dict = DataManager.resolve_export_columns(
+            dataset_id=active_ds_id,
+            requested_extra_cols=extra_columns,
+            expected_count=active_n,
+            feature_npz_path=feature_npz_path,
+        )
+
+        aligned_extra: Dict[str, List[str]] = {}
+        for col in extra_col_names:
+            vals = raw_extra_dict.get(col, [])
+            col_out: List[str] = []
+            for r_idx in sel_indices.tolist():
+                a_idx = int(active_row_indices[r_idx])
+                if 0 <= a_idx < len(vals):
+                    col_out.append("" if vals[a_idx] is None else str(vals[a_idx]))
+                elif 0 <= r_idx < len(vals) and len(vals) == n_total:
+                    col_out.append("" if vals[r_idx] is None else str(vals[r_idx]))
+                else:
+                    col_out.append("")
+            aligned_extra[col] = col_out
+
+        # Hierarchical label metadata
+        is_hierarchical = bool(
+            cluster_path_labels is not None
+            or int(lineage_meta.get("hierarchy_depth") or 0) > 0
+            or str(lineage_meta.get("run_kind") or "standard") != "standard"
+        )
+        label_map = lineage_meta.get("cluster_label_map") or {}
+
+        has_probs = bool(include_probabilities and probabilities is not None and probabilities.ndim == 2)
+        has_gt = bool(include_ground_truth and ground_truth is not None)
+
+        target_ds_name = _sanitize_slug(aligned["target_dataset"]["name"], "raw")
+        src_slug = _sanitize_slug(signal_source or "raw", "raw")
+        filename = f"clustering_{clustering_id[:8]}_{src_slug}_{target_ds_name}.{fmt}"
+
+        summary_meta = {
+            "clustering_id": clustering_id,
+            "project_id": aligned["project_id"],
+            "signal_source": signal_source,
+            "target_dataset": aligned["target_dataset"],
+            "alignment_method": aligned["alignment_method"],
+            "alignment_stats": aligned["alignment_stats"],
+            "exported_row_count": n_selected,
+            "signal_length": len(signal_columns),
+            "extra_columns": extra_col_names,
+            "include_probabilities": has_probs,
+            "include_ground_truth": has_gt,
+            "include_unmatched": bool(include_unmatched),
+        }
+
+        if fmt == "csv":
+            headers: List[str] = ["input_id"]
+            headers.extend(extra_col_names)
+            headers.append("cluster_label")
+            if is_hierarchical:
+                headers.extend(["cluster_display_label", "cluster_path", "parent_cluster"])
+            headers.extend(["confidence", "uncertainty"])
+            if has_probs:
+                n_prob_cols = int(probabilities.shape[1])
+                prob_cids = cluster_ids if len(cluster_ids) == n_prob_cols else list(range(n_prob_cols))
+                headers.extend([f"prob_cluster_{cid}" for cid in prob_cids])
+            if has_gt:
+                headers.append("ground_truth")
+            headers.extend(["raw_signal_matched", "raw_dataset_row_idx"])
+            headers.extend(signal_columns)
+
+            buf = io.StringIO()
+            writer = csv.writer(buf, lineterminator="\n")
+            writer.writerow(headers)
+
+            for out_pos, r_idx in enumerate(sel_indices.tolist()):
+                cl_val = int(cl_labels[r_idx])
+                row: List[Any] = [sample_ids[r_idx]]
+                for col in extra_col_names:
+                    row.append(aligned_extra[col][out_pos])
+                row.append(cl_val)
+                if is_hierarchical:
+                    disp = ClusteringService._resolve_cluster_display_token(cl_val, label_map)
+                    cpath = cluster_path_labels[r_idx] if cluster_path_labels is not None else disp
+                    ppath = parent_cluster_paths[r_idx] if parent_cluster_paths is not None else ""
+                    row.extend([disp, cpath, ppath])
+
+                conf_v = float(confidence[r_idx])
+                unc_v = float(uncertainty[r_idx])
+                row.append(f"{conf_v:.6f}" if np.isfinite(conf_v) else "")
+                row.append(f"{unc_v:.6f}" if np.isfinite(unc_v) else "")
+
+                if has_probs:
+                    for p in probabilities[r_idx]:
+                        pf = float(p)
+                        row.append(f"{pf:.6f}" if np.isfinite(pf) else "")
+
+                if has_gt:
+                    gt_v = ground_truth[r_idx]
+                    if isinstance(gt_v, (bytes, np.bytes_)):
+                        row.append(gt_v.decode("utf-8", errors="replace"))
+                    else:
+                        row.append(str(gt_v))
+
+                is_m = bool(matched_mask[r_idx])
+                row.append(is_m)
+                row.append(int(target_row_indices[r_idx]) if is_m else -1)
+
+                sig_row = aligned_signals[r_idx]
+                for v in sig_row:
+                    vf = float(v)
+                    row.append(f"{vf:.6g}" if np.isfinite(vf) else "")
+                writer.writerow(row)
+
+            payload_bytes = buf.getvalue().encode("utf-8")
+            summary_meta["preview_columns"] = headers[:25]
+            return payload_bytes, "text/csv; charset=utf-8", filename, summary_meta
+
+        # NPZ output
+        npz_dict: Dict[str, Any] = {
+            "signals": aligned_signals[sel_indices],
+            "cluster_labels": cl_labels[sel_indices],
+            "sample_ids": np.array([sample_ids[i] for i in sel_indices.tolist()], dtype=str),
+            "confidence": confidence[sel_indices],
+            "uncertainty": uncertainty[sel_indices],
+            "raw_signal_matched": matched_mask[sel_indices].astype(bool),
+            "raw_dataset_row_idx": target_row_indices[sel_indices].astype(np.int64),
+            "signal_columns": np.array(signal_columns, dtype=str),
+            "metadata_json": np.array(json.dumps(sanitize_for_json(summary_meta))),
+        }
+        if has_probs:
+            npz_dict["probabilities"] = probabilities[sel_indices]
+        if cluster_path_labels is not None:
+            npz_dict["cluster_path_labels"] = np.array(
+                [cluster_path_labels[i] for i in sel_indices.tolist()], dtype=str
+            )
+        if has_gt:
+            npz_dict["ground_truth"] = ground_truth[sel_indices]
+        if aligned_extra:
+            npz_dict["extra_columns_json"] = np.array(json.dumps(aligned_extra))
+
+        bio = io.BytesIO()
+        np.savez_compressed(bio, **npz_dict)
+        summary_meta["preview_columns"] = list(npz_dict.keys())
+        return bio.getvalue(), "application/octet-stream", filename, summary_meta

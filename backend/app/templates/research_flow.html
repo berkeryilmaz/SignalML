@@ -1,0 +1,499 @@
+{% extends "base.html" %}
+{% block title %}Research Flow &amp; Signal Lineage — SignalML{% endblock %}
+
+{% block head %}
+<style>
+    .rf-controls-bar {
+        display: flex;
+        align-items: center;
+        gap: var(--space-2);
+        flex-wrap: wrap;
+    }
+    .rf-mode-toggle {
+        display: inline-flex;
+        padding: 2px;
+        border-radius: var(--radius-md, 6px);
+        background: var(--surface-3);
+        border: 1px solid var(--border-default);
+        gap: 2px;
+    }
+    .rf-mode-toggle .btn {
+        border: none;
+        box-shadow: none;
+    }
+    .rf-entity-select {
+        min-width: 260px;
+        max-width: 380px;
+    }
+    .rf-kpi-strip {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: var(--space-2);
+        margin-bottom: var(--space-4);
+    }
+    .rf-kpi-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 11px;
+        border-radius: var(--radius-md, 6px);
+        background: var(--surface-2);
+        border: 1px solid var(--border-subtle);
+        font-size: 12px;
+        color: var(--text-secondary);
+    }
+    .rf-kpi-pill strong {
+        color: var(--text-primary);
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-weight: 600;
+    }
+    .rf-kpi-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+    }
+    .rf-workspace-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 360px;
+        gap: var(--space-4);
+        align-items: stretch;
+        margin-bottom: var(--space-5);
+    }
+    .rf-workspace-grid.inspector-collapsed {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    @media (max-width: 1180px) {
+        .rf-workspace-grid {
+            grid-template-columns: minmax(0, 1fr);
+        }
+    }
+    .rf-dag-card {
+        display: flex;
+        flex-direction: column;
+        min-height: 520px;
+    }
+    .rf-dag-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        flex-wrap: wrap;
+        margin-bottom: var(--space-3);
+    }
+    .rf-dag-stage-wrap {
+        position: relative;
+        flex: 1 1 auto;
+        min-height: 460px;
+        height: 520px;
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md, 6px);
+        overflow: hidden;
+        user-select: none;
+        cursor: grab;
+    }
+    .rf-dag-stage-wrap.is-panning {
+        cursor: grabbing;
+    }
+    .rf-dag-svg {
+        width: 100%;
+        height: 100%;
+        display: block;
+    }
+    .rf-dag-hint {
+        position: absolute;
+        left: 12px;
+        bottom: 10px;
+        font-size: 11px;
+        color: var(--text-muted);
+        background: var(--surface-2);
+        border: 1px solid var(--border-subtle);
+        border-radius: 4px;
+        padding: 3px 8px;
+        pointer-events: none;
+        opacity: 0.9;
+    }
+    .rf-zoom-readout {
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        color: var(--text-muted);
+        min-width: 44px;
+        text-align: center;
+    }
+    .rf-inspector-card {
+        display: flex;
+        flex-direction: column;
+        max-height: 604px;
+        overflow: hidden;
+    }
+    .rf-inspector-body {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        padding-right: 4px;
+    }
+    .rf-kv-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+    }
+    .rf-kv-table th,
+    .rf-kv-table td {
+        padding: 5px 8px;
+        border-bottom: 1px solid var(--border-subtle);
+        text-align: left;
+        vertical-align: top;
+    }
+    .rf-kv-table th {
+        width: 38%;
+        color: var(--text-muted);
+        font-weight: 500;
+        word-break: break-word;
+    }
+    .rf-kv-table td {
+        color: var(--text-primary);
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        word-break: break-word;
+        white-space: pre-wrap;
+    }
+    .rf-tabs-bar {
+        display: flex;
+        align-items: center;
+        gap: var(--space-1);
+        border-bottom: 1px solid var(--border-subtle);
+        margin-bottom: var(--space-4);
+        flex-wrap: wrap;
+    }
+    .rf-tab-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 9px 14px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--text-secondary);
+        background: transparent;
+        border: none;
+        border-bottom: 2px solid transparent;
+        cursor: pointer;
+        transition: color 0.15s ease, border-color 0.15s ease;
+    }
+    .rf-tab-btn:hover {
+        color: var(--text-primary);
+    }
+    .rf-tab-btn.is-active {
+        color: var(--accent-text, var(--accent));
+        border-bottom-color: var(--accent);
+    }
+    .rf-tab-pane {
+        display: none;
+    }
+    .rf-tab-pane.is-active {
+        display: block;
+    }
+    .rf-timeline {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-3);
+        position: relative;
+    }
+    .rf-step-card {
+        background: var(--surface-2);
+        border: 1px solid var(--border-subtle);
+        border-left: 3px solid var(--accent);
+        border-radius: var(--radius-md, 6px);
+        padding: var(--space-4);
+    }
+    .rf-step-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: var(--space-2);
+        flex-wrap: wrap;
+        margin-bottom: var(--space-2);
+    }
+    .rf-step-num {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 2px 8px;
+        border-radius: 4px;
+        background: var(--accent-subtle);
+        color: var(--accent-text, var(--accent));
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        font-weight: 600;
+    }
+    .rf-step-summary {
+        font-size: 13px;
+        color: var(--text-secondary);
+        margin-bottom: var(--space-3);
+        line-height: 1.5;
+    }
+    .rf-metric-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: var(--space-2);
+    }
+    .rf-metric-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: 4px;
+        background: var(--surface-3);
+        border: 1px solid var(--border-subtle);
+        font-size: 11px;
+        color: var(--text-secondary);
+    }
+    .rf-metric-pill strong {
+        color: var(--text-primary);
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .rf-pipeline-ops {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 6px;
+    }
+    .rf-pipeline-op-row {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        padding: 5px 8px;
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: 4px;
+        font-size: 12px;
+    }
+    .rf-methods-pre {
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md, 6px);
+        padding: var(--space-4);
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        line-height: 1.6;
+        color: var(--text-primary);
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 520px;
+        overflow-y: auto;
+        margin: 0;
+    }
+    .rf-trace-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+        gap: var(--space-4);
+    }
+    .rf-trace-box {
+        background: var(--surface-2);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md, 6px);
+        padding: var(--space-4);
+    }
+    .rf-cluster-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 6px;
+    }
+    .rf-cluster-pill-check {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: var(--surface-3);
+        border: 1px solid var(--border-default);
+        font-size: 12px;
+        color: var(--text-primary);
+        cursor: pointer;
+    }
+    .rf-cluster-pill-check input {
+        margin: 0;
+    }
+    .rf-warn-banner {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 10px 12px;
+        border-radius: var(--radius-md, 6px);
+        background: var(--warning-subtle);
+        border: 1px solid var(--warning-border);
+        color: var(--warning-text);
+        font-size: 12px;
+        margin-top: var(--space-3);
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">Research Flow &amp; Signal Lineage</h1>
+        <p class="page-desc">Interactive project provenance DAG, step-by-step parameter recipes, academic Methods export, and 1:1 raw signal traceability</p>
+    </div>
+    <div class="page-actions rf-controls-bar">
+        <div class="rf-mode-toggle" role="group" aria-label="View mode">
+            <button type="button" id="rf-mode-overview-btn" class="btn btn-primary btn-sm" aria-pressed="true">
+                Project Overview (Full DAG)
+            </button>
+            <button type="button" id="rf-mode-isolated-btn" class="btn btn-ghost btn-sm" aria-pressed="false">
+                Isolated Experiment Lineage
+            </button>
+        </div>
+        <select id="rf-entity-select" class="form-control form-control-sm rf-entity-select" aria-label="Select target entity">
+            <option value="">Loading project entities...</option>
+        </select>
+        <button type="button" id="rf-refresh-btn" class="btn btn-secondary btn-sm" title="Reload project lineage">
+            {{ icon('refresh-cw', 'icon-sm') }}
+            <span>Refresh</span>
+        </button>
+    </div>
+</div>
+
+<!-- Summary KPI Strip -->
+<div id="rf-kpi-strip" class="rf-kpi-strip"></div>
+
+<!-- Empty State -->
+<div id="rf-empty-state" class="card" style="display: none;">
+    <div class="empty-state">
+        {{ icon('git-branch', 'icon-xl') }}
+        <div class="empty-state-title">No artifacts in this project yet</div>
+        <div class="empty-state-hint">
+            Register a dataset in <a href="/data-manager" class="text-accent">Data Manager</a>, preprocess signals, train a model, or run clustering to see the full research provenance DAG here.
+        </div>
+    </div>
+</div>
+
+<!-- Main Workspace -->
+<div id="rf-workspace" style="display: none;">
+    <div class="rf-workspace-grid" id="rf-workspace-grid">
+        <!-- Interactive SVG DAG Card -->
+        <div class="card rf-dag-card">
+            <div class="rf-dag-toolbar">
+                <div class="row gap-2 align-items-center flex-wrap">
+                    <span class="card-title mb-0">
+                        {{ icon('git-branch') }}
+                        <span id="rf-dag-title">Project Provenance DAG</span>
+                    </span>
+                    <span id="rf-dag-subtitle" class="badge"></span>
+                </div>
+                <div class="row gap-1 align-items-center flex-wrap">
+                    <button type="button" id="rf-zoom-out-btn" class="btn btn-secondary btn-xs" title="Zoom out">
+                        {{ icon('zoom-out', 'icon-xs') }}
+                    </button>
+                    <span id="rf-zoom-readout" class="rf-zoom-readout">100%</span>
+                    <button type="button" id="rf-zoom-in-btn" class="btn btn-secondary btn-xs" title="Zoom in">
+                        {{ icon('zoom-in', 'icon-xs') }}
+                    </button>
+                    <button type="button" id="rf-fit-btn" class="btn btn-secondary btn-xs" title="Fit graph to view">
+                        {{ icon('maximize-2', 'icon-xs') }}
+                        <span>Fit</span>
+                    </button>
+                    <button type="button" id="rf-reset-view-btn" class="btn btn-ghost btn-xs" title="Reset zoom and selection">
+                        {{ icon('rotate-ccw', 'icon-xs') }}
+                        <span>Reset</span>
+                    </button>
+                    <span style="width: 1px; height: 18px; background: var(--border-subtle); margin: 0 4px;"></span>
+                    <button type="button" id="rf-export-svg-btn" class="btn btn-secondary btn-xs" title="Download vector SVG">
+                        {{ icon('download', 'icon-xs') }}
+                        <span>Export SVG</span>
+                    </button>
+                    <button type="button" id="rf-export-png-btn" class="btn btn-secondary btn-xs" title="Download 2x publication PNG with white background">
+                        {{ icon('image', 'icon-xs') }}
+                        <span>Export PNG (2x)</span>
+                    </button>
+                </div>
+            </div>
+
+            <div id="rf-dag-stage-wrap" class="rf-dag-stage-wrap">
+                <svg id="rf-dag-svg" class="rf-dag-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Research Flow DAG"></svg>
+                <div class="rf-dag-hint">Scroll to zoom &middot; Drag canvas to pan &middot; Click any node to trace &amp; inspect</div>
+            </div>
+        </div>
+
+        <!-- Side Inspector Panel -->
+        <div class="card rf-inspector-card" id="rf-inspector-card">
+            <div class="row-between align-items-center mb-3">
+                <div class="card-title mb-0">
+                    {{ icon('info') }}
+                    <span>Parameters &amp; Metrics</span>
+                </div>
+                <button type="button" id="rf-clear-selection-btn" class="btn btn-ghost btn-xs" style="display: none;" title="Clear node selection">
+                    {{ icon('x', 'icon-xs') }}
+                    <span>Clear</span>
+                </button>
+            </div>
+            <div id="rf-inspector-body" class="rf-inspector-body">
+                <div class="text-sm text-muted">
+                    Select any node in the flowchart to inspect its full configuration, hyperparameters, shape, and metrics, or isolate its upstream lineage.
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Bottom Tabbed Analysis Panel -->
+    <div class="card">
+        <div class="rf-tabs-bar" role="tablist" aria-label="Lineage details">
+            <button type="button" class="rf-tab-btn is-active" data-rf-tab="recipe" role="tab" aria-selected="true">
+                {{ icon('list-ordered', 'icon-sm') }}
+                <span>Step-by-Step Recipe &amp; Parameters</span>
+            </button>
+            <button type="button" class="rf-tab-btn" data-rf-tab="methods" role="tab" aria-selected="false">
+                {{ icon('file-text', 'icon-sm') }}
+                <span>Academic Methods (Markdown / JSON)</span>
+            </button>
+            <button type="button" class="rf-tab-btn" data-rf-tab="raw-trace" role="tab" aria-selected="false">
+                {{ icon('audio-waveform', 'icon-sm') }}
+                <span>Raw Signal Trace &amp; Export</span>
+            </button>
+        </div>
+
+        <!-- Tab 1: Step-by-Step Recipe -->
+        <div id="rf-tab-recipe" class="rf-tab-pane is-active" role="tabpanel">
+            <div id="rf-recipe-content">
+                <div class="text-sm text-muted">Select a target entity to inspect its chronological recipe from raw file to final artifact.</div>
+            </div>
+        </div>
+
+        <!-- Tab 2: Academic Methods -->
+        <div id="rf-tab-methods" class="rf-tab-pane" role="tabpanel">
+            <div class="row-between align-items-center flex-wrap gap-2 mb-3">
+                <div class="text-sm text-secondary" id="rf-methods-subtitle">
+                    Reproducible Methods &amp; Provenance summary ready for manuscripts and lab notebooks.
+                </div>
+                <div class="row gap-2 flex-wrap">
+                    <button type="button" id="rf-copy-md-btn" class="btn btn-secondary btn-sm" disabled>
+                        {{ icon('copy', 'icon-sm') }}
+                        <span>Copy Markdown</span>
+                    </button>
+                    <button type="button" id="rf-download-md-btn" class="btn btn-secondary btn-sm" disabled>
+                        {{ icon('download', 'icon-sm') }}
+                        <span>Download .md</span>
+                    </button>
+                    <button type="button" id="rf-download-json-btn" class="btn btn-primary btn-sm" disabled>
+                        {{ icon('file-code', 'icon-sm') }}
+                        <span>Download .json</span>
+                    </button>
+                </div>
+            </div>
+            <pre id="rf-methods-preview" class="rf-methods-pre">Select a target entity to generate its Academic Methods report.</pre>
+        </div>
+
+        <!-- Tab 3: Raw Signal Trace & Export -->
+        <div id="rf-tab-raw-trace" class="rf-tab-pane" role="tabpanel">
+            <div id="rf-raw-trace-content">
+                <div class="text-sm text-muted">Select a clustering entity to trace its root raw signals and export aligned waveforms + cluster labels.</div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/js/research_flow.js"></script>
+{% endblock %}

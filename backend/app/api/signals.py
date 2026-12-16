@@ -296,6 +296,8 @@ def apply_and_save_pipeline(payload: SignalProcessRequest):
     )
 
     save_dict = {"data": processed_data}
+    if has_valid_indices and kept_indices is not None:
+        save_dict["source_row_indices"] = np.asarray(kept_indices, dtype=np.int64)
     if labels is not None and not row_identity_invalidated:
         if has_valid_indices and len(labels) == orig_rows:
             save_dict["labels"] = labels[kept_indices]
@@ -353,6 +355,7 @@ def apply_and_save_pipeline(payload: SignalProcessRequest):
     now = datetime.now(timezone.utc).isoformat()
     meta = {
         "original_dataset_id": payload.dataset_id,
+        "parent_dataset_id": payload.dataset_id,
         "pipeline": steps,
         "shape": list(processed_data.shape),
         "extra_columns": list(extra_cols.keys()) if extra_cols else [],

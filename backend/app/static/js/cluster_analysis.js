@@ -461,6 +461,8 @@
                 select.innerHTML = `<option value="">No clustering runs available</option>`;
                 document.getElementById("ca-empty-state").style.display = "block";
                 document.getElementById("ca-workspace").style.display = "none";
+                const rfLink = document.getElementById("ca-research-flow-link");
+                if (rfLink) rfLink.href = "/research-flow";
                 return;
             }
 
@@ -503,6 +505,10 @@
     async function selectClusteringRun(clusteringId) {
         if (!clusteringId) return;
         state.currentRunId = clusteringId;
+        const rfLink = document.getElementById("ca-research-flow-link");
+        if (rfLink) {
+            rfLink.href = `/research-flow?entity_type=clustering&entity_id=${encodeURIComponent(clusteringId)}`;
+        }
         state.filters = {};
         state.excludeFilters = {};
         state.distinctValuesCache = {};
@@ -2453,6 +2459,7 @@
                 showInLegend: true,
                 connectNulls: false,
                 zIndex: 5,
+                custom: { academicRole: "errorbar_whisker" },
                 data: whiskerPoints
             });
         }
@@ -2663,7 +2670,22 @@
                     states: { hover: { enabled: false } }
                 }
             },
-            series: [{ name: yTitle, data: points, zIndex: 4 }]
+            series: [{
+                name: yTitle,
+                data: points,
+                zIndex: 4,
+                custom: {
+                    academicRole: "heatmap",
+                    heatmapMeta: {
+                        minVal: Number.isFinite(minVal) ? minVal : null,
+                        maxVal: Number.isFinite(maxVal) ? maxVal : null,
+                        metricLabel: yTitle,
+                        fmtAgg: fmtAgg,
+                        xCount: xCats.length,
+                        yCount: yCats.length
+                    }
+                }
+            }]
         });
     }
 
@@ -2679,6 +2701,75 @@
         document.getElementById("ca-refresh-btn").addEventListener("click", () => {
             loadClusteringRuns();
         });
+
+        const exportRawBtn = document.getElementById("ca-export-raw-signals-btn");
+        if (exportRawBtn) {
+            exportRawBtn.addEventListener("click", async () => {
+                if (!state.currentRunId) {
+                    SignalML.toast("Select a clustering run first", "warning");
+                    return;
+                }
+                const cleanFilters = {};
+                Object.entries(state.filters || {}).forEach(([k, v]) => {
+                    if (Array.isArray(v) && v.length > 0) cleanFilters[k] = v;
+                });
+                const cleanExcludeFilters = {};
+                Object.entries(state.excludeFilters || {}).forEach(([k, v]) => {
+                    if (Array.isArray(v) && v.length > 0) cleanExcludeFilters[k] = v;
+                });
+
+                const payload = {
+                    output_format: "csv",
+                    signal_source: "raw",
+                    filters: Object.keys(cleanFilters).length > 0 ? cleanFilters : null,
+                    exclude_filters: Object.keys(cleanExcludeFilters).length > 0 ? cleanExcludeFilters : null,
+                    include_ground_truth: true,
+                    include_probabilities: false,
+                    include_unmatched: false
+                };
+
+                exportRawBtn.disabled = true;
+                try {
+                    const res = await fetch(
+                        `/api/lineage/clustering/${encodeURIComponent(state.currentRunId)}/export_raw_signals`,
+                        {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify(payload)
+                        }
+                    );
+                    if (!res.ok) {
+                        const errData = await SignalML.safeJson(res);
+                        SignalML.toast(`Raw signal export failed: ${errData.detail || errData.error || res.statusText}`, "error");
+                        return;
+                    }
+                    const blob = await res.blob();
+                    const cd = res.headers.get("Content-Disposition") || "";
+                    const match = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(cd);
+                    const filename = match ? decodeURIComponent(match[1]) : `raw_signals_clustered_${state.currentRunId.slice(0, 8)}.csv`;
+                    const matchedCount = res.headers.get("X-SignalML-Matched-Count");
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = filename;
+                    a.style.display = "none";
+                    document.body.appendChild(a);
+                    a.click();
+                    setTimeout(() => {
+                        if (a.parentNode) a.parentNode.removeChild(a);
+                        URL.revokeObjectURL(url);
+                    }, 1500);
+                    SignalML.toast(
+                        matchedCount !== null ? `Exported ${filename} (${matchedCount} matched rows)` : `Exported ${filename}`,
+                        "success"
+                    );
+                } catch (err) {
+                    SignalML.toast(`Export error: ${err.message}`, "error");
+                } finally {
+                    exportRawBtn.disabled = false;
+                }
+            });
+        }
 
         // Global Quick Cluster Filter Bar
         document.getElementById("ca-quick-cluster-bar").addEventListener("click", async (e) => {

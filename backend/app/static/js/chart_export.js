@@ -426,6 +426,233 @@
         }
     }
 
+    var heatmapClipSeq = 0;
+
+    var HEATMAP_RAMPS = {
+        okabe: ["#F2F8FC", "#0072B2"],
+        contrast: ["#F5F5F5", "#0000A8"],
+        gray: ["#F7F7F7", "#1A1A1A"],
+        original: ["#EBF4FF", "#0077E6"]
+    };
+
+    function hexToRgb(hex) {
+        var h = String(hex || "#000000").replace(/^#/, "");
+        if (h.length === 3) {
+            h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+        }
+        var n = parseInt(h, 16);
+        if (isNaN(n)) return [0, 0, 0];
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    }
+
+    function lerpHex(hexA, hexB, t) {
+        var c = Math.max(0, Math.min(1, isFinite(t) ? t : 0));
+        var a = hexToRgb(hexA);
+        var b = hexToRgb(hexB);
+        var r = Math.round(a[0] + (b[0] - a[0]) * c);
+        var g = Math.round(a[1] + (b[1] - a[1]) * c);
+        var bl = Math.round(a[2] + (b[2] - a[2]) * c);
+        return "#" +
+            (r < 16 ? "0" : "") + r.toString(16) +
+            (g < 16 ? "0" : "") + g.toString(16) +
+            (bl < 16 ? "0" : "") + bl.toString(16);
+    }
+
+    function isLightColor(hex) {
+        var rgb = hexToRgb(hex);
+        var lum = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255;
+        return lum >= 0.58;
+    }
+
+    function isHeatmapSeries(so, s, data) {
+        if (resolveAcademicRole(so, s) === "heatmap") return true;
+        if (s && s.type === "scatter" && Array.isArray(data)) {
+            for (var i = 0; i < data.length; i++) {
+                var pt = data[i];
+                if (pt && typeof pt === "object" && pt.cellFill != null && pt.cellLabel != null) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function injectHeatmapIntoSvg(clone, svgEl, hm) {
+        if (!clone || !svgEl || !hm || !Array.isArray(hm.points) || !hm.points.length) return;
+        var xAxis = clone.xAxis && clone.xAxis[0];
+        var yAxis = clone.yAxis && clone.yAxis[0];
+        if (!xAxis || !yAxis || typeof xAxis.toPixels !== "function" || typeof yAxis.toPixels !== "function") return;
+
+        var plotLeft = clone.plotLeft || 0;
+        var plotTop = clone.plotTop || 0;
+        var plotWidth = clone.plotWidth || 0;
+        var plotHeight = clone.plotHeight || 0;
+
+        var defs = svgEl.querySelector("defs");
+        if (!defs) {
+            defs = document.createElementNS(SVG_NS, "defs");
+            svgEl.insertBefore(defs, svgEl.firstChild || null);
+        }
+
+        var seq = ++heatmapClipSeq;
+        var clipId = "cex-hm-clip-" + seq;
+        var clipPath = document.createElementNS(SVG_NS, "clipPath");
+        clipPath.setAttribute("id", clipId);
+        var clipRect = document.createElementNS(SVG_NS, "rect");
+        clipRect.setAttribute("x", num(plotLeft));
+        clipRect.setAttribute("y", num(plotTop));
+        clipRect.setAttribute("width", num(plotWidth));
+        clipRect.setAttribute("height", num(plotHeight));
+        clipPath.appendChild(clipRect);
+        defs.appendChild(clipPath);
+
+        var ramp = HEATMAP_RAMPS[hm.palette] || HEATMAP_RAMPS.okabe;
+        var lowHex = ramp[0];
+        var highHex = ramp[1];
+        var hasRange = hm.minVal != null && hm.maxVal != null && isFinite(hm.minVal) && isFinite(hm.maxVal);
+        var span = (hasRange && hm.maxVal > hm.minVal) ? (hm.maxVal - hm.minVal) : 1;
+        var baseFontPx = hm.fontPx || 12;
+        var fontFamily = hm.fontFamily || FONT_STACKS.serif;
+        var showText = hm.points.length <= 120;
+
+        var cellGroup = document.createElementNS(SVG_NS, "g");
+        cellGroup.setAttribute("class", "cex-heatmap-cells");
+        cellGroup.setAttribute("clip-path", "url(#" + clipId + ")");
+
+        for (var i = 0; i < hm.points.length; i++) {
+            var pt = hm.points[i];
+            if (!pt || typeof pt !== "object") continue;
+
+            var x1 = xAxis.toPixels(pt.x - 0.5, false);
+            var x2 = xAxis.toPixels(pt.x + 0.5, false);
+            var y1 = yAxis.toPixels(pt.y - 0.5, false);
+            var y2 = yAxis.toPixels(pt.y + 0.5, false);
+
+            if (hm.xCount <= 1 || !isFinite(x1) || !isFinite(x2) || Math.abs(x2 - x1) < 1) {
+                x1 = plotLeft;
+                x2 = plotLeft + plotWidth;
+            }
+            if (hm.yCount <= 1 || !isFinite(y1) || !isFinite(y2) || Math.abs(y2 - y1) < 1) {
+                y1 = plotTop;
+                y2 = plotTop + plotHeight;
+            }
+
+            var rx = Math.min(x1, x2);
+            var ry = Math.min(y1, y2);
+            var rw = Math.max(1, Math.abs(x2 - x1));
+            var rh = Math.max(1, Math.abs(y2 - y1));
+
+            var isMissing = pt.val == null || !isFinite(pt.val);
+            var fill, textFill;
+            if (isMissing) {
+                fill = "#F0F0F0";
+                textFill = "#666666";
+            } else {
+                var nv = Number(pt.val);
+                var t = !hasRange ? 0.5 : (hm.maxVal === hm.minVal ? (nv > 0 ? 0.75 : 0) : (nv - hm.minVal) / span);
+                fill = lerpHex(lowHex, highHex, t);
+                textFill = isLightColor(fill) ? "#000000" : "#FFFFFF";
+            }
+
+            var rectEl = document.createElementNS(SVG_NS, "rect");
+            rectEl.setAttribute("x", num(rx));
+            rectEl.setAttribute("y", num(ry));
+            rectEl.setAttribute("width", num(rw));
+            rectEl.setAttribute("height", num(rh));
+            rectEl.setAttribute("fill", fill);
+            rectEl.setAttribute("stroke", "#FFFFFF");
+            rectEl.setAttribute("stroke-width", "0.8");
+            cellGroup.appendChild(rectEl);
+
+            if (showText && rw >= 16 && rh >= 11) {
+                var label = pt.cellLabel != null ? String(pt.cellLabel) : (isMissing ? "\u2014" : fmtTick(Number(pt.val)));
+                var fontSize = Math.min(baseFontPx * 0.9, rw < 34 ? 8 : baseFontPx * 0.9);
+                var textEl = document.createElementNS(SVG_NS, "text");
+                textEl.setAttribute("x", num(rx + rw / 2));
+                textEl.setAttribute("y", num(ry + rh / 2));
+                textEl.setAttribute("text-anchor", "middle");
+                textEl.setAttribute("dominant-baseline", "central");
+                textEl.setAttribute("fill", textFill);
+                textEl.setAttribute("font-family", fontFamily);
+                textEl.setAttribute("font-size", num(fontSize) + "px");
+                textEl.setAttribute("font-weight", "600");
+                textEl.textContent = label;
+                cellGroup.appendChild(textEl);
+            }
+        }
+
+        var seriesGroup = svgEl.querySelector(".highcharts-series-group") || svgEl;
+        seriesGroup.appendChild(cellGroup);
+
+        if (hm.showColorbar && hasRange) {
+            var gradId = "cex-hm-grad-" + seq;
+            var grad = document.createElementNS(SVG_NS, "linearGradient");
+            grad.setAttribute("id", gradId);
+            grad.setAttribute("x1", "0");
+            grad.setAttribute("y1", "1");
+            grad.setAttribute("x2", "0");
+            grad.setAttribute("y2", "0");
+
+            var stop0 = document.createElementNS(SVG_NS, "stop");
+            stop0.setAttribute("offset", "0%");
+            stop0.setAttribute("stop-color", lowHex);
+            grad.appendChild(stop0);
+
+            var stop1 = document.createElementNS(SVG_NS, "stop");
+            stop1.setAttribute("offset", "100%");
+            stop1.setAttribute("stop-color", highHex);
+            grad.appendChild(stop1);
+            defs.appendChild(grad);
+
+            var cbGroup = document.createElementNS(SVG_NS, "g");
+            cbGroup.setAttribute("class", "cex-heatmap-colorbar");
+
+            var barX = plotLeft + plotWidth + 10;
+            var barW = 12;
+            var barRect = document.createElementNS(SVG_NS, "rect");
+            barRect.setAttribute("x", num(barX));
+            barRect.setAttribute("y", num(plotTop));
+            barRect.setAttribute("width", num(barW));
+            barRect.setAttribute("height", num(plotHeight));
+            barRect.setAttribute("fill", "url(#" + gradId + ")");
+            barRect.setAttribute("stroke", "#000000");
+            barRect.setAttribute("stroke-width", "0.8");
+            cbGroup.appendChild(barRect);
+
+            var midVal = (hm.minVal + hm.maxVal) / 2;
+            var ticks = [
+                { val: hm.maxVal, y: plotTop, baseline: "hanging" },
+                { val: midVal, y: plotTop + plotHeight / 2, baseline: "central" },
+                { val: hm.minVal, y: plotTop + plotHeight, baseline: "auto" }
+            ];
+            var tickFontPx = baseFontPx * 0.85;
+            for (var ti = 0; ti < ticks.length; ti++) {
+                var tk = ticks[ti];
+                var lineEl = document.createElementNS(SVG_NS, "line");
+                lineEl.setAttribute("x1", num(barX + barW));
+                lineEl.setAttribute("y1", num(tk.y));
+                lineEl.setAttribute("x2", num(barX + barW + 3));
+                lineEl.setAttribute("y2", num(tk.y));
+                lineEl.setAttribute("stroke", "#000000");
+                lineEl.setAttribute("stroke-width", "0.8");
+                cbGroup.appendChild(lineEl);
+
+                var lblEl = document.createElementNS(SVG_NS, "text");
+                lblEl.setAttribute("x", num(barX + barW + 5));
+                lblEl.setAttribute("y", num(tk.y));
+                lblEl.setAttribute("text-anchor", "start");
+                lblEl.setAttribute("dominant-baseline", tk.baseline);
+                lblEl.setAttribute("fill", "#000000");
+                lblEl.setAttribute("font-family", fontFamily);
+                lblEl.setAttribute("font-size", num(tickFontPx) + "px");
+                lblEl.textContent = fmtTick(tk.val);
+                cbGroup.appendChild(lblEl);
+            }
+
+            svgEl.appendChild(cbGroup);
+        }
+    }
+
     function buildCloneOptions(chart, o, widthPx, heightPx) {
         var H = Highcharts;
         var u = chart.userOptions || {};
@@ -571,6 +798,7 @@
         var singleHasStdPair = singleInfo ? (singleInfo.hasStdUpper && singleInfo.hasStdLower) : false;
         var singleOriginalMeanColor = singleInfo ? (singleInfo.originalMeanColor || singleInfo.fallbackColor) : null;
         var paletteIdx = 0;
+        var heatmapSpec = null;
 
         base.series = liveSeries.map(function (s) {
             var so = H.merge({}, s.userOptions || {});
@@ -587,6 +815,58 @@
             var gIdx = gInfo ? gInfo.idx : 0;
             var groupHasStdPair = isMultiGroup ? (gInfo ? (gInfo.hasStdUpper && gInfo.hasStdLower) : false) : singleHasStdPair;
             var groupOriginalColor = (gInfo && (gInfo.originalMeanColor || gInfo.fallbackColor)) || so.color || null;
+
+            if (isHeatmapSeries(so, s, data)) {
+                var hmMeta = (so.custom && so.custom.heatmapMeta) ||
+                    (s.options && s.options.custom && s.options.custom.heatmapMeta) || {};
+                var hasMetaMin = hmMeta.minVal != null && isFinite(hmMeta.minVal);
+                var hasMetaMax = hmMeta.maxVal != null && isFinite(hmMeta.maxVal);
+                var scanMin = Infinity;
+                var scanMax = -Infinity;
+                var maxXIdx = -1;
+                var maxYIdx = -1;
+                var hmPoints = [];
+                for (var hi = 0; hi < data.length; hi++) {
+                    var hp = data[hi];
+                    if (!hp || typeof hp !== "object") continue;
+                    hmPoints.push(hp);
+                    if (hp.val != null && isFinite(hp.val)) {
+                        var nv = Number(hp.val);
+                        if (nv < scanMin) scanMin = nv;
+                        if (nv > scanMax) scanMax = nv;
+                    }
+                    if (hp.x != null && isFinite(hp.x) && hp.x > maxXIdx) maxXIdx = hp.x;
+                    if (hp.y != null && isFinite(hp.y) && hp.y > maxYIdx) maxYIdx = hp.y;
+                }
+                heatmapSpec = {
+                    minVal: hasMetaMin ? Number(hmMeta.minVal) : (isFinite(scanMin) ? scanMin : null),
+                    maxVal: hasMetaMax ? Number(hmMeta.maxVal) : (isFinite(scanMax) ? scanMax : null),
+                    metricLabel: hmMeta.metricLabel || so.name || s.name || "",
+                    xCount: (hmMeta.xCount != null && isFinite(hmMeta.xCount)) ? Number(hmMeta.xCount) : (maxXIdx >= 0 ? maxXIdx + 1 : 0),
+                    yCount: (hmMeta.yCount != null && isFinite(hmMeta.yCount)) ? Number(hmMeta.yCount) : (maxYIdx >= 0 ? maxYIdx + 1 : 0),
+                    points: hmPoints,
+                    palette: o.palette || "okabe",
+                    fontFamily: ff,
+                    fontPx: fpx,
+                    showColorbar: o.legend !== "hidden"
+                };
+                so.data = data;
+                so.marker = { enabled: false, radius: 0, fillColor: "rgba(0,0,0,0)", lineWidth: 0 };
+                so.opacity = 0;
+                so.showInLegend = false;
+                so.enableMouseTracking = false;
+                return so;
+            }
+
+            if (role === "errorbar_whisker") {
+                so.data = data;
+                so.color = "#000000";
+                so.dashStyle = "Solid";
+                so.marker = { enabled: false };
+                so.lineWidth = Math.max(Number(so.lineWidth) || 1.5, 1.5);
+                so.zIndex = 50;
+                return so;
+            }
 
             if (role === "faded_sample") {
                 if (pal) {
@@ -719,6 +999,17 @@
             }];
         }
 
+        if (heatmapSpec) {
+            base._academicHeatmap = heatmapSpec;
+            base.xAxis.forEach(function (ax) { ax.gridLineWidth = 0; });
+            base.yAxis.forEach(function (ax) { ax.gridLineWidth = 0; });
+            base.legend.enabled = false;
+            if (o.legend !== "hidden" && heatmapSpec.minVal != null && isFinite(heatmapSpec.minVal) &&
+                heatmapSpec.maxVal != null && isFinite(heatmapSpec.maxVal)) {
+                base.chart.marginRight = Math.max(54, Math.round(fpx * 5.2));
+            }
+        }
+
         return base;
     }
 
@@ -756,11 +1047,16 @@
                     var cloneOpts = buildCloneOptions(chart, o, dim.widthPx, dim.heightPx);
                     var stdBands = cloneOpts._academicStdBands || null;
                     delete cloneOpts._academicStdBands;
+                    var heatmapSpec = cloneOpts._academicHeatmap || null;
+                    delete cloneOpts._academicHeatmap;
                     clone = Highcharts.chart(holder, cloneOpts);
                     var svgEl = chartSvgElement(clone);
                     if (!svgEl) throw new Error("Offscreen render failed");
                     if (stdBands && stdBands.length) {
                         injectStdBandsIntoSvg(clone, svgEl, stdBands);
+                    }
+                    if (heatmapSpec) {
+                        injectHeatmapIntoSvg(clone, svgEl, heatmapSpec);
                     }
                     return serializeSvg(svgEl, {
                         widthPx: dim.widthPx, heightPx: dim.heightPx, background: "#FFFFFF",
@@ -1464,6 +1760,7 @@
         render3DSvg: render3DSvg,
         buildCloneOptions: buildCloneOptions,
         injectStdBandsIntoSvg: injectStdBandsIntoSvg,
+        injectHeatmapIntoSvg: injectHeatmapIntoSvg,
         PRESETS: PRESETS,
         PALETTES: PALETTES,
         FONT_STACKS: FONT_STACKS

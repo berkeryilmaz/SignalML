@@ -4608,12 +4608,22 @@ class ClusteringService:
         smooth_method: str = "none",
         smooth_window: int = 11,
         smooth_polyorder: int = 3,
+        signal_source: str = "active",
+        target_dataset_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Retrieves filtered, multi-cluster waveforms in 'overlay' (per-cluster) or 'pooled'
-        (combined) mode, with optional server-side smoothing and metadata filter counts.
+        (combined) mode, with optional server-side smoothing, metadata filter counts,
+        and signal source switching ('active', 'raw', or explicit target_dataset_id).
         """
         from app.services.analysis_service import AnalysisService
+        from app.services.lineage_service import LineageService, _STAGE_LABELS
+
+        signal_source_norm = str(signal_source or "active").strip().lower()
+        use_lineage_alignment = bool(
+            (target_dataset_id and str(target_dataset_id).strip())
+            or signal_source_norm != "active"
+        )
 
         mode_norm = str(mode or "overlay").strip().lower()
         if mode_norm not in ("overlay", "pooled"):
@@ -4720,18 +4730,6 @@ class ClusteringService:
         else:
             selected_clusters = list(available_clusters)
 
-        # Load waveform matrix
-        data, _, _ = DataManager.load_dataset_arrays(dataset_id)
-        if data.ndim == 1:
-            data = data.reshape(1, -1)
-        elif data.ndim > 2:
-            data = data.reshape(data.shape[0], -1)
-        data = np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-        num_samples, seq_len = data.shape
-
-        step = int(np.ceil(seq_len / max_points)) if max_points > 0 and seq_len > max_points else 1
-        x_axis = list(range(0, seq_len, step)) if step > 1 else list(range(seq_len))
-
         # Intersect filtered_local_indices with selected_clusters
         if len(valid_filt) > 0 and selected_clusters:
             sel_mask = np.isin(cluster_labels_arr[valid_filt], selected_clusters)
@@ -4739,14 +4737,91 @@ class ClusteringService:
         else:
             matched_local_indices = np.empty(0, dtype=np.int64)
 
-        kept_local_indices, dataset_indices = ClusteringService._resolve_dataset_indices_for_local(
-            local_indices=matched_local_indices,
-            source_row_indices=source_row_indices,
-            cluster_labels_len=total_samples,
-            raw_sample_ids=raw_sample_ids,
-            dataset_id=dataset_id,
-            num_samples=num_samples,
-        )
+        aligned_canonical_sids: Optional[List[str]] = None
+        if use_lineage_alignment:
+            aligned_res = LineageService.align_clustering_to_dataset(
+                clustering_id=clustering_id,
+                target_dataset_id=target_dataset_id,
+                signal_source=signal_source_norm,
+            )
+            data = np.nan_to_num(
+                np.asarray(aligned_res["signal_matrix"], dtype=np.float64),
+                copy=True,
+                nan=0.0,
+                posinf=0.0,
+                neginf=0.0,
+            )
+            num_samples, seq_len = int(data.shape[0]), int(data.shape[1])
+            step = int(np.ceil(seq_len / max_points)) if max_points > 0 and seq_len > max_points else 1
+            x_axis = list(range(0, seq_len, step)) if step > 1 else list(range(seq_len))
+
+            if len(matched_local_indices) > 0:
+                m_mask = aligned_res["matched_mask"][matched_local_indices]
+                kept_local_indices = np.asarray(matched_local_indices[m_mask], dtype=np.int64)
+                dataset_indices = np.asarray(aligned_res["target_row_indices"][kept_local_indices], dtype=np.int64)
+            else:
+                kept_local_indices = np.empty(0, dtype=np.int64)
+                dataset_indices = np.empty(0, dtype=np.int64)
+
+            aligned_canonical_sids = aligned_res["sample_ids"]
+            t_ds = aligned_res["target_dataset"]
+            signal_source_info = {
+                "mode": "dataset" if (target_dataset_id and str(target_dataset_id).strip()) else signal_source_norm,
+                "dataset_id": t_ds["dataset_id"],
+                "dataset_name": t_ds["name"],
+                "is_root_raw": bool(t_ds.get("is_root_raw", False)),
+                "seq_len": seq_len,
+                "matched_count": int(len(dataset_indices)),
+                "unmatched_count": int(len(matched_local_indices) - len(dataset_indices)),
+                "available_stages": aligned_res["available_stages"],
+            }
+        else:
+            # Load waveform matrix from active dataset
+            data, _, active_ds_rec = DataManager.load_dataset_arrays(dataset_id)
+            if data.ndim == 1:
+                data = data.reshape(1, -1)
+            elif data.ndim > 2:
+                data = data.reshape(data.shape[0], -1)
+            data = np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            num_samples, seq_len = int(data.shape[0]), int(data.shape[1])
+
+            step = int(np.ceil(seq_len / max_points)) if max_points > 0 and seq_len > max_points else 1
+            x_axis = list(range(0, seq_len, step)) if step > 1 else list(range(seq_len))
+
+            kept_local_indices, dataset_indices = ClusteringService._resolve_dataset_indices_for_local(
+                local_indices=matched_local_indices,
+                source_row_indices=source_row_indices,
+                cluster_labels_len=total_samples,
+                raw_sample_ids=raw_sample_ids,
+                dataset_id=dataset_id,
+                num_samples=num_samples,
+            )
+
+            full_chain = DataManager.resolve_full_dataset_lineage(dataset_id)
+            sig_chain = [item for item in full_chain if not item.get("is_feature_dataset")]
+            available_stages = [
+                {
+                    "dataset_id": item["dataset_id"],
+                    "name": item["name"],
+                    "kind": item.get("kind", "raw_dataset"),
+                    "stage_label": _STAGE_LABELS.get(item.get("kind", "raw_dataset"), "Dataset"),
+                    "is_root_raw": (i == 0),
+                    "is_active_source": (i == len(sig_chain) - 1),
+                    "row_count": item.get("row_count", 0),
+                    "col_count": item.get("col_count", 0),
+                }
+                for i, item in enumerate(sig_chain)
+            ]
+            signal_source_info = {
+                "mode": "active",
+                "dataset_id": dataset_id,
+                "dataset_name": str((active_ds_rec or {}).get("name") or dataset_id),
+                "is_root_raw": bool(available_stages and available_stages[0]["dataset_id"] == dataset_id),
+                "seq_len": seq_len,
+                "matched_count": int(len(dataset_indices)),
+                "unmatched_count": int(len(matched_local_indices) - len(dataset_indices)),
+                "available_stages": available_stages,
+            }
 
         matched_sample_count = int(len(dataset_indices))
         groups: List[Dict[str, Any]] = []
@@ -4756,6 +4831,8 @@ class ClusteringService:
             # Resolve canonical sample_ids for matched samples
             if all_table_sample_ids is not None and len(all_table_sample_ids) == total_samples:
                 matched_sample_ids = [str(all_table_sample_ids[int(loc_i)]) for loc_i in kept_local_indices]
+            elif aligned_canonical_sids is not None and len(aligned_canonical_sids) == total_samples:
+                matched_sample_ids = [str(aligned_canonical_sids[int(loc_i)]) for loc_i in kept_local_indices]
             else:
                 ds_sids: Optional[List[str]] = None
                 if raw_sample_ids is None or DataManager._is_default_zero_indexed(raw_sample_ids):
@@ -4858,6 +4935,7 @@ class ClusteringService:
             },
             "cluster_counts_total": cluster_counts_total,
             "cluster_counts_filtered": cluster_counts_filtered,
+            "signal_source_info": signal_source_info,
             "groups": groups,
             "pooled": pooled,
         })
@@ -4873,6 +4951,8 @@ class ClusteringService:
         smooth_method: str = "none",
         smooth_window: int = 11,
         smooth_polyorder: int = 3,
+        signal_source: str = "active",
+        target_dataset_id: Optional[str] = None,
     ) -> str:
         """
         Exports pulse-shape mean/std/min/max (plus smoothed mean/std when smoothing is active)
@@ -4889,6 +4969,8 @@ class ClusteringService:
             smooth_method=smooth_method,
             smooth_window=smooth_window,
             smooth_polyorder=smooth_polyorder,
+            signal_source=signal_source,
+            target_dataset_id=target_dataset_id,
         )
         groups = res.get("groups") or []
         if res.get("matched_sample_count", 0) == 0 or not groups:

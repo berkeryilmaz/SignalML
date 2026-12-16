@@ -24,7 +24,8 @@ from app.api import (
     clustering,
     analysis,
     workflow,
-    exports
+    exports,
+    lineage,
 )
 
 logger = logging.getLogger(__name__)
@@ -123,6 +124,7 @@ api_routers = [
     analysis.router,
     workflow.router,
     exports.router,
+    lineage.router,
 ]
 for r in api_routers:
     r.default_response_class = SafeJSONResponse
@@ -224,6 +226,11 @@ def page_model_evaluation(request: Request):
 @app.get("/exports", response_class=HTMLResponse)
 def page_exports(request: Request):
     return templates.TemplateResponse(request=request, name="exports.html", context={"active_page": "exports"})
+
+
+@app.get("/research-flow", response_class=HTMLResponse)
+def page_research_flow(request: Request):
+    return templates.TemplateResponse(request=request, name="research_flow.html", context={"active_page": "research_flow"})
 
 
 @app.get("/styleguide", response_class=HTMLResponse)
