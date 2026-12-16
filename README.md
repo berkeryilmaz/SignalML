@@ -2,6 +2,8 @@
 
 SignalML is a browser-based, drag-and-drop **node-based** (Blender Geometry Nodes / Unreal Blueprint style) machine learning and 1D time-series signal processing platform. It compiles visual node graphs into genuine **TensorFlow / Keras Functional API** models, supports multi-channel signal workflows, asynchronous training, intermediate layer feature extraction, and deep/classical clustering with interactive 3D PCA visualization.
 
+> **New to SignalML?** Follow the step-by-step illustrated **[End-to-End User Guide](docs/USER_GUIDE.md)** covering everything from installation and raw CSV ingestion to 1D-CNN training, hierarchical sub-clustering, Academic Figure Export, and Research Flow provenance.
+
 ---
 
 ## Key Architectural Highlights
@@ -185,7 +187,7 @@ SignalML/
 │   ├── tests/                # Pytest & JS test suites
 │   └── requirements.txt      # Python dependencies
 ├── data/                     # Mounted host dataset directory (/data)
-├── docs/                     # Design system & UI architecture docs
+├── docs/                     # End-to-end User Guide (USER_GUIDE.md), MCP docs, design & UI architecture docs
 ├── storage/                  # Persistent SQLite database, datasets, models, features, clusters, and exports
 ├── .env.example              # Sample environment configuration
 ├── Dockerfile                # Single-container Python 3.12 image
