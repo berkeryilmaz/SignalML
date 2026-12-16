@@ -1757,6 +1757,107 @@ class DataManager:
         return chain
 
     @staticmethod
+    def resolve_full_dataset_lineage(dataset_id: str) -> List[Dict[str, Any]]:
+        """
+        Walks dataset provenance across original_dataset_id, parent_dataset_id,
+        split_info.source_dataset_id, balance_info.source_dataset_id, and
+        source_feature_id / feature_id (via features.dataset_id) cycle-safely.
+
+        Returns an ordered list from root-most ancestor to the target dataset.
+        """
+        def _parse_meta(rec: Dict[str, Any]) -> Dict[str, Any]:
+            m = rec.get("metadata")
+            if isinstance(m, dict):
+                return m
+            if isinstance(m, str):
+                try:
+                    parsed = json.loads(m)
+                    return parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    return {}
+            return {}
+
+        def _pick_parent(rec: Dict[str, Any], meta: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], str]:
+            """Returns (parent_dataset_id, parent_link_type, kind)."""
+            feat_id = meta.get("source_feature_id") or meta.get("feature_id")
+            is_feat = bool(feat_id or meta.get("is_feature_dataset"))
+            if is_feat:
+                parent_ds = meta.get("parent_dataset_id") or meta.get("original_dataset_id")
+                if not parent_ds and feat_id:
+                    try:
+                        with get_db_connection() as conn:
+                            f_row = conn.execute(
+                                "SELECT dataset_id FROM features WHERE id = ?",
+                                (str(feat_id),),
+                            ).fetchone()
+                            if f_row and f_row["dataset_id"]:
+                                parent_ds = str(f_row["dataset_id"])
+                    except Exception:
+                        pass
+                return (str(parent_ds).strip() if parent_ds else None, "feature_extraction" if parent_ds else None, "feature_dataset")
+
+            bal_info = meta.get("balance_info") if isinstance(meta.get("balance_info"), dict) else None
+            spl_info = meta.get("split_info") if isinstance(meta.get("split_info"), dict) else None
+            bal_src = str(bal_info.get("source_dataset_id") or "").strip() if bal_info else ""
+            spl_src = str(spl_info.get("source_dataset_id") or "").strip() if spl_info else ""
+
+            if bal_src and spl_src and bal_src != spl_src:
+                # Disambiguate whether split happened after balance or balance happened after split.
+                spl_parent_rec = DataManager.get_dataset(spl_src)
+                spl_parent_meta = _parse_meta(spl_parent_rec) if spl_parent_rec else {}
+                if isinstance(spl_parent_meta.get("balance_info"), dict) and spl_parent_meta["balance_info"].get("source_dataset_id"):
+                    return (spl_src, "split", "split")
+                return (bal_src, "balance", "balanced")
+
+            if bal_src:
+                return (bal_src, "balance", "balanced")
+            if spl_src:
+                return (spl_src, "split", "split")
+
+            if meta.get("workflow_id") or meta.get("source_workflow_id") or meta.get("created_by_workflow"):
+                parent_ds = meta.get("parent_dataset_id") or meta.get("original_dataset_id")
+                return (str(parent_ds).strip() if parent_ds else None, "workflow" if parent_ds else None, "workflow_dataset")
+
+            parent_ds = meta.get("parent_dataset_id") or meta.get("original_dataset_id")
+            if parent_ds or meta.get("pipeline"):
+                return (str(parent_ds).strip() if parent_ds else None, "signal_processing" if parent_ds else None, "signal_processed")
+
+            return (None, None, "raw_dataset")
+
+        chain_rev: List[Dict[str, Any]] = []
+        visited = set()
+        curr = str(dataset_id).strip() if dataset_id else ""
+        while curr and curr not in visited:
+            visited.add(curr)
+            rec = DataManager.get_dataset(curr)
+            if not rec:
+                break
+            meta = _parse_meta(rec)
+            parent_ds, parent_link_type, kind = _pick_parent(rec, meta)
+            if parent_ds == curr:
+                parent_ds = None
+                parent_link_type = None
+            is_feature_ds = (kind == "feature_dataset")
+            chain_rev.append({
+                "dataset_id": str(rec["id"]),
+                "name": str(rec.get("name") or rec["id"]),
+                "file_path": rec.get("file_path"),
+                "row_count": int(rec.get("row_count") or 0),
+                "col_count": int(rec.get("col_count") or 0),
+                "created_at": rec.get("created_at"),
+                "kind": kind,
+                "is_feature_dataset": is_feature_ds,
+                "original_filename": meta.get("original_filename"),
+                "parent_dataset_id": parent_ds,
+                "parent_link_type": parent_link_type,
+                "metadata": meta,
+            })
+            curr = parent_ds or ""
+
+        chain_rev.reverse()
+        return chain_rev
+
+    @staticmethod
     def load_sample_ids(dataset_id: str, expected_count: Optional[int] = None) -> List[str]:
         """
         Retrieves the exact Input ID list for any registered dataset (or derived/processed dataset).
@@ -3820,7 +3921,7 @@ class DataManager:
 
                 child_npz: Dict[str, Any] = {}
                 for k, arr in npz_contents.items():
-                    if k in ("sample_ids", "extra_columns_json", "export_only_columns_json"):
+                    if k in ("sample_ids", "extra_columns_json", "export_only_columns_json", "source_row_indices", "is_synthetic"):
                         continue
                     if k in row_aligned_keys and hasattr(arr, "ndim") and arr.ndim >= 1 and arr.shape[0] == n_rows:
                         child_npz[k] = arr[idx]
@@ -3831,6 +3932,7 @@ class DataManager:
 
                 sliced_sids = np.array([parent_sample_ids[int(i)] for i in idx], dtype=str)
                 child_npz["sample_ids"] = sliced_sids
+                child_npz["source_row_indices"] = np.asarray(idx, dtype=np.int64)
                 child_npz["export_only_columns_json"] = np.array(json.dumps(export_only_cols))
 
                 sliced_extra: Dict[str, List[str]] = {}
@@ -4199,7 +4301,7 @@ class DataManager:
         row_aligned_keys = {"data", "X_seq", "X_tabular", "labels", "y", "region_labels"}
         child_npz: Dict[str, Any] = {}
         for k, arr in npz_contents.items():
-            if k in ("sample_ids", "extra_columns_json", "export_only_columns_json"):
+            if k in ("sample_ids", "extra_columns_json", "export_only_columns_json", "source_row_indices", "is_synthetic"):
                 continue
             if k == primary_key:
                 child_npz[k] = X_bal
@@ -4222,6 +4324,12 @@ class DataManager:
 
         sample_ids_bal = make_unique_sample_ids(parent_sample_ids, source_indices, is_synthetic)
         child_npz["sample_ids"] = np.array(sample_ids_bal, dtype=str)
+        is_synthetic_arr = np.asarray(is_synthetic, dtype=bool)
+        source_row_indices_arr = np.where(
+            is_synthetic_arr, -1, np.asarray(source_indices, dtype=np.int64)
+        ).astype(np.int64)
+        child_npz["source_row_indices"] = source_row_indices_arr
+        child_npz["is_synthetic"] = is_synthetic_arr
         child_npz["export_only_columns_json"] = np.array(json.dumps(export_only_cols))
 
         extra_columns_bal: Dict[str, List[str]] = {}

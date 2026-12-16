@@ -14,6 +14,7 @@ from app.main import app
 ROOT_DIR = Path(__file__).resolve().parents[2]
 CHART_EXPORT_JS = ROOT_DIR / "backend" / "app" / "static" / "js" / "chart_export.js"
 PCA_VISUALIZER_JS = ROOT_DIR / "backend" / "app" / "static" / "js" / "pca_visualizer.js"
+CLUSTER_ANALYSIS_JS = ROOT_DIR / "backend" / "app" / "static" / "js" / "cluster_analysis.js"
 STYLE_CSS = ROOT_DIR / "backend" / "app" / "static" / "css" / "style.css"
 BASE_HTML = ROOT_DIR / "backend" / "app" / "templates" / "base.html"
 
@@ -72,7 +73,7 @@ def test_js_syntax_with_node():
     node = shutil.which("node")
     assert node is not None, "node binary is required for JS syntax checks"
     proc = subprocess.run(
-        [node, "--check", str(CHART_EXPORT_JS), str(PCA_VISUALIZER_JS)],
+        [node, "--check", str(CHART_EXPORT_JS), str(PCA_VISUALIZER_JS), str(CLUSTER_ANALYSIS_JS)],
         capture_output=True,
         text=True,
         check=False,
@@ -604,3 +605,348 @@ console.log(JSON.stringify({
     assert "NaN" not in data["injectedD"]
     assert data["clipRectWidth"] == "280"
     assert data["clipRectHeight"] == "180"
+
+
+def test_node_runtime_heatmap_and_errorbar_academic_export():
+    node = shutil.which("node")
+    assert node is not None
+
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+function deepMerge(...objs) {
+    const out = {};
+    for (const src of objs) {
+        if (!src || typeof src !== "object") continue;
+        for (const [k, v] of Object.entries(src)) {
+            if (Array.isArray(v)) {
+                out[k] = v.map(item => (item && typeof item === "object" && !Array.isArray(item) ? deepMerge(item) : item));
+            } else if (v && typeof v === "object") {
+                out[k] = deepMerge(out[k] && typeof out[k] === "object" && !Array.isArray(out[k]) ? out[k] : {}, v);
+            } else {
+                out[k] = v;
+            }
+        }
+    }
+    return out;
+}
+
+function makeEl(tag) {
+    const attrs = {};
+    const style = {};
+    const children = [];
+    const cls = new Set();
+    const el = {
+        tagName: tag.toUpperCase(),
+        nodeType: 1,
+        nodeName: tag.toLowerCase(),
+        textContent: "",
+        style,
+        children,
+        attrs,
+        parentElement: null,
+        parentNode: null,
+        get firstChild() { return children.length ? children[0] : null; },
+        classList: {
+            add: (...xs) => xs.forEach(x => cls.add(x)),
+            remove: (...xs) => xs.forEach(x => cls.delete(x)),
+            contains: (x) => cls.has(x),
+            toggle: (x, force) => {
+                if (force === undefined) {
+                    if (cls.has(x)) cls.delete(x); else cls.add(x);
+                } else if (force) cls.add(x); else cls.delete(x);
+            }
+        },
+        set className(v) { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(x => cls.add(x)); },
+        get className() { return Array.from(cls).join(" "); },
+        setAttribute: (k, v) => {
+            attrs[k] = String(v);
+            if (k === "id") el.id = String(v);
+            if (k === "class") el.className = String(v);
+        },
+        getAttribute: (k) => (k in attrs ? attrs[k] : null),
+        hasAttribute: (k) => k in attrs,
+        appendChild: (c) => { c.parentElement = el; c.parentNode = el; children.push(c); return c; },
+        insertBefore: (c, ref) => {
+            c.parentElement = el;
+            c.parentNode = el;
+            const idx = ref ? children.indexOf(ref) : -1;
+            if (idx >= 0) children.splice(idx, 0, c);
+            else children.push(c);
+            return c;
+        },
+        removeChild: (c) => {
+            const idx = children.indexOf(c);
+            if (idx >= 0) children.splice(idx, 1);
+            c.parentElement = null; c.parentNode = null;
+            return c;
+        },
+        addEventListener: () => {},
+        querySelector: (sel) => {
+            const match = (node) => {
+                if (sel.startsWith(".")) return node.classList.contains(sel.slice(1));
+                return node.nodeName === sel.toLowerCase();
+            };
+            for (const c of children) {
+                if (match(c)) return c;
+                const found = c.querySelector(sel);
+                if (found) return found;
+            }
+            return null;
+        },
+        querySelectorAll: (sel) => {
+            const out = [];
+            const match = (node) => {
+                if (sel.startsWith(".")) return node.classList.contains(sel.slice(1));
+                return node.nodeName === sel.toLowerCase();
+            };
+            const walk = (node) => {
+                for (const c of node.children) {
+                    if (match(c)) out.push(c);
+                    walk(c);
+                }
+            };
+            walk(el);
+            return out;
+        }
+    };
+    return el;
+}
+
+const mockWindow = {
+    SignalML: {
+        getThemePalette: () => ({ surface1: "#111113", textPrimary: "#edeef0" })
+    },
+    devicePixelRatio: 2,
+    getComputedStyle: () => ({ backgroundColor: "transparent", position: "relative", display: "block" }),
+    Highcharts: {
+        Chart: function () {},
+        charts: [],
+        merge: deepMerge,
+        setOptions: () => {},
+        addEvent: () => {}
+    },
+    document: {
+        readyState: "complete",
+        documentElement: makeEl("html"),
+        body: makeEl("body"),
+        createElement: makeEl,
+        createElementNS: (_ns, tag) => makeEl(tag),
+        getElementById: () => null,
+        addEventListener: () => {}
+    },
+    MutationObserver: class { observe() {} disconnect() {} }
+};
+mockWindow.window = mockWindow;
+
+const code = fs.readFileSync(process.argv[1], "utf8");
+vm.runInNewContext(code, mockWindow);
+
+const CE = mockWindow.SignalML.ChartExport;
+if (typeof CE.injectHeatmapIntoSvg !== "function") throw new Error("injectHeatmapIntoSvg not exposed");
+
+// 1. Heatmap buildCloneOptions + injectHeatmapIntoSvg across palettes
+const hmPoints = [
+    { x: 0, y: 0, val: 0, cellFill: "#1a2332", cellLabel: "0" },
+    { x: 1, y: 0, val: 50, cellFill: "#004d99", cellLabel: "50" },
+    { x: 0, y: 1, val: 100, cellFill: "#0077e6", cellLabel: "100" },
+    { x: 1, y: 1, val: null, cellFill: "#222", cellLabel: "—" }
+];
+
+const hmChart = {
+    userOptions: { chart: { type: "scatter" }, xAxis: { categories: ["A", "B"] }, yAxis: { categories: ["R1", "R2"] } },
+    xAxis: [{ userOptions: { categories: ["A", "B"] } }],
+    yAxis: [{ userOptions: { categories: ["R1", "R2"] } }],
+    series: [{
+        type: "scatter",
+        name: "Count",
+        visible: true,
+        userOptions: {
+            type: "scatter",
+            name: "Count",
+            data: hmPoints,
+            custom: {
+                academicRole: "heatmap",
+                heatmapMeta: { minVal: 0, maxVal: 100, metricLabel: "Count", fmtAgg: "count", xCount: 2, yCount: 2 }
+            }
+        },
+        options: {
+            type: "scatter",
+            name: "Count",
+            data: hmPoints,
+            custom: {
+                academicRole: "heatmap",
+                heatmapMeta: { minVal: 0, maxVal: 100, metricLabel: "Count", fmtAgg: "count", xCount: 2, yCount: 2 }
+            }
+        }
+    }]
+};
+
+const paletteResults = {};
+for (const palette of ["okabe", "gray", "original"]) {
+    const opts = CE.buildCloneOptions(
+        hmChart,
+        { title: "Heatmap", subtitle: "", xLabel: "X", yLabel: "Y", legend: "bottom", font: "serif", fontPt: 9, palette, frame: true, grid: true },
+        400, 300
+    );
+    const s0 = opts.series[0];
+    const svgEl = makeEl("svg");
+    const sg = makeEl("g");
+    sg.setAttribute("class", "highcharts-series-group");
+    svgEl.appendChild(sg);
+    const mockClone = {
+        plotLeft: 50,
+        plotTop: 30,
+        plotWidth: 240,
+        plotHeight: 180,
+        xAxis: [{ toPixels: (x) => 50 + (x + 0.5) * 120 }],
+        yAxis: [{ toPixels: (y) => 30 + (y + 0.5) * 90 }]
+    };
+    CE.injectHeatmapIntoSvg(mockClone, svgEl, opts._academicHeatmap);
+
+    const cellGroup = svgEl.querySelector(".cex-heatmap-cells");
+    const rects = cellGroup ? cellGroup.querySelectorAll("rect") : [];
+    const texts = cellGroup ? cellGroup.querySelectorAll("text") : [];
+    const cbGroup = svgEl.querySelector(".cex-heatmap-colorbar");
+    const defs = svgEl.querySelector("defs");
+    const grad = defs ? defs.querySelector("linearGradient") : null;
+    const stops = grad ? grad.querySelectorAll("stop") : [];
+
+    paletteResults[palette] = {
+        hasAcademicHeatmap: !!opts._academicHeatmap,
+        markerEnabled: s0.marker && s0.marker.enabled,
+        seriesOpacity: s0.opacity,
+        seriesShowInLegend: s0.showInLegend,
+        xGridLineWidth: opts.xAxis[0].gridLineWidth,
+        yGridLineWidth: opts.yAxis[0].gridLineWidth,
+        legendEnabled: opts.legend.enabled,
+        marginRight: opts.chart.marginRight,
+        hasCellGroup: !!cellGroup,
+        rectCount: rects.length,
+        rectFills: rects.map(r => r.getAttribute("fill")),
+        textCount: texts.length,
+        textLabels: texts.map(t => t.textContent),
+        textFills: texts.map(t => t.getAttribute("fill")),
+        hasColorbar: !!cbGroup,
+        hasGradient: !!grad,
+        gradStops: stops.map(st => st.getAttribute("stop-color"))
+    };
+}
+
+// 2. 1x1 matrix edge case
+const singleHm = {
+    minVal: 42, maxVal: 42, metricLabel: "Count", xCount: 1, yCount: 1,
+    points: [{ x: 0, y: 0, val: 42, cellLabel: "42" }],
+    palette: "okabe", fontFamily: "serif", fontPx: 12, showColorbar: true
+};
+const svg1x1 = makeEl("svg");
+const sg1x1 = makeEl("g");
+sg1x1.setAttribute("class", "highcharts-series-group");
+svg1x1.appendChild(sg1x1);
+CE.injectHeatmapIntoSvg({
+    plotLeft: 40, plotTop: 20, plotWidth: 200, plotHeight: 150,
+    xAxis: [{ toPixels: () => NaN }],
+    yAxis: [{ toPixels: () => NaN }]
+}, svg1x1, singleHm);
+const rects1x1 = svg1x1.querySelector(".cex-heatmap-cells").querySelectorAll("rect");
+
+// 3. Error bar whisker series in buildCloneOptions
+const ebChart = {
+    userOptions: { chart: { type: "column" }, xAxis: { categories: ["C0", "C1"] }, yAxis: {} },
+    xAxis: [{ userOptions: { categories: ["C0", "C1"] } }],
+    yAxis: [{ userOptions: {} }],
+    series: [
+        {
+            type: "column", name: "Amp (Mean)", color: "#0090ff", visible: true,
+            userOptions: { type: "column", name: "Amp (Mean)", color: "#0090ff", data: [{ y: 1.2 }, { y: 2.4 }] },
+            options: { type: "column", name: "Amp (Mean)", color: "#0090ff", data: [{ y: 1.2 }, { y: 2.4 }] }
+        },
+        {
+            type: "line", name: "\u00b11 SD (ddof=1)", color: "#edeef0", visible: true,
+            userOptions: {
+                type: "line", name: "\u00b11 SD (ddof=1)", color: "#edeef0", lineWidth: 1.75,
+                custom: { academicRole: "errorbar_whisker" },
+                data: [[0, 0.9], [0, 1.5], [0, null]]
+            },
+            options: {
+                type: "line", name: "\u00b11 SD (ddof=1)", color: "#edeef0", lineWidth: 1.75,
+                custom: { academicRole: "errorbar_whisker" },
+                data: [[0, 0.9], [0, 1.5], [0, null]]
+            }
+        }
+    ]
+};
+const ebOpts = CE.buildCloneOptions(
+    ebChart,
+    { title: "Error Bar", subtitle: "", xLabel: "Cluster", yLabel: "Amp", legend: "bottom", font: "serif", fontPt: 9, palette: "original", frame: true, grid: false },
+    336, 250
+);
+const whiskerS = ebOpts.series.find(s => s.name === "\u00b11 SD (ddof=1)");
+
+console.log(JSON.stringify({
+    paletteResults,
+    singleRect: {
+        count: rects1x1.length,
+        x: rects1x1[0].getAttribute("x"),
+        y: rects1x1[0].getAttribute("y"),
+        width: rects1x1[0].getAttribute("width"),
+        height: rects1x1[0].getAttribute("height")
+    },
+    whisker: {
+        color: whiskerS.color,
+        dashStyle: whiskerS.dashStyle,
+        markerEnabled: whiskerS.marker && whiskerS.marker.enabled,
+        lineWidth: whiskerS.lineWidth,
+        zIndex: whiskerS.zIndex
+    }
+}));
+"""
+
+    proc = subprocess.run(
+        [node, "-e", script, str(CHART_EXPORT_JS)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    data = json.loads(proc.stdout.strip())
+
+    expected_ramps = {
+        "okabe": ("#f2f8fc", "#0072b2", "#F2F8FC", "#0072B2"),
+        "gray": ("#f7f7f7", "#1a1a1a", "#F7F7F7", "#1A1A1A"),
+        "original": ("#ebf4ff", "#0077e6", "#EBF4FF", "#0077E6"),
+    }
+    for pal, (low_cell, high_cell, low_stop, high_stop) in expected_ramps.items():
+        r = data["paletteResults"][pal]
+        assert r["hasAcademicHeatmap"] is True
+        assert r["markerEnabled"] is False
+        assert r["seriesOpacity"] == 0
+        assert r["seriesShowInLegend"] is False
+        assert r["xGridLineWidth"] == 0
+        assert r["yGridLineWidth"] == 0
+        assert r["legendEnabled"] is False
+        assert r["marginRight"] >= 54
+        assert r["hasCellGroup"] is True
+        assert r["rectCount"] == 4
+        assert r["rectFills"][0].lower() == low_cell
+        assert r["rectFills"][2].lower() == high_cell
+        assert r["rectFills"][3].upper() == "#F0F0F0"
+        assert r["textCount"] == 4
+        assert r["textLabels"] == ["0", "50", "100", "—"]
+        assert r["textFills"][0] == "#000000"
+        assert r["textFills"][2] == "#FFFFFF"
+        assert r["textFills"][3] == "#666666"
+        assert r["hasColorbar"] is True
+        assert r["hasGradient"] is True
+        assert r["gradStops"] == [low_stop, high_stop]
+
+    assert data["singleRect"] == {"count": 1, "x": "40", "y": "20", "width": "200", "height": "150"}
+
+    assert data["whisker"] == {
+        "color": "#000000",
+        "dashStyle": "Solid",
+        "markerEnabled": False,
+        "lineWidth": 1.75,
+        "zIndex": 50,
+    }

@@ -567,6 +567,8 @@ class ClusterWaveformQueryRequest(BaseModel):
     smooth_method: str = Field(default="none")
     smooth_window: int = Field(default=11, ge=3, le=501)
     smooth_polyorder: int = Field(default=3, ge=1, le=7)
+    signal_source: str = Field(default="active")
+    target_dataset_id: Optional[str] = Field(default=None)
 
 
 class ClusterWaveformExportRequest(BaseModel):
@@ -578,6 +580,8 @@ class ClusterWaveformExportRequest(BaseModel):
     smooth_method: str = Field(default="none")
     smooth_window: int = Field(default=11, ge=3, le=501)
     smooth_polyorder: int = Field(default=3, ge=1, le=7)
+    signal_source: str = Field(default="active")
+    target_dataset_id: Optional[str] = Field(default=None)
 
 
 @router.get("/group_waveforms/{clustering_id}/{cluster_label}", response_model=Dict[str, Any], response_class=SafeJSONResponse)
@@ -622,6 +626,8 @@ def query_cluster_group_waveforms(clustering_id: str, payload: ClusterWaveformQu
             smooth_method=payload.smooth_method,
             smooth_window=payload.smooth_window,
             smooth_polyorder=payload.smooth_polyorder,
+            signal_source=payload.signal_source,
+            target_dataset_id=payload.target_dataset_id,
         )
     except HTTPException:
         raise
@@ -646,6 +652,8 @@ def export_cluster_group_waveforms_csv(clustering_id: str, payload: ClusterWavef
             smooth_method=payload.smooth_method,
             smooth_window=payload.smooth_window,
             smooth_polyorder=payload.smooth_polyorder,
+            signal_source=payload.signal_source,
+            target_dataset_id=payload.target_dataset_id,
         )
         mode_slug = "pooled" if str(payload.mode or "overlay").strip().lower() == "pooled" else "overlay"
         return Response(

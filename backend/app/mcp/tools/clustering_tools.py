@@ -372,11 +372,14 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
         smooth_method: str = "none",
         smooth_window: int = 11,
         smooth_polyorder: int = 3,
+        signal_source: str = "active",
+        target_dataset_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Retrieves bounded individual waveforms and mean/std summaries for one or more
         cluster groups, supporting overlay/pooled modes, metadata include/exclude
-        filters, and optional waveform smoothing.
+        filters, optional waveform smoothing, and signal source switching ('active',
+        'raw', or explicit target_dataset_id).
         """
         max_waveforms = max(0, min(int(max_waveforms), 500))
         max_points = max(50, min(int(max_points), 5000))
@@ -387,6 +390,8 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
             and not exclude_filters
             and str(mode or "overlay").strip().lower() == "overlay"
             and str(smooth_method or "none").strip().lower() == "none"
+            and str(signal_source or "active").strip().lower() == "active"
+            and not target_dataset_id
         ):
             return await run_sync(
                 lambda: unwrap_response_data(
@@ -418,6 +423,8 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
             smooth_method=smooth_method,
             smooth_window=smooth_window,
             smooth_polyorder=smooth_polyorder,
+            signal_source=signal_source,
+            target_dataset_id=target_dataset_id,
         )
 
     async def export_cluster_waveforms_csv(
@@ -430,6 +437,8 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
         smooth_method: str = "none",
         smooth_window: int = 11,
         smooth_polyorder: int = 3,
+        signal_source: str = "active",
+        target_dataset_id: Optional[str] = None,
         filename: Optional[str] = None,
         preview_rows: int = 10,
     ) -> Dict[str, Any]:
@@ -446,6 +455,8 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
                 smooth_method=smooth_method,
                 smooth_window=smooth_window,
                 smooth_polyorder=smooth_polyorder,
+                signal_source=signal_source,
+                target_dataset_id=target_dataset_id,
             )
             mode_slug = "pooled" if str(mode or "overlay").strip().lower() == "pooled" else "overlay"
             return save_export_artifact(

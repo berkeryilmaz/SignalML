@@ -676,6 +676,7 @@
         <div class="row gap-2 align-items-center flex-wrap">
             <span class="text-subhead">Cluster Waveform Inspector (Group Overlay)</span>
             <span id="active-cluster-badge" class="badge badge-accent">Cluster 0</span>
+            <span id="wf-signal-source-badge" class="badge" style="display: none;"></span>
             <button type="button" class="btn btn-secondary btn-xs" id="waveform-subcluster-btn" onclick="subclusterActiveWaveformCluster()" title="Select this cluster in Sub-Clustering Studio to split it into sub-clusters">
                 {{ icon('git-branch', 'icon-xs') }} <span>Sub-cluster this cluster</span>
             </button>
@@ -689,6 +690,12 @@
                 <input type="checkbox" id="toggle-faded-lines" checked onchange="toggleFadedLines(this.checked)">
                 <span>Show Faded Individual Signals</span>
             </label>
+            <div class="row gap-2 align-items-center">
+                <label class="text-xs text-muted" for="wf-signal-source-select">Signal:</label>
+                <select id="wf-signal-source-select" class="form-control form-control-sm text-xs w-auto" title="Switch waveform display between active clustering dataset, root raw signals, or intermediate preprocessing stages">
+                    <option value="active">Active Source</option>
+                </select>
+            </div>
             <div class="row gap-2 align-items-center">
                 <label class="text-xs text-muted" for="cluster-smooth-method">Smooth:</label>
                 <select id="cluster-smooth-method" class="form-control form-control-sm text-xs w-auto" onchange="onClusterSmoothChange()">
@@ -720,6 +727,14 @@
                     {{ icon('download', 'icon-sm') }}
                     <span>Export Pulse CSV</span>
                 </button>
+                <button type="button" id="wf-export-raw-btn" class="btn btn-secondary btn-sm" title="Export 1:1 aligned raw signals with cluster labels as CSV">
+                    {{ icon('audio-waveform', 'icon-sm') }}
+                    <span>Export Raw + Labels</span>
+                </button>
+                <a id="wf-research-flow-link" href="/research-flow" class="btn btn-secondary btn-sm" title="Inspect full signal lineage & provenance in Research Flow">
+                    {{ icon('git-branch', 'icon-sm') }}
+                    <span>Research Flow</span>
+                </a>
             </div>
         </div>
     </div>
@@ -920,6 +935,8 @@
     let cachedGroupData = null;
     let selectedWaveformClusters = new Set();
     let wfClusterMode = "overlay";
+    let wfSignalSource = "active";
+    let wfTargetDatasetId = null;
     let wfFilters = {};
     let wfExcludeFilters = {};
     let wfSchema = null;
@@ -2050,6 +2067,8 @@
         activeClusterLabel = null;
         cachedGroupData = null;
         wfClusterMode = "overlay";
+        wfSignalSource = "active";
+        wfTargetDatasetId = null;
         wfFilters = {};
         wfExcludeFilters = {};
         wfSchema = null;
@@ -2076,6 +2095,76 @@
         const listEl = document.getElementById("wf-filter-values-list");
         if (listEl) {
             listEl.innerHTML = `<span class="text-xs text-muted">Open Filters to load aligned columns &amp; sample metadata...</span>`;
+        }
+        const sigSel = document.getElementById("wf-signal-source-select");
+        if (sigSel) {
+            sigSel.innerHTML = `<option value="active">Active Source</option>`;
+            sigSel.value = "active";
+        }
+        const sigBadge = document.getElementById("wf-signal-source-badge");
+        if (sigBadge) {
+            sigBadge.style.display = "none";
+            sigBadge.textContent = "";
+        }
+        const rfLink = document.getElementById("wf-research-flow-link");
+        if (rfLink) {
+            rfLink.href = currentClusteringId
+                ? `/research-flow?entity_type=clustering&entity_id=${encodeURIComponent(currentClusteringId)}`
+                : "/research-flow";
+        }
+    }
+
+    function syncWfSignalSourceControls(signalSourceInfo) {
+        const sel = document.getElementById("wf-signal-source-select");
+        const badge = document.getElementById("wf-signal-source-badge");
+        const rfLink = document.getElementById("wf-research-flow-link");
+        if (rfLink) {
+            rfLink.href = currentClusteringId
+                ? `/research-flow?entity_type=clustering&entity_id=${encodeURIComponent(currentClusteringId)}`
+                : "/research-flow";
+        }
+        if (!signalSourceInfo || typeof signalSourceInfo !== "object") {
+            if (badge) badge.style.display = "none";
+            return;
+        }
+        const stages = Array.isArray(signalSourceInfo.available_stages) ? signalSourceInfo.available_stages : [];
+        if (sel) {
+            const currentVal = wfSignalSource === "dataset" && wfTargetDatasetId
+                ? `dataset:${wfTargetDatasetId}`
+                : wfSignalSource;
+            let optsHtml = `<option value="active">Active Source</option>`;
+            stages.forEach((st) => {
+                if (st.is_active_source) return;
+                if (st.is_root_raw) {
+                    optsHtml += `<option value="raw">Root Raw: ${escapeHtmlSafe(st.name || st.dataset_id)}</option>`;
+                } else {
+                    const stLbl = st.stage_label || "Stage";
+                    optsHtml += `<option value="dataset:${escapeHtmlSafe(st.dataset_id)}">${escapeHtmlSafe(stLbl)}: ${escapeHtmlSafe(st.name || st.dataset_id)}</option>`;
+                }
+            });
+            sel.innerHTML = optsHtml;
+            if (Array.from(sel.options).some((o) => o.value === currentVal)) {
+                sel.value = currentVal;
+            } else {
+                sel.value = "active";
+                wfSignalSource = "active";
+                wfTargetDatasetId = null;
+            }
+        }
+        if (badge) {
+            const mode = String(signalSourceInfo.mode || "active").toLowerCase();
+            const isRaw = Boolean(signalSourceInfo.is_root_raw);
+            const seqLen = signalSourceInfo.seq_len ? ` · L=${signalSourceInfo.seq_len}` : "";
+            if (mode !== "active" || isRaw) {
+                const label = isRaw
+                    ? `Raw Signal${seqLen}`
+                    : `${signalSourceInfo.dataset_name || "Ancestor Signal"}${seqLen}`;
+                badge.textContent = label;
+                badge.style.display = "inline-flex";
+            } else {
+                badge.style.display = "none";
+                badge.textContent = "";
+            }
         }
     }
 
@@ -2113,7 +2202,9 @@
             max_points: 1000,
             smooth_method: smoothCfg.method,
             smooth_window: smoothCfg.windowLength,
-            smooth_polyorder: smoothCfg.polyOrder
+            smooth_polyorder: smoothCfg.polyOrder,
+            signal_source: wfSignalSource,
+            target_dataset_id: wfTargetDatasetId
         };
 
         try {
@@ -2149,6 +2240,7 @@
             renderClusterPills(totalDist, hasActiveWfFilters() ? (data.cluster_counts_filtered || {}) : null);
 
             cachedGroupData = data;
+            syncWfSignalSourceControls(data.signal_source_info);
             renderClusterWaveformChart(data);
         } catch (e) {
             if (seq !== wfQuerySeq) return;
@@ -2189,7 +2281,9 @@
             max_points: 0,
             smooth_method: smoothCfg.method,
             smooth_window: smoothCfg.windowLength,
-            smooth_polyorder: smoothCfg.polyOrder
+            smooth_polyorder: smoothCfg.polyOrder,
+            signal_source: wfSignalSource,
+            target_dataset_id: wfTargetDatasetId
         };
 
         const btn = document.getElementById("wf-export-csv-btn");
@@ -2229,6 +2323,79 @@
     }
     window.exportClusterWaveformCsv = exportClusterWaveformCsv;
 
+    async function exportClusterRawSignals() {
+        if (!currentClusteringId) {
+            SignalML.toast("Please run clustering or load a saved run first", "warning");
+            return;
+        }
+        const clusterLabels = Array.from(selectedWaveformClusters).sort((a, b) => {
+            if (a === -1 && b !== -1) return 1;
+            if (b === -1 && a !== -1) return -1;
+            return a - b;
+        });
+        const cleanFilters = {};
+        Object.entries(wfFilters).forEach(([k, v]) => {
+            if (Array.isArray(v) && v.length > 0) cleanFilters[k] = v;
+        });
+        const cleanExcludeFilters = {};
+        Object.entries(wfExcludeFilters).forEach(([k, v]) => {
+            if (Array.isArray(v) && v.length > 0) cleanExcludeFilters[k] = v;
+        });
+
+        const exportSource = wfSignalSource === "dataset" && wfTargetDatasetId ? "dataset" : "raw";
+        const payload = {
+            output_format: "csv",
+            signal_source: exportSource,
+            target_dataset_id: exportSource === "dataset" ? wfTargetDatasetId : null,
+            cluster_labels: clusterLabels.length > 0 ? clusterLabels : null,
+            filters: Object.keys(cleanFilters).length > 0 ? cleanFilters : null,
+            exclude_filters: Object.keys(cleanExcludeFilters).length > 0 ? cleanExcludeFilters : null,
+            include_ground_truth: true,
+            include_probabilities: false,
+            include_unmatched: false
+        };
+
+        const btn = document.getElementById("wf-export-raw-btn");
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetch(`/api/lineage/clustering/${encodeURIComponent(currentClusteringId)}/export_raw_signals`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            if (!res.ok) {
+                const errData = await SignalML.safeJson(res);
+                SignalML.toast(`Raw signal export failed: ${errData.detail || errData.error || res.statusText}`, "error");
+                return;
+            }
+            const blob = await res.blob();
+            const cd = res.headers.get("Content-Disposition") || "";
+            const match = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(cd);
+            const filename = match ? decodeURIComponent(match[1]) : `raw_signals_clustered_${currentClusteringId.slice(0, 8)}.csv`;
+            const matchedCount = res.headers.get("X-SignalML-Matched-Count");
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = filename;
+            a.style.display = "none";
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => {
+                if (a.parentNode) a.parentNode.removeChild(a);
+                URL.revokeObjectURL(url);
+            }, 1500);
+            SignalML.toast(
+                matchedCount !== null ? `Exported ${filename} (${matchedCount} matched rows)` : `Exported ${filename}`,
+                "success"
+            );
+        } catch (e) {
+            SignalML.toast(`Export error: ${e.message}`, "error");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+    window.exportClusterRawSignals = exportClusterRawSignals;
+
     function bindWaveformInspectorControls() {
         const toggleFilterBtn = document.getElementById("wf-toggle-filter-btn");
         if (toggleFilterBtn && !toggleFilterBtn._wfBound) {
@@ -2248,6 +2415,31 @@
         if (exportCsvBtn && !exportCsvBtn._wfBound) {
             exportCsvBtn._wfBound = true;
             exportCsvBtn.addEventListener("click", exportClusterWaveformCsv);
+        }
+
+        const exportRawBtn = document.getElementById("wf-export-raw-btn");
+        if (exportRawBtn && !exportRawBtn._wfBound) {
+            exportRawBtn._wfBound = true;
+            exportRawBtn.addEventListener("click", exportClusterRawSignals);
+        }
+
+        const sigSourceSel = document.getElementById("wf-signal-source-select");
+        if (sigSourceSel && !sigSourceSel._wfBound) {
+            sigSourceSel._wfBound = true;
+            sigSourceSel.addEventListener("change", async (e) => {
+                const val = String(e.target.value || "active");
+                if (val.startsWith("dataset:")) {
+                    wfSignalSource = "dataset";
+                    wfTargetDatasetId = val.slice("dataset:".length) || null;
+                } else if (val === "raw") {
+                    wfSignalSource = "raw";
+                    wfTargetDatasetId = null;
+                } else {
+                    wfSignalSource = "active";
+                    wfTargetDatasetId = null;
+                }
+                await fetchFilteredClusterWaveforms();
+            });
         }
 
         const modeOverlayBtn = document.getElementById("wf-mode-overlay");
