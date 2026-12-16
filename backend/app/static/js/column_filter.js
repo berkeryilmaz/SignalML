@@ -91,10 +91,11 @@
             metadata: "Dataset Columns",
             tabular: "Tabular Features",
             signal_stats: "Signal Summary Stats",
+            raw_signal_stats: "Raw Signal Summary Stats",
             projection: "Projection Coordinates"
         };
         var groups = {};
-        var groupOrder = ["clustering", "id", "identifier", "export_only", "metadata", "tabular", "signal_stats", "projection"];
+        var groupOrder = ["clustering", "id", "identifier", "export_only", "metadata", "tabular", "signal_stats", "raw_signal_stats", "projection"];
         var list = Array.isArray(cols) ? cols : [];
         var i, c, g;
 

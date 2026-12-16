@@ -740,8 +740,230 @@ def test_research_flow_page_static_and_offline_guarantees():
     # Syntax validation with node --check
     node_bin = shutil.which("node")
     assert node_bin is not None, "node binary must be installed for JS syntax verification"
-    for fname in ("chart_export.js", "cluster_analysis.js", "research_flow.js"):
+    for fname in ("chart_export.js", "cluster_analysis.js", "research_flow.js", "column_filter.js"):
         fpath = JS_DIR / fname
         assert fpath.exists(), f"Missing JS file: {fpath}"
         proc = subprocess.run([node_bin, "--check", str(fpath)], capture_output=True, text=True)
         assert proc.returncode == 0, f"node --check failed for {fname}: {proc.stderr}"
+
+
+def test_analysis_table_and_pivot_raw_signal_summary_stats(tmp_path):
+    """
+    For a clustering derived via Raw -> Signal Processing (z-score) -> Split -> Features -> Clustering,
+    Pivot Table & Dynamic Custom Chart Studio schema/rows/pivot must expose both:
+    - signal_stats (sig_*) from the active processed signal
+    - raw_signal_stats (raw_sig_*) aligned 1-to-1 to the unnormalized root raw signal.
+    """
+    ctx = _build_full_multistage_pipeline(tmp_path)
+    clust_id = ctx["clust_id"]
+    client = TestClient(app)
+
+    r_schema = client.get(f"/api/analysis/clustering/{clust_id}/schema")
+    assert r_schema.status_code == 200
+    schema = r_schema.json()
+
+    col_map = {c["name"]: c for c in schema["columns"]}
+    raw_stat_cols = [
+        "raw_sig_mean",
+        "raw_sig_std",
+        "raw_sig_min",
+        "raw_sig_max",
+        "raw_sig_peak_abs",
+        "raw_sig_rms",
+    ]
+    for col in raw_stat_cols:
+        assert col in col_map, f"Missing {col} in analysis schema"
+        assert col_map[col]["group"] == "raw_signal_stats"
+        assert col_map[col]["kind"] == "numeric"
+        assert col in schema["numeric_columns"]
+
+    # Active processed stats must still be present
+    for col in ("sig_mean", "sig_std", "sig_min", "sig_max", "sig_peak_abs", "sig_rms"):
+        assert col in col_map
+        assert col_map[col]["group"] == "signal_stats"
+
+    # Verify exact row-level raw signal summary stats vs original unnormalized raw signals
+    r_rows = client.get(f"/api/analysis/clustering/{clust_id}/rows", params={"limit": 500})
+    assert r_rows.status_code == 200
+    rows = r_rows.json()["rows"]
+    assert len(rows) > 0
+
+    for row in rows:
+        sid = row["sample_id"]
+        raw_vec = ctx["raw_stored_by_id"][sid]
+        expected_mean = float(np.mean(raw_vec))
+        expected_std = float(np.std(raw_vec, ddof=1))
+        expected_min = float(np.min(raw_vec))
+        expected_max = float(np.max(raw_vec))
+        expected_peak = float(max(abs(expected_min), abs(expected_max)))
+        expected_rms = float(np.sqrt(np.mean(raw_vec * raw_vec)))
+
+        assert row["raw_sig_mean"] == pytest.approx(expected_mean, rel=1e-4, abs=1e-3)
+        assert row["raw_sig_std"] == pytest.approx(expected_std, rel=1e-4, abs=1e-3)
+        assert row["raw_sig_min"] == pytest.approx(expected_min, rel=1e-4, abs=1e-3)
+        assert row["raw_sig_max"] == pytest.approx(expected_max, rel=1e-4, abs=1e-3)
+        assert row["raw_sig_peak_abs"] == pytest.approx(expected_peak, rel=1e-4, abs=1e-3)
+        assert row["raw_sig_rms"] == pytest.approx(expected_rms, rel=1e-4, abs=1e-3)
+        # Raw mean (>100) must be unmistakably different from z-scored active signal mean (~0)
+        assert abs(row["raw_sig_mean"] - row["sig_mean"]) > 50.0
+
+    # Verify Pivot Table computation works with raw_sig_rms and raw_sig_mean
+    for metric_col in ("raw_sig_rms", "raw_sig_mean"):
+        r_piv = client.post(
+            f"/api/analysis/clustering/{clust_id}/pivot",
+            json={
+                "row_cols": ["cluster_label"],
+                "value_col": metric_col,
+                "agg": "mean",
+            },
+        )
+        assert r_piv.status_code == 200, r_piv.text
+        piv = r_piv.json()
+        assert len(piv["rows"]) >= 2
+        for piv_row in piv["rows"]:
+            assert piv_row["value"] is not None
+            assert piv_row["value"] > 50.0
+
+
+def test_analysis_table_raw_signal_stats_balanced_synthetic_rows(tmp_path):
+    """
+    When clustering runs on a balanced dataset with synthetic rows (signal_jitter),
+    real rows must receive exact raw_sig_* stats while synthetic rows receive None.
+    """
+    proj_id = _create_project("RawStatsBalanceProj")
+    csv_path = tmp_path / "imbalanced_raw_stats.csv"
+    raw_by_id = {}
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "sig_0", "sig_1", "sig_2", "sig_3", "label"])
+        for i in range(16):
+            sid = f"MAJ_{i:02d}"
+            vals = [150.0 + i * 2.0 + j for j in range(4)]
+            raw_by_id[sid] = np.array(vals, dtype=np.float64)
+            w.writerow([sid, *vals, 0])
+        for i in range(4):
+            sid = f"MIN_{i:02d}"
+            vals = [400.0 + i * 3.0 + j for j in range(4)]
+            raw_by_id[sid] = np.array(vals, dtype=np.float64)
+            w.writerow([sid, *vals, 1])
+
+    raw_ds = DataManager.register_dataset(
+        project_id=proj_id,
+        name="ImbalancedRawStats",
+        source_path=csv_path,
+        has_header=True,
+        label_col="label",
+    )
+    bal_ds = DataManager.balance_dataset(
+        dataset_id=raw_ds["id"],
+        balance_columns=["label"],
+        strategy="signal_jitter",
+        seed=42,
+        noise_std=0.05,
+        name="ImbalancedRawStats_Balanced",
+    )
+    clust = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=bal_ds["dataset_id"],
+        algorithm="kmeans",
+        params={"n_clusters": 2, "random_state": 42, "compute_pca": False},
+    )
+
+    client = TestClient(app)
+    r_rows = client.get(f"/api/analysis/clustering/{clust['clustering_id']}/rows", params={"limit": 100})
+    assert r_rows.status_code == 200
+    rows = r_rows.json()["rows"]
+    assert len(rows) == 32
+
+    aligned = LineageService.align_clustering_to_dataset(clustering_id=clust["clustering_id"], signal_source="raw")
+    real_checked = 0
+    syn_checked = 0
+    for idx, row in enumerate(rows):
+        sid = row["sample_id"]
+        if aligned["synthetic_mask"][idx]:
+            assert row["raw_sig_mean"] is None
+            assert row["raw_sig_rms"] is None
+            syn_checked += 1
+        else:
+            base_sid = re.sub(r"__dup\d+$", "", sid)
+            assert base_sid in raw_by_id
+            expected_mean = float(np.mean(raw_by_id[base_sid]))
+            assert row["raw_sig_mean"] == pytest.approx(expected_mean, rel=1e-4, abs=1e-3)
+            real_checked += 1
+
+    assert real_checked == 20
+    assert syn_checked == 12
+
+
+def test_analysis_table_direct_raw_clustering_does_not_duplicate_raw_stats(tmp_path):
+    """
+    When clustering runs directly on a root raw dataset (no derived parent),
+    sig_* is present and raw_sig_* must NOT be duplicated.
+    """
+    proj_id = _create_project("DirectRawStatsProj")
+    csv_path = tmp_path / "direct_raw.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "sig_0", "sig_1", "sig_2", "sig_3", "label"])
+        for i in range(10):
+            w.writerow([f"R_{i}", 10.0 + i, 20.0 + i, 30.0 + i, 40.0 + i, i % 2])
+
+    raw_ds = DataManager.register_dataset(
+        project_id=proj_id,
+        name="DirectRawOnly",
+        source_path=csv_path,
+        has_header=True,
+        label_col="label",
+    )
+    clust = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=raw_ds["id"],
+        algorithm="kmeans",
+        params={"n_clusters": 2, "random_state": 42, "compute_pca": False},
+    )
+
+    client = TestClient(app)
+    r_schema = client.get(f"/api/analysis/clustering/{clust['clustering_id']}/schema")
+    assert r_schema.status_code == 200
+    col_names = {c["name"] for c in r_schema.json()["columns"]}
+    assert "sig_mean" in col_names
+    assert "sig_rms" in col_names
+    assert "raw_sig_mean" not in col_names
+    assert "raw_sig_rms" not in col_names
+
+
+def test_column_filter_raw_signal_stats_optgroup_order():
+    """Verify column_filter.js renders Raw Signal Summary Stats right after Signal Summary Stats."""
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    script = """
+    const cf = require(process.argv[1]);
+    const html = cf.buildGroupedColumnOptions([
+        { name: "proj_x", label: "PCA X", kind: "numeric", group: "projection" },
+        { name: "raw_sig_rms", label: "Raw Signal RMS", kind: "numeric", group: "raw_signal_stats" },
+        { name: "sig_rms", label: "Signal RMS", kind: "numeric", group: "signal_stats" }
+    ], "raw_sig_rms");
+    const iSig = html.indexOf('<optgroup label="Signal Summary Stats">');
+    const iRaw = html.indexOf('<optgroup label="Raw Signal Summary Stats">');
+    const iProj = html.indexOf('<optgroup label="Projection Coordinates">');
+    if (iSig === -1 || iRaw === -1 || iProj === -1) {
+        console.error("Missing optgroups:", html);
+        process.exit(1);
+    }
+    if (!(iSig < iRaw && iRaw < iProj)) {
+        console.error("Unexpected optgroup order:", { iSig, iRaw, iProj });
+        process.exit(1);
+    }
+    if (!html.includes('value="raw_sig_rms" selected')) {
+        console.error("Selected raw_sig_rms missing");
+        process.exit(1);
+    }
+    """
+    proc = subprocess.run(
+        [node_bin, "-e", script, str(JS_DIR / "column_filter.js")],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

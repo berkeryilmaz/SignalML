@@ -667,10 +667,11 @@
             metadata: "Dataset Columns",
             tabular: "Tabular Features",
             signal_stats: "Signal Summary Stats",
+            raw_signal_stats: "Raw Signal Summary Stats",
             projection: "Projection Coordinates"
         };
         const groups = {};
-        const groupOrder = ["clustering", "id", "identifier", "export_only", "metadata", "tabular", "signal_stats", "projection"];
+        const groupOrder = ["clustering", "id", "identifier", "export_only", "metadata", "tabular", "signal_stats", "raw_signal_stats", "projection"];
         columns.forEach((c) => {
             const g = c.group || (c.kind === "id" ? "id" : "metadata");
             if (!groups[g]) groups[g] = [];
