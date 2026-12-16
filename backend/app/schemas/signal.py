@@ -1,11 +1,26 @@
 from typing import Optional, List, Dict, Any, Union
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class SignalWaveformRequest(BaseModel):
     dataset_id: str
     sample_indices: List[int] = Field(default_factory=lambda: [0])
-    max_points: int = Field(default=2000)  # Downsample if signal is very long
+    max_points: int = Field(default=1000)  # Downsample if signal is very long (clamped to 1..50000)
+    max_waveforms: int = Field(default=100)  # Clamped to 1..500
+
+    @field_validator("max_points", mode="before")
+    @classmethod
+    def _clamp_max_points(cls, value: Any) -> int:
+        if value is None:
+            return 1000
+        return max(1, min(int(value), 50000))
+
+    @field_validator("max_waveforms", mode="before")
+    @classmethod
+    def _clamp_max_waveforms(cls, value: Any) -> int:
+        if value is None:
+            return 100
+        return max(1, min(int(value), 500))
 
 
 class PipelineStep(BaseModel):

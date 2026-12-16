@@ -1,8 +1,10 @@
 import json
+import os
 import uuid
 import io
 from pathlib import Path
 from typing import Dict, Any, List, Optional
+import anyio
 from fastapi import APIRouter, HTTPException, Body, UploadFile, File, Form, Query
 from fastapi.responses import JSONResponse, Response
 from datetime import datetime, timezone
@@ -13,12 +15,19 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import silhouette_score, davies_bouldin_score, calinski_harabasz_score
 
-from app.core.config import MODELS_DIR, resolve_storage_path
+from app.core.config import MODELS_DIR, MAX_UPLOAD_SIZE, resolve_storage_path
 from app.core.database import get_db_connection
 from app.core.responses import SafeJSONResponse
+from app.core.security import (
+    SecurityError,
+    validate_safe_id,
+    validate_custom_layer_code,
+    get_model_file_lock,
+    atomic_write_keras_model,
+)
 from app.services.data_manager import DataManager
 from app.services.keras_model_builder import KerasModelBuilder, KerasGraphError, DEFAULT_CUSTOM_LAYER_TEMPLATE, ClusteringLayer
-from app.services.training_service import TrainingService
+from app.services.training_service import TrainingService, _build_custom_objects
 
 router = APIRouter(prefix="/api/models", tags=["Neural Network Builder"])
 
@@ -77,6 +86,14 @@ def build_and_save_model(payload: Dict[str, Any] = Body(...)):
 
     if not project_id:
         raise HTTPException(status_code=400, detail="project_id is required")
+    try:
+        project_id = validate_safe_id(str(project_id), "project_id")
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    with get_db_connection() as conn:
+        if not conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone():
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
 
     graph_data = KerasModelBuilder.normalize_litegraph(graph_data)
 
@@ -94,6 +111,8 @@ def build_and_save_model(payload: Dict[str, Any] = Body(...)):
         )
     except KerasGraphError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to build Keras model: {str(e)}")
 
@@ -103,7 +122,8 @@ def build_and_save_model(payload: Dict[str, Any] = Body(...)):
     weights_path = dest_dir / f"{model_id}.keras"
 
     try:
-        compiled_model.save(str(weights_path))
+        with get_model_file_lock(model_id):
+            atomic_write_keras_model(compiled_model, weights_path)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save model on disk: {str(e)}")
 
@@ -195,7 +215,7 @@ def update_model(model_id: str, payload: Dict[str, Any] = Body(...)):
             loss=loss,
             task_type=task_type
         )
-    except KerasGraphError as e:
+    except (KerasGraphError, SecurityError) as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to build Keras model for update: {str(e)}")
@@ -204,31 +224,32 @@ def update_model(model_id: str, payload: Dict[str, Any] = Body(...)):
     dest_dir.mkdir(parents=True, exist_ok=True)
     weights_path = dest_dir / f"{model_id}.keras"
 
-    try:
-        compiled_model.save(str(weights_path))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to save model weights on disk: {str(e)}")
-
     now = datetime.now(timezone.utc).isoformat()
-    with get_db_connection() as conn:
-        conn.execute(
-            """
-            UPDATE models SET
-                name = ?, task_type = ?, graph_json = ?, summary_json = ?,
-                weights_path = ?, trainable_params = ?, non_trainable_params = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                name, task_type, json.dumps(graph_data), json.dumps(summary),
-                str(weights_path), summary["trainable_params"], summary["non_trainable_params"],
-                now, model_id
+    with get_model_file_lock(model_id):
+        try:
+            atomic_write_keras_model(compiled_model, weights_path)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to save model weights on disk: {str(e)}")
+
+        with get_db_connection() as conn:
+            conn.execute(
+                """
+                UPDATE models SET
+                    name = ?, task_type = ?, graph_json = ?, summary_json = ?,
+                    weights_path = ?, trainable_params = ?, non_trainable_params = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    name, task_type, json.dumps(graph_data), json.dumps(summary),
+                    str(weights_path), summary["trainable_params"], summary["non_trainable_params"],
+                    now, model_id
+                )
             )
-        )
-        conn.execute(
-            "UPDATE projects SET active_model_id = ?, updated_at = ? WHERE id = ?",
-            (model_id, now, project_id)
-        )
-        conn.commit()
+            conn.execute(
+                "UPDATE projects SET active_model_id = ?, updated_at = ? WHERE id = ?",
+                (model_id, now, project_id)
+            )
+            conn.commit()
 
     return SafeJSONResponse(content={
         "model_id": model_id,
@@ -251,14 +272,26 @@ def delete_model(model_id: str):
             raise HTTPException(status_code=404, detail="Model not found")
         weights_path = row["weights_path"]
 
+    getattr(TrainingService, "cancel_jobs_for_model", lambda _: None)(model_id)
+
+    try:
+        from app.services import workflow_model_ops
+        invalidate_fn = getattr(workflow_model_ops, "invalidate_model_cache", None)
+        if callable(invalidate_fn) and weights_path:
+            p_inv = resolve_storage_path(weights_path)
+            invalidate_fn(p_inv or weights_path)
+    except Exception:
+        pass
+
     # Remove weights file if exists
-    if weights_path:
-        p = resolve_storage_path(weights_path)
-        if p and p.exists():
-            try:
-                p.unlink()
-            except Exception:
-                pass
+    with get_model_file_lock(model_id):
+        if weights_path:
+            p = resolve_storage_path(weights_path)
+            if p and p.exists():
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
 
     with get_db_connection() as conn:
         conn.execute("DELETE FROM models WHERE id = ?", (model_id,))
@@ -510,53 +543,41 @@ def keras_model_to_litegraph(model: keras.Model) -> Dict[str, Any]:
     })
 
 
-@router.post("/import")
-async def import_model(
-    file: UploadFile = File(...),
-    project_id: str = Form(...),
-    name: Optional[str] = Form(None),
-    task_type: Optional[str] = Form(None)
-):
-    """
-    Imports an exported Keras model (.keras / .h5) or graph architecture (.json).
-    Validates model structure, infers shapes/parameters, saves to project models,
-    and registers in the database.
-    """
-    if not project_id:
-        raise HTTPException(status_code=400, detail="project_id is required")
+def _project_exists_in_db(project_id: str) -> bool:
+    with get_db_connection() as conn:
+        return conn.execute("SELECT 1 FROM projects WHERE id = ?", (project_id,)).fetchone() is not None
 
-    filename = file.filename or "imported_model"
-    suffix = Path(filename).suffix.lower()
-    if suffix not in (".keras", ".h5", ".json"):
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported model format. Only .keras, .h5, or .json files can be imported."
-        )
 
-    model_name = name.strip() if name and name.strip() else Path(filename).stem
-    model_id = str(uuid.uuid4())
+def _import_model_sync(
+    project_id: str,
+    model_id: str,
+    model_name: str,
+    suffix: str,
+    content: bytes,
+    task_type: Optional[str],
+) -> Dict[str, Any]:
     dest_dir = MODELS_DIR / project_id
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_weights_path = dest_dir / f"{model_id}.keras"
-
-    content = await file.read()
-    if len(content) == 0:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     detected_task_type = task_type or "classification"
     graph_data: Dict[str, Any] = {}
     summary: Dict[str, Any] = {}
 
     if suffix in (".keras", ".h5"):
-        with open(dest_weights_path, "wb") as f:
-            f.write(content)
-
+        tmp_upload_path = dest_dir / f".tmp_import_{model_id}{suffix}"
         try:
-            model = keras.models.load_model(str(dest_weights_path))
+            with open(tmp_upload_path, "wb") as f:
+                f.write(content)
+            model = keras.models.load_model(str(tmp_upload_path), safe_mode=True)
         except Exception as e:
-            if dest_weights_path.exists():
-                dest_weights_path.unlink()
             raise HTTPException(status_code=400, detail=f"Failed to load Keras model: {str(e)}")
+        finally:
+            if tmp_upload_path.exists():
+                try:
+                    tmp_upload_path.unlink()
+                except OSError:
+                    pass
 
         trainable = int(np.sum([np.prod(v.shape) for v in model.trainable_weights]))
         non_trainable = int(np.sum([np.prod(v.shape) for v in model.non_trainable_weights]))
@@ -598,12 +619,14 @@ async def import_model(
         # Generate visual LiteGraph nodes for the canvas using helper
         graph_data = keras_model_to_litegraph(model)
 
-        # Compile model if needed
+        # Compile model if needed and save atomically as .keras
         if not getattr(model, "optimizer", None):
             loss = "mse" if detected_task_type in ("regression", "reconstruction") else "sparse_categorical_crossentropy"
             metrics = ["mae"] if detected_task_type in ("regression", "reconstruction") else ["accuracy"]
             model.compile(optimizer="adam", loss=loss, metrics=metrics)
-            model.save(str(dest_weights_path))
+
+        with get_model_file_lock(model_id):
+            atomic_write_keras_model(model, dest_weights_path)
 
     elif suffix == ".json":
         try:
@@ -613,28 +636,36 @@ async def import_model(
 
         if isinstance(parsed, dict) and ("nodes" in parsed or "last_node_id" in parsed):
             graph_data = KerasModelBuilder.normalize_litegraph(parsed)
+            if not task_type and _has_clustering_layer(graph_data):
+                detected_task_type = "idec_clustering"
             try:
                 model, summary = KerasModelBuilder.build_model(graph_data)
                 compiled_model = KerasModelBuilder.compile_model(
                     model=model,
                     optimizer="adam",
                     learning_rate=0.001,
-                    loss=None
+                    loss=None,
+                    task_type=detected_task_type
                 )
-                compiled_model.save(str(dest_weights_path))
+                with get_model_file_lock(model_id):
+                    atomic_write_keras_model(compiled_model, dest_weights_path)
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Failed to build model from graph JSON: {str(e)}")
         elif isinstance(parsed, dict) and "graph" in parsed and isinstance(parsed["graph"], dict) and ("nodes" in parsed["graph"] or "last_node_id" in parsed["graph"]):
             graph_data = KerasModelBuilder.normalize_litegraph(parsed["graph"])
+            if not task_type and _has_clustering_layer(graph_data):
+                detected_task_type = "idec_clustering"
             try:
                 model, summary = KerasModelBuilder.build_model(graph_data)
                 compiled_model = KerasModelBuilder.compile_model(
                     model=model,
                     optimizer="adam",
                     learning_rate=0.001,
-                    loss=None
+                    loss=None,
+                    task_type=detected_task_type
                 )
-                compiled_model.save(str(dest_weights_path))
+                with get_model_file_lock(model_id):
+                    atomic_write_keras_model(compiled_model, dest_weights_path)
             except Exception as e:
                 raise HTTPException(status_code=400, detail=f"Failed to build model from graph JSON: {str(e)}")
         else:
@@ -643,7 +674,8 @@ async def import_model(
                 model = keras.models.model_from_json(json_str)
                 loss = "mse" if detected_task_type in ("regression", "reconstruction") else "sparse_categorical_crossentropy"
                 model.compile(optimizer="adam", loss=loss)
-                model.save(str(dest_weights_path))
+                with get_model_file_lock(model_id):
+                    atomic_write_keras_model(model, dest_weights_path)
 
                 trainable = int(np.sum([np.prod(v.shape) for v in model.trainable_weights]))
                 non_trainable = int(np.sum([np.prod(v.shape) for v in model.non_trainable_weights]))
@@ -707,6 +739,68 @@ async def import_model(
     }
 
 
+@router.post("/import")
+async def import_model(
+    file: UploadFile = File(...),
+    project_id: str = Form(...),
+    name: Optional[str] = Form(None),
+    task_type: Optional[str] = Form(None)
+):
+    """
+    Imports an exported Keras model (.keras / .h5) or graph architecture (.json).
+    Validates model structure, infers shapes/parameters, saves to project models,
+    and registers in the database.
+    """
+    if not project_id:
+        raise HTTPException(status_code=400, detail="project_id is required")
+    try:
+        project_id = validate_safe_id(project_id, "project_id")
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    filename = file.filename or "imported_model"
+    suffix = Path(filename).suffix.lower()
+    if suffix not in (".keras", ".h5", ".json"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported model format. Only .keras, .h5, or .json files can be imported."
+        )
+
+    if not await anyio.to_thread.run_sync(_project_exists_in_db, project_id):
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+
+    chunks: List[bytes] = []
+    total_bytes = 0
+    chunk_size = 1024 * 1024
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if MAX_UPLOAD_SIZE and MAX_UPLOAD_SIZE > 0 and total_bytes > MAX_UPLOAD_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds maximum upload size of {MAX_UPLOAD_SIZE // (1024 * 1024)} MB"
+            )
+        chunks.append(chunk)
+
+    content = b"".join(chunks)
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    model_name = name.strip() if name and name.strip() else Path(filename).stem
+    model_id = str(uuid.uuid4())
+    return await anyio.to_thread.run_sync(
+        _import_model_sync,
+        project_id,
+        model_id,
+        model_name,
+        suffix,
+        content,
+        task_type,
+    )
+
+
 @router.get("/{model_id}/export_json")
 def export_model_json(model_id: str):
     """Exports model graph architecture as JSON file download."""
@@ -748,92 +842,94 @@ def freeze_model_layers(
     if not weights_path or not weights_path.exists():
         raise HTTPException(status_code=404, detail=f"Model weights file not found on disk: {model_record.get('weights_path')}")
 
-    try:
-        model = keras.models.load_model(str(weights_path), custom_objects={"ClusteringLayer": ClusteringLayer})
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to load Keras model: {str(e)}")
-
     frozen_layers = set(payload.get("frozen_layers", []))
     lr = float(payload.get("learning_rate", 0.001))
     opt_name = str(payload.get("optimizer", "adam"))
+    custom_objs = getattr(TrainingService, "_build_custom_objects", _build_custom_objects)(model_record)
 
-    # Apply trainable flags to layers
-    for layer in model.layers:
-        layer.trainable = (layer.name not in frozen_layers)
+    with get_model_file_lock(model_id):
+        try:
+            model = keras.models.load_model(str(weights_path), custom_objects=custom_objs, safe_mode=True)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to load Keras model: {str(e)}")
 
-    task_type = model_record.get("task_type", "classification")
-    is_idec = (task_type == "idec_clustering") or any(
-        isinstance(l, ClusteringLayer) or "clustering" in l.__class__.__name__.lower()
-        for l in model.layers
-    )
+        # Apply trainable flags to layers
+        for layer in model.layers:
+            layer.trainable = (layer.name not in frozen_layers)
 
-    loss_weights = None
-    if is_idec:
-        outputs = model.outputs if isinstance(model.outputs, list) else [model.output]
-        clustering_idx = 0
-        for idx, out_tensor in enumerate(outputs):
-            hist = getattr(out_tensor, "_keras_history", None)
-            layer = hist[0] if isinstance(hist, tuple) else getattr(hist, "operation", None)
-            if isinstance(layer, ClusteringLayer) or (layer and "clustering" in getattr(layer, "name", "").lower()):
-                clustering_idx = idx
-                break
-        if clustering_idx == 0:
-            loss = ["kld", "mse"]
-            loss_weights = [0.1, 1.0]
-            metrics = [["accuracy"], ["mae"]]
+        task_type = model_record.get("task_type", "classification")
+        is_idec = (task_type == "idec_clustering") or any(
+            isinstance(l, ClusteringLayer) or "clustering" in l.__class__.__name__.lower()
+            for l in model.layers
+        )
+
+        loss_weights = None
+        if is_idec:
+            outputs = model.outputs if isinstance(model.outputs, list) else [model.output]
+            clustering_idx = 0
+            for idx, out_tensor in enumerate(outputs):
+                hist = getattr(out_tensor, "_keras_history", None)
+                layer = hist[0] if isinstance(hist, tuple) else getattr(hist, "operation", None)
+                if isinstance(layer, ClusteringLayer) or (layer and "clustering" in getattr(layer, "name", "").lower()):
+                    clustering_idx = idx
+                    break
+            if clustering_idx == 0:
+                loss = ["kld", "mse"]
+                loss_weights = [0.1, 1.0]
+                metrics = [["accuracy"], ["mae"]]
+            else:
+                loss = ["mse", "kld"]
+                loss_weights = [1.0, 0.1]
+                metrics = [["mae"], ["accuracy"]]
         else:
-            loss = ["mse", "kld"]
-            loss_weights = [1.0, 0.1]
-            metrics = [["mae"], ["accuracy"]]
-    else:
-        loss = "mse" if task_type in ("regression", "reconstruction") else "sparse_categorical_crossentropy"
-        metrics = ["mae"] if task_type in ("regression", "reconstruction") else ["accuracy"]
+            loss = "mse" if task_type in ("regression", "reconstruction") else "sparse_categorical_crossentropy"
+            metrics = ["mae"] if task_type in ("regression", "reconstruction") else ["accuracy"]
 
-    # Recompile model while preserving existing weights
-    try:
-        compiled_model = KerasModelBuilder.compile_model(
-            model=model,
-            optimizer=opt_name,
-            learning_rate=lr,
-            loss=loss,
-            metrics=metrics,
-            loss_weights=loss_weights
-        )
-        compiled_model.save(str(weights_path))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to recompile/save frozen model: {str(e)}")
+        # Recompile model while preserving existing weights
+        try:
+            compiled_model = KerasModelBuilder.compile_model(
+                model=model,
+                optimizer=opt_name,
+                learning_rate=lr,
+                loss=loss,
+                metrics=metrics,
+                loss_weights=loss_weights
+            )
+            atomic_write_keras_model(compiled_model, weights_path)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to recompile/save frozen model: {str(e)}")
 
-    total_params = int(compiled_model.count_params())
-    trainable_params = int(sum(np.prod(p.shape) for p in compiled_model.trainable_weights))
-    non_trainable_params = total_params - trainable_params
+        total_params = int(compiled_model.count_params())
+        trainable_params = int(sum(np.prod(p.shape) for p in compiled_model.trainable_weights))
+        non_trainable_params = total_params - trainable_params
 
-    try:
-        summary = json.loads(model_record.get("summary_json") or "{}")
-    except Exception:
-        summary = {}
+        try:
+            summary = json.loads(model_record.get("summary_json") or "{}")
+        except Exception:
+            summary = {}
 
-    summary["total_params"] = total_params
-    summary["trainable_params"] = trainable_params
-    summary["non_trainable_params"] = non_trainable_params
+        summary["total_params"] = total_params
+        summary["trainable_params"] = trainable_params
+        summary["non_trainable_params"] = non_trainable_params
 
-    summary_layers = summary.get("layers", [])
-    for l_info in summary_layers:
-        l_name = l_info.get("layer_name") or l_info.get("name")
-        if l_name:
-            l_info["trainable"] = (l_name not in frozen_layers)
-    summary["layers"] = summary_layers
+        summary_layers = summary.get("layers", [])
+        for l_info in summary_layers:
+            l_name = l_info.get("layer_name") or l_info.get("name")
+            if l_name:
+                l_info["trainable"] = (l_name not in frozen_layers)
+        summary["layers"] = summary_layers
 
-    now = datetime.now(timezone.utc).isoformat()
-    with get_db_connection() as conn:
-        conn.execute(
-            """
-            UPDATE models
-            SET trainable_params = ?, non_trainable_params = ?, summary_json = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (trainable_params, non_trainable_params, json.dumps(summary), now, model_id)
-        )
-        conn.commit()
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db_connection() as conn:
+            conn.execute(
+                """
+                UPDATE models
+                SET trainable_params = ?, non_trainable_params = ?, summary_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (trainable_params, non_trainable_params, json.dumps(summary), now, model_id)
+            )
+            conn.commit()
 
     return {
         "success": True,
@@ -875,14 +971,20 @@ def create_custom_layer(payload: Dict[str, Any] = Body(...)):
 
     if not project_id:
         raise HTTPException(status_code=400, detail="project_id is required")
+    try:
+        project_id = validate_safe_id(str(project_id), "project_id")
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not name or not name.strip():
         raise HTTPException(status_code=400, detail="name is required")
     if not code or not code.strip():
         raise HTTPException(status_code=400, detail="code is required")
 
     try:
-        compile(code, f"<custom_layer_{class_name}>", "exec")
-    except Exception as e:
+        validate_custom_layer_code(code)
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Python syntax error in layer code: {str(e)}")
 
     layer_id = str(uuid.uuid4())
@@ -929,10 +1031,14 @@ def update_custom_layer(layer_id: str, payload: Dict[str, Any] = Body(...)):
         new_code = code if code is not None else curr["code"]
         new_desc = description if description is not None else curr["description"]
 
-        if code:
+        if code is not None:
+            if not str(code).strip():
+                raise HTTPException(status_code=400, detail="code cannot be empty")
             try:
-                compile(new_code, f"<custom_layer_{new_class}>", "exec")
-            except Exception as e:
+                validate_custom_layer_code(new_code)
+            except SecurityError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            except ValueError as e:
                 raise HTTPException(status_code=400, detail=f"Python syntax error in layer code: {str(e)}")
 
         now = datetime.now(timezone.utc).isoformat()
@@ -984,8 +1090,9 @@ def _load_model_and_dataset_inputs(model_id: str, dataset_id: str):
     if not weights_path or not weights_path.exists():
         raise HTTPException(status_code=404, detail="Model weights file not found on disk")
 
+    custom_objs = getattr(TrainingService, "_build_custom_objects", _build_custom_objects)(model_record)
     try:
-        model = keras.models.load_model(str(weights_path), custom_objects={"ClusteringLayer": ClusteringLayer})
+        model = keras.models.load_model(str(weights_path), custom_objects=custom_objs, safe_mode=True)
     except Exception:
         graph_json = json.loads(model_record.get("graph_json", "{}"))
         model, _ = KerasModelBuilder.build_model(graph_json)
@@ -1001,7 +1108,13 @@ def _load_model_and_dataset_inputs(model_id: str, dataset_id: str):
         X = prep.X
         input_ids = prep.sample_ids
     except Exception:
-        X, y, dataset_record = DataManager.load_dataset_arrays(dataset_id)
+        try:
+            X, y, dataset_record = DataManager.load_dataset_arrays(dataset_id)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            status = 404 if "not found" in str(e).lower() else 400
+            raise HTTPException(status_code=status, detail=str(e))
         if not rec:
             rec = dataset_record
         input_ids = dataset_record.get("sample_ids", [])
@@ -1244,7 +1357,7 @@ def _extract_model_idec_probabilities(
 
             if weights_path:
                 try:
-                    model.save(str(weights_path))
+                    atomic_write_keras_model(model, weights_path)
                 except Exception:
                     pass
 
@@ -1288,7 +1401,7 @@ def _extract_model_idec_probabilities(
                         clustering_layer.set_weights([kmeans.cluster_centers_.astype(np.float32)])
                         if weights_path:
                             try:
-                                model.save(str(weights_path))
+                                atomic_write_keras_model(model, weights_path)
                             except Exception:
                                 pass
                 except Exception:
@@ -1331,33 +1444,32 @@ def _extract_model_idec_probabilities(
             }
         return Q
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to compute bottleneck IDEC probabilities: {str(e)}")
 
 
-@router.get("/{model_id}/idec_probabilities/{dataset_id}")
-def get_idec_probabilities(
+def _compute_idec_probabilities_response(
     model_id: str,
     dataset_id: str,
-    n_clusters: Optional[int] = Query(default=None, alias="n_clusters"),
-    calibrate: bool = Query(default=True, description="Auto-calibrate uninitialized/degenerate cluster centers via KMeans on bottleneck Z"),
-    epochs: int = Query(default=0, ge=0, le=200, description="Optional quick IDEC training epochs before analysis")
-):
-    """
-    Computes soft cluster probabilities (Q) and rich deep clustering analysis from the model
-    and bottleneck embeddings on the given dataset.
-    """
-    model, X, input_ids, model_record, rec, weights_path = _load_model_and_dataset_inputs(model_id, dataset_id)
+    n_clusters: Optional[int] = None,
+    calibrate: bool = True,
+    epochs: int = 0,
+) -> Dict[str, Any]:
+    """Thread-safe IDEC probability analysis helper guarded by per-model file lock."""
+    with get_model_file_lock(model_id):
+        model, X, input_ids, model_record, rec, weights_path = _load_model_and_dataset_inputs(model_id, dataset_id)
 
-    details = _extract_model_idec_probabilities(
-        model=model,
-        X=X,
-        n_clusters_param=n_clusters,
-        calibrate=calibrate,
-        epochs=epochs,
-        weights_path=weights_path,
-        return_details=True
-    )
+        details = _extract_model_idec_probabilities(
+            model=model,
+            X=X,
+            n_clusters_param=n_clusters,
+            calibrate=calibrate,
+            epochs=epochs,
+            weights_path=weights_path,
+            return_details=True
+        )
 
     Q = details["Q"]
     Z = details["Z"]
@@ -1578,6 +1690,62 @@ def get_idec_probabilities(
     }
 
 
+@router.get("/{model_id}/idec_probabilities/{dataset_id}")
+def get_idec_probabilities(
+    model_id: str,
+    dataset_id: str,
+    n_clusters: Optional[int] = Query(default=None, alias="n_clusters"),
+    calibrate: bool = Query(default=True, description="Auto-calibrate uninitialized/degenerate cluster centers via KMeans on bottleneck Z"),
+    epochs: int = Query(default=0, ge=0, le=200, description="Optional quick IDEC training epochs before analysis")
+):
+    """
+    Computes soft cluster probabilities (Q) and rich deep clustering analysis from the model
+    and bottleneck embeddings on the given dataset.
+    """
+    return _compute_idec_probabilities_response(
+        model_id=model_id,
+        dataset_id=dataset_id,
+        n_clusters=n_clusters,
+        calibrate=calibrate,
+        epochs=epochs,
+    )
+
+
+@router.post("/{model_id}/idec_probabilities/{dataset_id}/calibrate")
+def calibrate_idec_probabilities(
+    model_id: str,
+    dataset_id: str,
+    n_clusters: Optional[int] = Query(default=None, alias="n_clusters"),
+    calibrate: bool = Query(default=True, description="Calibrate cluster centers via KMeans on bottleneck Z"),
+    epochs: int = Query(default=0, ge=0, le=200, description="Optional quick IDEC training epochs before analysis"),
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+):
+    """
+    Explicit mutating endpoint for IDEC cluster center calibration and optional fine-tuning.
+    Supports query parameters or JSON body parameters.
+    """
+    eff_n_clusters = n_clusters
+    eff_calibrate = calibrate
+    eff_epochs = epochs
+    if isinstance(payload, dict):
+        if "n_clusters" in payload and payload["n_clusters"] is not None and eff_n_clusters is None:
+            eff_n_clusters = int(payload["n_clusters"])
+        if "calibrate" in payload and payload["calibrate"] is not None:
+            eff_calibrate = bool(payload["calibrate"])
+        if "epochs" in payload and payload["epochs"] is not None:
+            eff_epochs = int(payload["epochs"])
+    if eff_epochs < 0 or eff_epochs > 200:
+        raise HTTPException(status_code=422, detail="epochs must be between 0 and 200")
+
+    return _compute_idec_probabilities_response(
+        model_id=model_id,
+        dataset_id=dataset_id,
+        n_clusters=eff_n_clusters,
+        calibrate=eff_calibrate,
+        epochs=eff_epochs,
+    )
+
+
 @router.get("/{model_id}/idec_probabilities/{dataset_id}/export_csv")
 def export_idec_probabilities_csv(
     model_id: str,
@@ -1588,17 +1756,18 @@ def export_idec_probabilities_csv(
     extra_cols: Optional[str] = Query(default=None, description="Comma-separated list of extra columns from the main table to include in CSV")
 ):
     """Exports all IDEC cluster probabilities with Input ID as a downloadable CSV."""
-    model, X, input_ids, model_record, rec, weights_path = _load_model_and_dataset_inputs(model_id, dataset_id)
+    with get_model_file_lock(model_id):
+        model, X, input_ids, model_record, rec, weights_path = _load_model_and_dataset_inputs(model_id, dataset_id)
 
-    Q = _extract_model_idec_probabilities(
-        model=model,
-        X=X,
-        n_clusters_param=n_clusters,
-        calibrate=calibrate,
-        epochs=epochs,
-        weights_path=weights_path,
-        return_details=False
-    )
+        Q = _extract_model_idec_probabilities(
+            model=model,
+            X=X,
+            n_clusters_param=n_clusters,
+            calibrate=calibrate,
+            epochs=epochs,
+            weights_path=weights_path,
+            return_details=False
+        )
 
     n_samples = len(Q)
     if not input_ids or len(input_ids) != n_samples or DataManager._is_default_zero_indexed(list(input_ids)):

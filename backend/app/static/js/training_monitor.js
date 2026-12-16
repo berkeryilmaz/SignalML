@@ -109,6 +109,19 @@ class TrainingMonitor {
         if (el) el.textContent = val;
     }
 
+    escapeHtml(val) {
+        if (typeof window !== "undefined" && window.SignalML && typeof window.SignalML.escapeHtml === "function") {
+            return window.SignalML.escapeHtml(val);
+        }
+        if (val === null || val === undefined) return "";
+        return String(val)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    }
+
     resetUI(totalEpochs = 0) {
         this.setStatVal("train-stat-epoch", `0 / ${totalEpochs || 0}`);
         this.setStatVal("train-stat-status", "PENDING");
@@ -250,7 +263,7 @@ class TrainingMonitor {
                 const warnIcon = (window.SignalML && typeof window.SignalML.icon === "function") ? window.SignalML.icon("triangle-exclamation-point") : "";
                 errBanner.hidden = false;
                 errBanner.style.display = "flex";
-                errBanner.innerHTML = `${warnIcon}<div class="alert-body"><span class="alert-title">Training status:</span> ${status.error || "Training failed due to an unexpected error."}</div>`;
+                errBanner.innerHTML = `${warnIcon}<div class="alert-body"><span class="alert-title">Training status:</span> ${this.escapeHtml(status.error || "Training failed due to an unexpected error.")}</div>`;
             } else {
                 errBanner.hidden = true;
                 errBanner.style.display = "none";
@@ -358,7 +371,7 @@ class TrainingMonitor {
             html += `
                 <div class="tile p-2 px-3 mb-4 row-between flex-wrap gap-2 text-xs">
                     <div class="row gap-2 flex-wrap">
-                        <span class="badge badge-info">Evaluated on: ${evalOn}</span>
+                        <span class="badge badge-info">Evaluated on: ${this.escapeHtml(evalOn)}</span>
                         <span class="mono text-secondary">
                             Train: <strong>${si.train_count ?? 0}</strong> (${Math.round((si.train_ratio || 0) * 100)}%)
                             · Val: <strong>${si.val_count ?? 0}</strong> (${Math.round((si.val_ratio || 0) * 100)}%)
@@ -366,7 +379,7 @@ class TrainingMonitor {
                         </span>
                     </div>
                     <div class="row gap-2">
-                        <span class="badge badge-mono">Seed: ${seedTxt}</span>
+                        <span class="badge badge-mono">Seed: ${this.escapeHtml(seedTxt)}</span>
                         ${si.stratify_applied ? `<span class="badge badge-success">Stratified</span>` : ""}
                     </div>
                 </div>
@@ -377,7 +390,7 @@ class TrainingMonitor {
             html += `
                 <div class="alert alert-danger mb-4">
                     ${iconFn("triangle-exclamation-point")}
-                    <div class="alert-body"><span class="alert-title">Evaluation warning:</span> ${evalData.error}</div>
+                    <div class="alert-body"><span class="alert-title">Evaluation warning:</span> ${this.escapeHtml(evalData.error)}</div>
                 </div>
             `;
         }
@@ -392,28 +405,28 @@ class TrainingMonitor {
                 <div class="grid-cards mb-4">
                     <div class="card">
                         <div class="card-title">Clusters (K)</div>
-                        <div class="stat-val mono text-info">${evalData.n_clusters}</div>
+                        <div class="stat-val mono text-info">${this.escapeHtml(evalData.n_clusters)}</div>
                         <div class="stat-desc">Learned Clusters</div>
                     </div>
                     <div class="card">
                         <div class="card-title">Mean Cluster Confidence</div>
-                        <div class="stat-val mono text-success">${confStr}</div>
+                        <div class="stat-val mono text-success">${this.escapeHtml(confStr)}</div>
                         <div class="stat-desc">Mean Confidence (max Q)</div>
                     </div>
                     ${evalData.silhouette_score != null ? `
                     <div class="card">
                         <div class="card-title">Silhouette Score</div>
-                        <div class="stat-val mono">${typeof evalData.silhouette_score === "number" ? evalData.silhouette_score.toFixed(4) : evalData.silhouette_score}</div>
+                        <div class="stat-val mono">${typeof evalData.silhouette_score === "number" ? evalData.silhouette_score.toFixed(4) : this.escapeHtml(evalData.silhouette_score)}</div>
                         <div class="stat-desc">Separation (-1 to +1)</div>
                     </div>` : ""}
                     <div class="card">
                         <div class="card-title">Reconstruction MSE</div>
-                        <div class="stat-val mono text-warning">${evalData.reconstruction_mse !== undefined ? evalData.reconstruction_mse : "—"}</div>
+                        <div class="stat-val mono text-warning">${evalData.reconstruction_mse !== undefined && evalData.reconstruction_mse !== null ? this.escapeHtml(evalData.reconstruction_mse) : "—"}</div>
                         <div class="stat-desc">AE Reconstruction Loss</div>
                     </div>
                     <div class="card">
                         <div class="card-title">Reconstruction MAE</div>
-                        <div class="stat-val mono text-warning">${evalData.reconstruction_mae !== undefined ? evalData.reconstruction_mae : "—"}</div>
+                        <div class="stat-val mono text-warning">${evalData.reconstruction_mae !== undefined && evalData.reconstruction_mae !== null ? this.escapeHtml(evalData.reconstruction_mae) : "—"}</div>
                         <div class="stat-desc">AE Reconstruction MAE</div>
                     </div>
                 </div>
@@ -442,7 +455,7 @@ class TrainingMonitor {
                     html += `
                         <div>
                             <div class="row-between text-xs mb-1">
-                                <span class="row"><span class="status-dot" style="background: ${color};"></span><strong>Cluster ${cLabel}</strong></span>
+                                <span class="row"><span class="status-dot" style="background: ${color};"></span><strong>Cluster ${this.escapeHtml(cLabel)}</strong></span>
                                 <span class="mono"><span class="fw-600">${cnt.toLocaleString()}</span> samples (${pct}%)</span>
                             </div>
                             <div class="progress progress-sm">
@@ -486,17 +499,17 @@ class TrainingMonitor {
                 <div class="grid-cards mb-4">
                     <div class="card">
                         <div class="card-title">MSE</div>
-                        <div class="stat-val mono">${evalData.mse !== undefined ? evalData.mse : "—"}</div>
+                        <div class="stat-val mono">${evalData.mse !== undefined && evalData.mse !== null ? this.escapeHtml(evalData.mse) : "—"}</div>
                         <div class="stat-desc">Mean Squared Error</div>
                     </div>
                     <div class="card">
                         <div class="card-title">RMSE</div>
-                        <div class="stat-val mono">${evalData.rmse !== undefined ? evalData.rmse : "—"}</div>
+                        <div class="stat-val mono">${evalData.rmse !== undefined && evalData.rmse !== null ? this.escapeHtml(evalData.rmse) : "—"}</div>
                         <div class="stat-desc">Root Mean Squared Error</div>
                     </div>
                     <div class="card">
                         <div class="card-title">MAE</div>
-                        <div class="stat-val mono">${evalData.mae !== undefined ? evalData.mae : "—"}</div>
+                        <div class="stat-val mono">${evalData.mae !== undefined && evalData.mae !== null ? this.escapeHtml(evalData.mae) : "—"}</div>
                         <div class="stat-desc">Mean Absolute Error</div>
                     </div>
                     <div class="card">
@@ -517,14 +530,14 @@ class TrainingMonitor {
                         <thead>
                             <tr>
                                 <th>True \\ Pred</th>
-                                ${evalData.class_labels.map(l => `<th class="num">Class ${l}</th>`).join("")}
+                                ${evalData.class_labels.map(l => `<th class="num">Class ${this.escapeHtml(l)}</th>`).join("")}
                             </tr>
                         </thead>
                         <tbody>
                             ${evalData.confusion_matrix.map((row, i) => `
                                 <tr>
-                                    <td><strong>Class ${evalData.class_labels[i]}</strong></td>
-                                    ${row.map(val => `<td class="num fw-600">${val}</td>`).join("")}
+                                    <td><strong>Class ${this.escapeHtml(evalData.class_labels[i])}</strong></td>
+                                    ${row.map(val => `<td class="num fw-600">${this.escapeHtml(val)}</td>`).join("")}
                                 </tr>
                             `).join("")}
                         </tbody>

@@ -15,6 +15,7 @@ from app.mcp.helpers import (
     DESTRUCTIVE_ANNOTATIONS,
     READ_ONLY_ANNOTATIONS,
     SIGNAL_PIPELINE_OPERATIONS,
+    UPDATE_ANNOTATIONS,
     register_tool,
     run_sync,
     save_export_artifact,
@@ -233,5 +234,5 @@ def register_signal_tools(mcp: FastMCP) -> None:
     register_tool(mcp, export_signal_dataset, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, list_saved_signal_pipelines, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_saved_signal_pipeline, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
-    register_tool(mcp, save_signal_pipeline, annotations=CREATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, save_signal_pipeline, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, delete_saved_signal_pipeline, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)

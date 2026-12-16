@@ -753,7 +753,15 @@ class DataManager:
                     target_col = idx_cand
 
             if target_col is not None:
-                labels = df[target_col].to_numpy()
+                raw_l = df[target_col].to_numpy()
+                if raw_l.dtype == object or not (
+                    np.issubdtype(raw_l.dtype, np.number)
+                    or np.issubdtype(raw_l.dtype, np.bool_)
+                    or np.issubdtype(raw_l.dtype, np.str_)
+                ):
+                    labels = np.array(["" if pd.isna(v) else str(v) for v in raw_l.tolist()], dtype=str)
+                else:
+                    labels = raw_l
                 df = df.drop(columns=[target_col])
 
         # Handle exclusion of unwanted columns (e.g. ID, index, timestamps)
@@ -1027,7 +1035,13 @@ class DataManager:
             if extra_columns_dict:
                 save_dict["extra_columns_json"] = np.array(json.dumps(extra_columns_dict))
             if labels is not None:
-                save_dict["labels"] = labels
+                lbl_arr = np.asarray(labels)
+                if lbl_arr.dtype == object:
+                    lbl_arr = np.array(
+                        ["" if (v is None or (isinstance(v, float) and np.isnan(v))) else str(v) for v in lbl_arr.tolist()],
+                        dtype=str,
+                    )
+                save_dict["labels"] = lbl_arr
             np.savez_compressed(str(dest_path), **save_dict)
 
             missing_count = int(np.isnan(data).sum())
@@ -1588,7 +1602,13 @@ class DataManager:
             if y is not None:
                 save_dict["y"] = y
             if labels is not None:
-                save_dict["labels"] = labels
+                lbl_arr = np.asarray(labels)
+                if lbl_arr.dtype == object:
+                    lbl_arr = np.array(
+                        ["" if (v is None or (isinstance(v, float) and np.isnan(v))) else str(v) for v in lbl_arr.tolist()],
+                        dtype=str,
+                    )
+                save_dict["labels"] = lbl_arr
             np.savez_compressed(str(dest_path), **save_dict)
 
             missing_count = int(np.isnan(data).sum())
@@ -2104,6 +2124,11 @@ class DataManager:
             conn.commit()
 
         updated = DataManager.get_dataset(dataset_id)
+        try:
+            from app.services.analysis_service import AnalysisService
+            AnalysisService.invalidate_cache()
+        except Exception:
+            pass
         return updated or {}
 
     @staticmethod
@@ -2131,6 +2156,12 @@ class DataManager:
             conn.execute("DELETE FROM datasets WHERE id = ?", (dataset_id,))
             conn.execute("UPDATE projects SET active_dataset_id = NULL WHERE active_dataset_id = ?", (dataset_id,))
             conn.commit()
+
+        try:
+            from app.services.analysis_service import AnalysisService
+            AnalysisService.invalidate_cache()
+        except Exception:
+            pass
 
         return {"status": "deleted", "id": dataset_id}
 
@@ -4225,6 +4256,10 @@ class DataManager:
                     "std": float(np.std(finite_vals)),
                 }
 
+        parent_split_info = parent_meta.get("split_info") if isinstance(parent_meta, dict) else None
+        parent_split_role = parent_split_info.get("split_role") if isinstance(parent_split_info, dict) else None
+        is_train_split = (parent_split_role == "train")
+
         balance_info = {
             "source_dataset_id": dataset_id,
             "source_dataset_name": parent_name,
@@ -4242,6 +4277,8 @@ class DataManager:
             "n_synthetic": n_synthetic,
             "n_duplicated": n_duplicated,
         }
+        if not is_train_split:
+            balance_info["split_recommended_before_balancing"] = True
 
         child_meta = {
             k: v for k, v in parent_meta.items()
@@ -4261,6 +4298,8 @@ class DataManager:
         if "X_tabular" in child_npz and hasattr(child_npz["X_tabular"], "shape"):
             child_meta["tabular_shape"] = list(child_npz["X_tabular"].shape)
         child_meta["balance_info"] = balance_info
+        if not is_train_split:
+            child_meta["split_recommended_before_balancing"] = True
 
         now = datetime.now(timezone.utc).isoformat()
         file_format = str(record.get("file_format") or "npz")

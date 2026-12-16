@@ -209,6 +209,7 @@ def register_data_tools(mcp: FastMCP) -> None:
         column_splits: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Previews a raw data file before registration with column toggling, pagination, and waveforms."""
+        max_rows = max(1, min(int(max_rows), 200))
         return await run_sync(
             _preview_raw_file_sync,
             file_path,
@@ -267,6 +268,7 @@ def register_data_tools(mcp: FastMCP) -> None:
         exclude_cols: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Returns sample rows, waveform previews, schema, and summary stats for a registered dataset."""
+        max_rows = max(1, min(int(max_rows), 200))
         return await run_sync(
             DataManager.get_preview,
             dataset_id,

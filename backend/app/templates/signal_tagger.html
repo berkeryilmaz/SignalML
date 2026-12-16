@@ -1,12 +1,12 @@
 {% extends "base.html" %}
 {% from "_macros.html" import icon %}
 
-{% block title %}Signal Tagger &amp; Waveforms — SignalML{% endblock %}
+{% block title %}Waveform Inspector — SignalML{% endblock %}
 
 {% block content %}
 <div class="page-header">
     <div>
-        <h1 class="page-title">Signal Tagger &amp; Waveform Inspector</h1>
+        <h1 class="page-title">Waveform Inspector</h1>
         <p class="page-desc">High-resolution analog and discrete time-series visualization, navigation, and multi-signal comparison</p>
     </div>
     <div class="page-actions row">
@@ -77,7 +77,7 @@
                 const data = await SignalML.safeJson(res);
                 const datasets = Array.isArray(data) ? data : [];
                 sel.innerHTML = `<option value="">Select a Dataset...</option>` +
-                    datasets.map(d => `<option value="${d.id}" ${d.id === selectedId ? 'selected' : ''}>${d.name} (${d.row_count} signals)</option>`).join("");
+                    datasets.map(d => `<option value="${SignalML.escapeHtml(d.id)}" ${d.id === selectedId ? 'selected' : ''}>${SignalML.escapeHtml(d.name)} (${d.row_count} signals)</option>`).join("");
 
                 if (selectedId) {
                     sel.value = selectedId;
@@ -135,6 +135,9 @@
     }
 
     async function initSignalTagger() {
+        if (window.SignalML && window.SignalML.ready) {
+            await SignalML.ready;
+        }
         const urlParams = new URLSearchParams(window.location.search);
         let selectedDatasetId = urlParams.get("dataset_id");
 

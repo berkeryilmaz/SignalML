@@ -20,6 +20,7 @@ _ANALYSIS_TABLE_CACHE_MAXSIZE = 16
 _ANALYSIS_TABLE_CACHE: "OrderedDict[str, Tuple[Tuple[Any, ...], Dict[str, Any]]]" = OrderedDict()
 _ANALYSIS_TABLE_CACHE_LOCK = threading.Lock()
 _ANALYSIS_TABLE_INFLIGHT_LOCKS: Dict[str, threading.Lock] = {}
+_ANALYSIS_TABLE_INFLIGHT_REFS: Dict[str, int] = {}
 
 _NPZ_LIST_META_CACHE_MAXSIZE = 2048
 _NPZ_LIST_META_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[Optional[int], Dict[str, Any]]]" = OrderedDict()
@@ -314,8 +315,12 @@ class AnalysisService:
             if clustering_id is None:
                 _ANALYSIS_TABLE_CACHE.clear()
                 _ANALYSIS_TABLE_INFLIGHT_LOCKS.clear()
+                _ANALYSIS_TABLE_INFLIGHT_REFS.clear()
             else:
                 _ANALYSIS_TABLE_CACHE.pop(str(clustering_id), None)
+        if clustering_id is None:
+            with _NPZ_LIST_META_CACHE_LOCK:
+                _NPZ_LIST_META_CACHE.clear()
 
     @staticmethod
     def _load_dataset_npz_path(rec: Dict[str, Any], ds_id: str) -> Optional[Path]:
@@ -582,32 +587,43 @@ class AnalysisService:
             if inflight_lock is None:
                 inflight_lock = threading.Lock()
                 _ANALYSIS_TABLE_INFLIGHT_LOCKS[clustering_id] = inflight_lock
+                _ANALYSIS_TABLE_INFLIGHT_REFS[clustering_id] = 0
+            _ANALYSIS_TABLE_INFLIGHT_REFS[clustering_id] = _ANALYSIS_TABLE_INFLIGHT_REFS.get(clustering_id, 0) + 1
 
         # Coalesce concurrent cold loads for the same clustering_id (e.g. parallel /schema + /rows)
-        with inflight_lock:
-            with _ANALYSIS_TABLE_CACHE_LOCK:
-                cached = _ANALYSIS_TABLE_CACHE.get(clustering_id)
-                if cached is not None and cached[0] == fingerprint:
+        try:
+            with inflight_lock:
+                with _ANALYSIS_TABLE_CACHE_LOCK:
+                    cached = _ANALYSIS_TABLE_CACHE.get(clustering_id)
+                    if cached is not None and cached[0] == fingerprint:
+                        _ANALYSIS_TABLE_CACHE.move_to_end(clustering_id)
+                        return cached[1]
+
+                table = AnalysisService._build_clustering_analysis_table(
+                    clustering_id=clustering_id,
+                    c_data=c_data,
+                    result_path=result_path,
+                    source_type=source_type,
+                    source_id=source_id,
+                    dataset_id=dataset_id,
+                    feature_fp=feature_fp,
+                )
+
+                with _ANALYSIS_TABLE_CACHE_LOCK:
+                    _ANALYSIS_TABLE_CACHE[clustering_id] = (fingerprint, table)
                     _ANALYSIS_TABLE_CACHE.move_to_end(clustering_id)
-                    return cached[1]
-
-            table = AnalysisService._build_clustering_analysis_table(
-                clustering_id=clustering_id,
-                c_data=c_data,
-                result_path=result_path,
-                source_type=source_type,
-                source_id=source_id,
-                dataset_id=dataset_id,
-                feature_fp=feature_fp,
-            )
-
+                    while len(_ANALYSIS_TABLE_CACHE) > _ANALYSIS_TABLE_CACHE_MAXSIZE:
+                        _ANALYSIS_TABLE_CACHE.popitem(last=False)
+                return table
+        finally:
             with _ANALYSIS_TABLE_CACHE_LOCK:
-                _ANALYSIS_TABLE_CACHE[clustering_id] = (fingerprint, table)
-                _ANALYSIS_TABLE_CACHE.move_to_end(clustering_id)
-                while len(_ANALYSIS_TABLE_CACHE) > _ANALYSIS_TABLE_CACHE_MAXSIZE:
-                    evicted_id, _ = _ANALYSIS_TABLE_CACHE.popitem(last=False)
-                    _ANALYSIS_TABLE_INFLIGHT_LOCKS.pop(evicted_id, None)
-            return table
+                ref_cnt = _ANALYSIS_TABLE_INFLIGHT_REFS.get(clustering_id, 0) - 1
+                if ref_cnt <= 0:
+                    _ANALYSIS_TABLE_INFLIGHT_REFS.pop(clustering_id, None)
+                    if _ANALYSIS_TABLE_INFLIGHT_LOCKS.get(clustering_id) is inflight_lock:
+                        _ANALYSIS_TABLE_INFLIGHT_LOCKS.pop(clustering_id, None)
+                else:
+                    _ANALYSIS_TABLE_INFLIGHT_REFS[clustering_id] = ref_cnt
 
     @staticmethod
     def _build_clustering_analysis_table(

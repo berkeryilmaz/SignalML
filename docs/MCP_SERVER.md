@@ -50,11 +50,11 @@ CLI flags for `python -m app.mcp` (and `./run_mcp.sh`):
 {
   "mcpServers": {
     "signalml": {
-      "command": "/workspace/SignalML/run_mcp.sh",
+      "command": "/path/to/SignalML/run_mcp.sh",
       "args": ["--transport", "stdio"],
       "env": {
-        "SIGNALML_STORAGE_DIR": "/workspace/SignalML/storage",
-        "SIGNALML_DATA_DIR": "/workspace/SignalML/data"
+        "SIGNALML_STORAGE_DIR": "/path/to/SignalML/storage",
+        "SIGNALML_DATA_DIR": "/path/to/SignalML/data"
       }
     }
   }
@@ -86,11 +86,12 @@ Connect any Streamable HTTP MCP client to:
 
 - **System, Projects & Exports**
   - `get_system_health`, `list_projects`, `create_project`, `get_project`, `update_project`, `duplicate_project`, `delete_project`
-  - `list_exports`, `get_model_export_info`, `delete_export_file`
+  - `list_exports`, `get_model_export_info`, `read_export_file`, `delete_export_file`
 - **Data Manager**
-  - `scan_data_mount`, `analyze_raw_file`, `preview_raw_file`, `register_dataset`, `list_datasets`, `get_dataset_preview`, `get_dataset_io_schema`, `get_dataset_sample_ids`, `get_dataset_extra_columns`, `update_dataset`, `split_dataset`, `split_dataset_columns`, `delete_dataset_column_split`, `update_dataset_extra_column_role`, `export_dataset_csv`, `delete_dataset`
+  - `scan_data_mount`, `analyze_raw_file`, `preview_raw_file`, `register_dataset`, `list_datasets`, `get_dataset_preview`, `get_dataset_io_schema`, `get_dataset_sample_ids`, `get_dataset_extra_columns`, `get_dataset_balance_preview`, `update_dataset`, `split_dataset`, `balance_dataset`, `split_dataset_columns`, `delete_dataset_column_split`, `update_dataset_extra_column_role`, `export_dataset_csv`, `delete_dataset`
 - **Signal Processing**
   - `list_signal_pipeline_operations`, `get_signal_waveforms`, `preview_signal_pipeline`, `apply_signal_pipeline`, `analyze_group_waveforms`, `export_signal_dataset`
+  - `list_saved_signal_pipelines`, `get_saved_signal_pipeline`, `save_signal_pipeline`, `delete_saved_signal_pipeline`
 - **Neural Network Builder & IDEC**
   - `validate_model_graph`, `build_model`, `list_models`, `get_model`, `update_model`, `freeze_model_layers`, `import_model_from_file`, `export_model_python`, `delete_model`
   - `get_custom_layer_template`, `list_custom_layers`, `create_custom_layer`, `update_custom_layer`, `delete_custom_layer`
@@ -101,7 +102,7 @@ Connect any Streamable HTTP MCP client to:
 - **Feature Extraction**
   - `get_model_layers`, `extract_features`, `list_features`, `rename_feature_set`, `save_features_as_dataset`, `export_features_csv`, `delete_feature_set`
 - **Clustering & Cluster Analysis / Pivot**
-  - `run_clustering`, `run_subclustering`, `get_clustering_tree`, `merge_subclusters`, `reproject_clustering`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_cluster_waveforms_csv`, `export_clustering_csv`, `delete_clustering`
+  - `run_clustering`, `run_subclustering`, `get_clustering_tree`, `merge_subclusters`, `merge_clusters`, `reproject_clustering`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_cluster_waveforms_csv`, `export_clustering_csv`, `delete_clustering`
   - `list_analysis_clusterings`, `get_clustering_analysis_schema`, `get_clustering_analysis_rows`, `compute_clustering_pivot`
 - **Visual Workflow Engine**
   - `get_workflow_node_catalog`, `validate_workflow_graph`, `save_workflow`, `execute_workflow`, `list_workflows`, `get_workflow`, `delete_workflow`

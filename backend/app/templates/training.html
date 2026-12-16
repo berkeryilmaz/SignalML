@@ -276,6 +276,9 @@
     window.updateTrainSplitPreview = updateTrainSplitPreview;
 
     async function initTrainingView() {
+        if (window.SignalML && window.SignalML.ready) {
+            await SignalML.ready;
+        }
         toggleIdecParamsSection();
         updateTrainSplitPreview();
         const valInput = document.getElementById("train-val-split");
@@ -322,10 +325,10 @@
                     return `
                         <div class="freeze-layer-row row-between py-1 px-2 border-b text-xs">
                             <label class="check min-w-0">
-                                <input type="checkbox" class="layer-trainable-toggle" data-layer-name="${lName}" data-layer-type="${lType}" ${isTrainable ? "checked" : ""} ${isInput ? "disabled" : ""}>
+                                <input type="checkbox" class="layer-trainable-toggle" data-layer-name="${SignalML.escapeHtml(lName)}" data-layer-type="${SignalML.escapeHtml(lType)}" ${isTrainable ? "checked" : ""} ${isInput ? "disabled" : ""}>
                                 <span class="truncate">
-                                    <strong>${customName}</strong>
-                                    <span class="text-muted">(${lType})</span>
+                                    <strong>${SignalML.escapeHtml(customName)}</strong>
+                                    <span class="text-muted">(${SignalML.escapeHtml(lType)})</span>
                                 </span>
                             </label>
                             <div class="row shrink-0">
@@ -508,11 +511,11 @@
             projectDatasets = dList;
 
             document.getElementById("train-model-select").innerHTML = mList.map(m => `
-                <option value="${m.id}">${m.name} (${(m.trainable_params || 0).toLocaleString()} params)</option>
+                <option value="${SignalML.escapeHtml(m.id)}">${SignalML.escapeHtml(m.name)} (${(m.trainable_params || 0).toLocaleString()} params)</option>
             `).join("");
 
             const dsOptionsHtml = dList.map(d => `
-                <option value="${d.id}">${d.name} (${d.row_count} samples)</option>
+                <option value="${SignalML.escapeHtml(d.id)}">${SignalML.escapeHtml(d.name)} (${d.row_count} samples)</option>
             `).join("");
 
             document.getElementById("train-dataset-select").innerHTML = dsOptionsHtml;

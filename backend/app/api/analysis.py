@@ -77,7 +77,7 @@ def get_clustering_analysis_schema(clustering_id: str):
 @router.get("/clustering/{clustering_id}/rows", response_class=SafeJSONResponse)
 def get_clustering_analysis_rows(
     clustering_id: str,
-    limit: Optional[int] = Query(default=None, ge=1),
+    limit: Optional[int] = Query(default=None, ge=1, le=50000),
     offset: int = Query(default=0, ge=0),
     columns: Optional[str] = Query(default=None, description="Optional comma-separated column names"),
 ):

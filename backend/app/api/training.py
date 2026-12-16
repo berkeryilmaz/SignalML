@@ -7,6 +7,7 @@ from typing import Dict, Any, List, Optional
 from fastapi import APIRouter, HTTPException, Query, Response
 from app.core.config import resolve_storage_path
 from app.core.database import get_db_connection
+from app.core.security import SecurityError
 from app.services.training_service import TrainingService, TrainingJob, _build_custom_objects
 from app.services.data_manager import DataManager
 from app.services.keras_model_builder import ClusteringLayer
@@ -42,12 +43,24 @@ def start_training(payload: TrainingConfig):
             if not test_ds_row:
                 raise HTTPException(status_code=404, detail="Test dataset not found")
 
-    job = TrainingService.start_training(
-        project_id=project_id,
-        model_id=payload.model_id,
-        dataset_id=payload.dataset_id,
-        config=payload.model_dump()
-    )
+    try:
+        job = TrainingService.start_training(
+            project_id=project_id,
+            model_id=payload.model_id,
+            dataset_id=payload.dataset_id,
+            config=payload.model_dump()
+        )
+    except HTTPException:
+        raise
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=str(e))
+    except SecurityError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to start training: {str(e)}")
 
     return {
         "job_id": job.job_id,
@@ -179,14 +192,23 @@ def export_predictions_csv(
         raise HTTPException(status_code=404, detail=f"Model weights file not found on disk: {model_record.get('weights_path')}")
 
     try:
-        model = keras.models.load_model(str(weights_path), custom_objects=_build_custom_objects(model_record))
+        model = keras.models.load_model(str(weights_path), custom_objects=_build_custom_objects(model_record), safe_mode=True)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to load model: {str(e)}")
 
     try:
         X, y, dataset_record = TrainingService.prepare_model_inputs(model, dataset_id, model_record=model_record)
-    except Exception as e:
+    except HTTPException:
+        raise
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        status = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=status, detail=f"Failed to prepare dataset inputs: {str(e)}")
+    except SecurityError as e:
         raise HTTPException(status_code=400, detail=f"Failed to prepare dataset inputs: {str(e)}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to prepare dataset inputs: {str(e)}")
 
     n_samples = len(X[0]) if isinstance(X, list) else len(X)
     sample_ids = dataset_record.get("sample_ids")

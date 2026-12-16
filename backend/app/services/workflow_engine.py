@@ -1,9 +1,12 @@
+import io
 import json
 import time
 import uuid
+from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timezone
 import numpy as np
+import pandas as pd
 
 from app.core.config import EXPORTS_DIR
 from app.core.database import get_db_connection
@@ -51,15 +54,24 @@ from app.services.feature_extraction import FeatureExtractor
 from app.services import workflow_model_ops as model_ops
 
 
-def _unwrap_signal_input(val: Any, meta: Dict[str, Any]) -> Tuple[np.ndarray, Dict[str, Any]]:
+def _unwrap_signal_input(val: Any, meta: Dict[str, Any], sanitize: bool = True) -> Tuple[np.ndarray, Dict[str, Any]]:
+    def _coerce_arr(x: Any) -> np.ndarray:
+        if sanitize:
+            return model_ops.sanitize_matrix(x)
+        arr = np.asarray(x)
+        if arr.dtype == object:
+            arr = arr.astype(np.float32)
+        return arr.astype(np.float32, copy=False)
+
     if isinstance(val, dict) and "data" in val:
         merged = {
             **meta,
             "source_dataset_id": val.get("dataset_id") or meta.get("source_dataset_id"),
             "dataset_id": val.get("dataset_id") or meta.get("dataset_id"),
             "labels": val.get("labels") if val.get("labels") is not None else meta.get("labels"),
+            "sample_ids": val.get("sample_ids") if val.get("sample_ids") is not None else meta.get("sample_ids"),
         }
-        return model_ops.sanitize_matrix(val["data"]), merged
+        return _coerce_arr(val["data"]), merged
     if isinstance(val, str) and val.strip():
         feats, labs, rec = FeatureExtractor.load_feature_matrix(val.strip())
         merged = {
@@ -69,7 +81,7 @@ def _unwrap_signal_input(val: Any, meta: Dict[str, Any]) -> Tuple[np.ndarray, Di
             "labels": labs if labs is not None else meta.get("labels"),
         }
         return feats, merged
-    return model_ops.sanitize_matrix(val), meta
+    return _coerce_arr(val), meta
 
 
 class WorkflowEngine:
@@ -142,6 +154,29 @@ class WorkflowEngine:
                         "sample_ids": src_meta.get("sample_ids"),
                     }
 
+                def slice_signal_meta(src_meta: Dict[str, Any], kept_indices: np.ndarray, out_rows: int) -> Dict[str, Any]:
+                    if kept_indices is None or len(kept_indices) == 0 or len(kept_indices) != out_rows:
+                        return {}
+                    max_idx = int(np.max(kept_indices))
+                    raw_labels = src_meta.get("labels")
+                    sliced_labels = None
+                    if raw_labels is not None:
+                        try:
+                            lbl_arr = np.asarray(raw_labels)
+                            if lbl_arr.ndim >= 1 and len(lbl_arr) > max_idx:
+                                sliced_labels = lbl_arr[kept_indices]
+                        except Exception:
+                            sliced_labels = None
+                    raw_sids = src_meta.get("sample_ids")
+                    sliced_sids = None
+                    if isinstance(raw_sids, (list, tuple, np.ndarray)) and len(raw_sids) > max_idx:
+                        sliced_sids = [str(raw_sids[int(i)]) for i in kept_indices]
+                    return {
+                        "source_dataset_id": src_meta.get("source_dataset_id"),
+                        "labels": sliced_labels,
+                        "sample_ids": sliced_sids,
+                    }
+
                 # 1. Data Source Node
                 if ntype in ("data_source", "DataSource"):
                     ds_id = props.get("dataset_id")
@@ -175,16 +210,159 @@ class WorkflowEngine:
                     if inp is None:
                         raise ValueError("CSV Parser requires a Data Source connection.")
                     src_meta = get_input_meta(0)
-                    data = inp["data"]
-                    labels = inp.get("labels")
+                    raw_delim = props.get("delimiter", ",")
+                    delim = "\t" if str(raw_delim) in ("\\t", "tab") else (str(raw_delim) if raw_delim else ",")
+                    has_hdr = model_ops.to_bool(props.get("has_header"), False)
+                    lbl_col = str(props.get("label_col") or "").strip()
+
+                    sample_ids = src_meta.get("sample_ids")
+                    ds_id = inp.get("dataset_id") if isinstance(inp, dict) else None
+                    ds_id = ds_id or src_meta.get("source_dataset_id")
+
+                    if isinstance(inp, str) or (
+                        isinstance(inp, dict)
+                        and (
+                            "raw_text" in inp
+                            or "csv_text" in inp
+                            or ("file_path" in inp and not str(inp["file_path"]).lower().endswith(".npz"))
+                        )
+                    ):
+                        if isinstance(inp, dict) and inp.get("file_path"):
+                            from app.core.security import resolve_allowed_input_path
+                            safe_csv = resolve_allowed_input_path(str(inp["file_path"]))
+                            data, labels, _ = DataManager.load_raw_data(
+                                safe_csv,
+                                delimiter=delim,
+                                has_header=has_hdr,
+                                label_col=lbl_col or None,
+                            )
+                        elif isinstance(inp, str) and "\n" not in inp and delim not in inp and Path(inp).exists():
+                            from app.core.security import resolve_allowed_input_path
+                            safe_csv = resolve_allowed_input_path(inp)
+                            data, labels, _ = DataManager.load_raw_data(
+                                safe_csv,
+                                delimiter=delim,
+                                has_header=has_hdr,
+                                label_col=lbl_col or None,
+                            )
+                        else:
+                            raw_text = inp if isinstance(inp, str) else str(inp.get("raw_text") or inp.get("csv_text") or "")
+                            df_parsed = pd.read_csv(
+                                io.StringIO(raw_text),
+                                sep=delim,
+                                header=0 if has_hdr else None,
+                                engine="python" if len(delim) > 1 else "c",
+                            )
+                            data, labels, _ = DataManager._process_tabular_df_to_raw(
+                                df_parsed,
+                                has_header=has_hdr,
+                                label_col=lbl_col or None,
+                            )
+                        if not sample_ids or len(sample_ids) != len(data):
+                            sample_ids = [str(i) for i in range(len(data))]
+                    else:
+                        data = np.asarray(inp["data"])
+                        labels = inp.get("labels")
+                        ds_rec = DataManager.get_dataset(ds_id) if ds_id else None
+                        if data.ndim == 1 and data.dtype.kind in ("U", "S", "O"):
+                            text_blob = "\n".join(
+                                r.decode("utf-8", errors="ignore") if isinstance(r, (bytes, np.bytes_)) else str(r)
+                                for r in data.tolist()
+                            )
+                            df_parsed = pd.read_csv(
+                                io.StringIO(text_blob),
+                                sep=delim,
+                                header=0 if has_hdr else None,
+                                engine="python" if len(delim) > 1 else "c",
+                            )
+                            data, labels, _ = DataManager._process_tabular_df_to_raw(
+                                df_parsed,
+                                has_header=has_hdr,
+                                label_col=lbl_col or None,
+                            )
+                        else:
+                            if (
+                                "has_header" in props
+                                and has_hdr
+                                and ds_rec is not None
+                                and not bool(ds_rec.get("has_header"))
+                                and len(data) > 1
+                            ):
+                                data = data[1:]
+                                if labels is not None and len(labels) == len(data) + 1:
+                                    labels = labels[1:]
+                                if isinstance(sample_ids, list) and len(sample_ids) == len(data) + 1:
+                                    sample_ids = sample_ids[1:]
+
+                            if lbl_col:
+                                ds_label_col = (ds_rec.get("label_col") if ds_rec else None) or (
+                                    (ds_rec.get("metadata") or {}).get("label_col") if ds_rec else None
+                                )
+                                if ds_label_col and str(ds_label_col).strip() == lbl_col and labels is not None:
+                                    pass
+                                else:
+                                    matched_from_extra = False
+                                    if ds_id:
+                                        try:
+                                            extra_cols = DataManager.load_extra_columns(ds_id, expected_count=len(data)) or {}
+                                        except Exception:
+                                            extra_cols = {}
+                                        matched_extra_key = next(
+                                            (k for k in extra_cols if k == lbl_col or k.lower() == lbl_col.lower()),
+                                            None,
+                                        )
+                                        if matched_extra_key is not None:
+                                            raw_vals = extra_cols[matched_extra_key]
+                                            try:
+                                                num_vals = [float(v) for v in raw_vals]
+                                                if all(np.isfinite(v) for v in num_vals):
+                                                    if all(v.is_integer() for v in num_vals):
+                                                        labels = np.asarray([int(v) for v in num_vals], dtype=np.int64)
+                                                    else:
+                                                        labels = np.asarray(num_vals, dtype=np.float32)
+                                                else:
+                                                    labels = np.asarray([str(v) for v in raw_vals], dtype=str)
+                                            except (TypeError, ValueError):
+                                                labels = np.asarray([str(v) for v in raw_vals], dtype=str)
+                                            matched_from_extra = True
+
+                                    if not matched_from_extra:
+                                        meta_cols = ((ds_rec.get("metadata") or {}).get("columns") or []) if ds_rec else []
+                                        col_idx: Optional[int] = None
+                                        if data.ndim >= 2 and len(meta_cols) == data.shape[1]:
+                                            for idx_c, cname in enumerate(meta_cols):
+                                                if str(cname) == lbl_col or str(cname).lower() == lbl_col.lower():
+                                                    col_idx = idx_c
+                                                    break
+                                        if col_idx is None and data.ndim >= 2:
+                                            if lbl_col.lstrip("-").isdigit():
+                                                cand_idx = int(lbl_col)
+                                                if -data.shape[1] <= cand_idx < data.shape[1]:
+                                                    col_idx = cand_idx if cand_idx >= 0 else data.shape[1] + cand_idx
+                                            elif lbl_col.lower().startswith("sample_") and lbl_col[7:].isdigit():
+                                                cand_idx = int(lbl_col[7:])
+                                                if 0 <= cand_idx < data.shape[1]:
+                                                    col_idx = cand_idx
+                                        if col_idx is not None:
+                                            labels = data[:, col_idx].copy()
+                                            if data.shape[1] > 1:
+                                                data = np.delete(data, col_idx, axis=1)
+                                        elif not (lbl_col.lower() == "label" and labels is not None):
+                                            raise ValueError(f"Label column '{lbl_col}' not found in dataset.")
+
                     runtime_outputs[nid][0] = data
                     runtime_outputs[nid][1] = labels
                     runtime_meta[nid] = {
                         **src_meta,
-                        "source_dataset_id": inp.get("dataset_id") or src_meta.get("source_dataset_id"),
-                        "dataset_id": inp.get("dataset_id") or src_meta.get("dataset_id"),
+                        "source_dataset_id": ds_id,
+                        "dataset_id": ds_id,
                         "labels": labels,
+                        "sample_ids": sample_ids,
+                        "delimiter": delim,
+                        "has_header": has_hdr,
+                        "label_col": lbl_col or src_meta.get("label_col"),
                     }
+                    status_entry["metrics"] = {"delimiter": delim, "has_header": has_hdr, "label_col": lbl_col or None, "shape": list(data.shape)}
                     status_entry["preview"] = f"Signals: {tuple(data.shape)}, Labels: {'Yes' if labels is not None else 'None'}"
 
                 # 2b. Train / Test Split Node
@@ -601,12 +779,12 @@ class WorkflowEngine:
                     raw_sig = get_input(0)
                     if raw_sig is None:
                         raise ValueError("Missing Value Handler requires input signals.")
-                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0), sanitize=False)
                     strat = str(props.get("strategy", "interpolate"))
                     fval = float(props.get("fill_value", 0.0))
-                    processed = handle_missing(signals, strategy=strat, fill_value=fval)
+                    processed, kept_idx = handle_missing(signals, strategy=strat, fill_value=fval, return_indices=True)
                     runtime_outputs[nid][0] = processed
-                    runtime_meta[nid] = propagate_signal_meta(src_meta) if processed.shape[0] == signals.shape[0] else {}
+                    runtime_meta[nid] = slice_signal_meta(src_meta, kept_idx, processed.shape[0])
                     status_entry["preview"] = f"Handled missing {tuple(processed.shape)} (strategy={strat})"
 
                 elif ntype == "saved_pipeline":
@@ -624,13 +802,10 @@ class WorkflowEngine:
                     if not prow:
                         raise ValueError(f"Saved pipeline '{pid_sel}' not found.")
                     p_steps = json.loads(prow["steps_json"] or "[]")
-                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0), sanitize=False)
                     processed, kept_idx = run_pipeline_with_indices(signals, p_steps)
                     runtime_outputs[nid][0] = processed
-                    if len(kept_idx) == processed.shape[0] and processed.shape[0] == signals.shape[0]:
-                        runtime_meta[nid] = propagate_signal_meta(src_meta)
-                    else:
-                        runtime_meta[nid] = {}
+                    runtime_meta[nid] = slice_signal_meta(src_meta, kept_idx, processed.shape[0])
                     status_entry["preview"] = f"Applied '{prow['name']}' ({len(p_steps)} steps) -> {tuple(processed.shape)}"
 
                 elif ntype == "normalize":
@@ -643,7 +818,17 @@ class WorkflowEngine:
                     scope = props.get("scope", props.get("axis"))
 
                     if method == "minmax":
-                        processed = normalize_minmax(signals, per_signal=per_sig, scope=scope)
+                        raw_fr = props.get("feature_range")
+                        if isinstance(raw_fr, (list, tuple)) and len(raw_fr) >= 2:
+                            frange = (float(raw_fr[0]), float(raw_fr[1]))
+                        elif isinstance(raw_fr, str) and "," in raw_fr:
+                            parts = [p_s.strip() for p_s in raw_fr.split(",") if p_s.strip()]
+                            frange = (float(parts[0]), float(parts[1])) if len(parts) >= 2 else (float(props.get("min", 0.0)), float(props.get("max", 1.0)))
+                        else:
+                            frange = (float(props.get("min", 0.0)), float(props.get("max", 1.0)))
+                        if frange[0] >= frange[1]:
+                            raise ValueError(f"Invalid feature_range {frange}: min must be < max.")
+                        processed = normalize_minmax(signals, feature_range=frange, per_signal=per_sig, scope=scope)
                     elif method in ("l1", "normalize_l1", "l1_norm"):
                         processed = normalize_l1(signals, per_signal=per_sig, scope=scope)
                     elif method in ("l2", "normalize_l2", "l2_norm"):
@@ -1080,8 +1265,16 @@ class WorkflowEngine:
                     fmt = str(props.get("output_format", "csv")).lower()
                     filename = model_ops.safe_filename(props.get("filename", "exported_signals"), "exported_signals")
 
+                    raw_sids = src_meta.get("sample_ids")
+                    sample_ids = [str(s) for s in raw_sids] if isinstance(raw_sids, (list, tuple, np.ndarray)) else None
+                    include_id = model_ops.to_bool(props.get("include_id"), bool(sample_ids))
                     content_bytes, mime, verif = export_signals(
-                        signals, labels=labels, output_format=fmt, target_length=target_len
+                        signals,
+                        labels=labels,
+                        output_format=fmt,
+                        target_length=target_len,
+                        include_id=include_id,
+                        sample_ids=sample_ids,
                     )
 
                     export_id = str(uuid.uuid4())

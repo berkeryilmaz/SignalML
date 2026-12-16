@@ -42,8 +42,8 @@ def _build_transport_security() -> TransportSecuritySettings:
     FastAPI TestClient connections work out of the box.
     """
     raw_hosts = os.getenv("SIGNALML_MCP_ALLOWED_HOSTS", "").strip()
-    if raw_hosts:
-        allowed_hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
+    allowed_hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()] if raw_hosts else []
+    if allowed_hosts:
         raw_origins = os.getenv("SIGNALML_MCP_ALLOWED_ORIGINS", "").strip()
         allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()] if raw_origins else []
         return TransportSecuritySettings(

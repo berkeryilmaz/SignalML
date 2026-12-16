@@ -55,6 +55,8 @@
     let selectedRunIndex = 0;
     let evalLossChart = null;
     let evalMetricChart = null;
+    let evalRequestSeq = 0;
+    let batchColsRequestSeq = 0;
 
     const EVAL_SERIES_PALETTE = [
         "#0090ff", "#e5484d", "#30a46c", "#8e4ec6",
@@ -707,6 +709,7 @@
     }
 
     async function loadBatchExtraColumns(datasetId) {
+        const seq = ++batchColsRequestSeq;
         const container = document.getElementById("batch-extra-cols-container");
         const list = document.getElementById("batch-extra-cols-list");
         if (!container || !list) return;
@@ -716,9 +719,11 @@
             return;
         }
         try {
-            const res = await fetch(`/api/data/${datasetId}/extra_columns`);
+            const res = await fetch(`/api/data/${encodeURIComponent(datasetId)}/extra_columns`);
+            if (seq !== batchColsRequestSeq) return;
             if (res.ok) {
                 const data = await SignalML.safeJson(res);
+                if (seq !== batchColsRequestSeq) return;
                 const cols = Array.isArray(data.extra_columns) ? data.extra_columns : [];
                 if (cols.length > 0) {
                     container.style.display = "block";
@@ -737,6 +742,7 @@
                 list.innerHTML = "";
             }
         } catch (e) {
+            if (seq !== batchColsRequestSeq) return;
             container.style.display = "none";
             list.innerHTML = "";
         }
@@ -746,7 +752,7 @@
         const dSel = document.getElementById("batch-eval-dataset-select");
         if (!dSel) return;
         try {
-            const res = await fetch(`/api/data/list/${SignalML.currentProjectId}`);
+            const res = await fetch(`/api/data/list/${encodeURIComponent(SignalML.currentProjectId)}`);
             if (res.ok) {
                 const data = await SignalML.safeJson(res);
                 const datasets = Array.isArray(data) ? data : [];
@@ -761,10 +767,13 @@
     }
 
     async function loadModels() {
+        if (window.SignalML && window.SignalML.ready) {
+            await SignalML.ready;
+        }
         await loadDatasets();
         const sel = document.getElementById("eval-model-select");
         try {
-            const res = await fetch(`/api/models/list/${SignalML.currentProjectId}`);
+            const res = await fetch(`/api/models/list/${encodeURIComponent(SignalML.currentProjectId)}`);
             if (res.ok) {
                 const data = await SignalML.safeJson(res);
                 const models = Array.isArray(data) ? data : [];
@@ -776,6 +785,7 @@
                     if (e.target.value) {
                         loadEvaluation(e.target.value);
                     } else {
+                        ++evalRequestSeq;
                         allModelRuns = [];
                         currentModelMeta = null;
                         destroyEvalCharts();
@@ -783,8 +793,14 @@
                 };
 
                 if (models.length > 0) {
-                    sel.value = models[0].id;
-                    loadEvaluation(models[0].id);
+                    const urlParams = new URLSearchParams(window.location.search);
+                    const requestedModelId = urlParams.get("model_id");
+                    const matched = requestedModelId
+                        ? models.find(m => String(m.id) === String(requestedModelId))
+                        : null;
+                    const chosenId = matched ? matched.id : models[0].id;
+                    sel.value = chosenId;
+                    loadEvaluation(chosenId);
                 }
             }
         } catch (e) {
@@ -793,16 +809,20 @@
     }
 
     async function loadEvaluation(modelId) {
+        const seq = ++evalRequestSeq;
         currentModelMeta = allLoadedModels.find(m => String(m.id) === String(modelId)) || null;
         try {
-            const res = await fetch(`/api/training/history/${modelId}`);
+            const res = await fetch(`/api/training/history/${encodeURIComponent(modelId)}`);
+            if (seq !== evalRequestSeq) return;
             if (!res.ok) return;
 
             const runsData = await SignalML.safeJson(res);
+            if (seq !== evalRequestSeq) return;
             allModelRuns = Array.isArray(runsData) ? runsData : [];
             selectedRunIndex = 0;
             renderSelectedRun(0);
         } catch (e) {
+            if (seq !== evalRequestSeq) return;
             console.error(e);
         }
         const dlBtn = document.getElementById("download-predict-csv-btn");

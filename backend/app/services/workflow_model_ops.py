@@ -8,12 +8,14 @@ the rest of the application (NN Builder, Training, Feature Extraction, Clusterin
 """
 import json
 import re
+import threading
 import time
 import uuid
 import warnings
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -188,7 +190,52 @@ def _fit_length(x: np.ndarray, target_len: Optional[int], axis: int = 1) -> np.n
 # --------------------------------------------------------------------------------------
 # Model loading / tensor shaping
 # --------------------------------------------------------------------------------------
-_MODEL_CACHE: Dict[str, Tuple[float, Any]] = {}
+_MODEL_CACHE_MAXSIZE = 8
+_MODEL_CACHE: "OrderedDict[Tuple[str, int, int], Any]" = OrderedDict()
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def _model_cache_key(weights_path: Union[str, Path]) -> Tuple[str, int, int]:
+    resolved = Path(weights_path).resolve()
+    st = resolved.stat()
+    return (str(resolved), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _cache_keras_model(weights_path: Union[str, Path], model: Any) -> None:
+    try:
+        cache_key = _model_cache_key(weights_path)
+    except OSError:
+        return
+    resolved_str = cache_key[0]
+    with _MODEL_CACHE_LOCK:
+        for existing_key in [k for k in _MODEL_CACHE if k[0] == resolved_str and k != cache_key]:
+            _MODEL_CACHE.pop(existing_key, None)
+        _MODEL_CACHE[cache_key] = model
+        _MODEL_CACHE.move_to_end(cache_key)
+        while len(_MODEL_CACHE) > _MODEL_CACHE_MAXSIZE:
+            _MODEL_CACHE.popitem(last=False)
+
+
+def invalidate_model_cache(path: Optional[Union[str, Path]] = None) -> None:
+    """Invalidates cached Keras model(s) by path, or clears the entire cache if path is None."""
+    with _MODEL_CACHE_LOCK:
+        if path is None:
+            _MODEL_CACHE.clear()
+            return
+        targets = {str(path)}
+        try:
+            targets.add(str(Path(path).resolve()))
+        except Exception:
+            pass
+        try:
+            resolved = resolve_storage_path(path)
+            if resolved is not None:
+                targets.add(str(resolved))
+                targets.add(str(resolved.resolve()))
+        except Exception:
+            pass
+        for k in [k for k in _MODEL_CACHE if k[0] in targets]:
+            _MODEL_CACHE.pop(k, None)
 
 
 def get_model_record(model_id: str) -> Dict[str, Any]:
@@ -200,7 +247,7 @@ def get_model_record(model_id: str) -> Dict[str, Any]:
 
 
 def load_keras_model(model_id: str) -> Tuple[Any, Dict[str, Any]]:
-    """Loads a saved Keras model (cached by file modification time)."""
+    """Loads a saved Keras model (cached in a thread-locked LRU by resolved path, mtime_ns, and size)."""
     import keras
     from app.services.training_service import _build_custom_objects
 
@@ -209,17 +256,17 @@ def load_keras_model(model_id: str) -> Tuple[Any, Dict[str, Any]]:
     if not weights_path or not Path(weights_path).exists():
         raise WorkflowModelError(f"Model file not found on disk for '{record.get('name')}': {record.get('weights_path')}")
 
-    mtime = Path(weights_path).stat().st_mtime
-    cache_key = f"{model_id}:{weights_path}"
-    cached = _MODEL_CACHE.get(cache_key)
-    if cached and cached[0] == mtime:
-        return cached[1], record
+    cache_key = _model_cache_key(weights_path)
+    with _MODEL_CACHE_LOCK:
+        if cache_key in _MODEL_CACHE:
+            _MODEL_CACHE.move_to_end(cache_key)
+            return _MODEL_CACHE[cache_key], record
 
     try:
         model = keras.models.load_model(str(weights_path), custom_objects=_build_custom_objects(record), compile=False)
     except Exception as e:
         raise WorkflowModelError(f"Failed to load Keras model '{record.get('name')}': {e}")
-    _MODEL_CACHE[cache_key] = (mtime, model)
+    _cache_keras_model(weights_path, model)
     return model, record
 
 
@@ -802,7 +849,7 @@ def train_model(
         )
         conn.commit()
 
-    _MODEL_CACHE[f"{model_id}:{saved['weights_path']}"] = (Path(saved["weights_path"]).stat().st_mtime, model)
+    _cache_keras_model(saved["weights_path"], model)
     record = get_model_record(model_id)
     ref = model_ref_from_record(record, model)
     ref["training_run_id"] = run_id

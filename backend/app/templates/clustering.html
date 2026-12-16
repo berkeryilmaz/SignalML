@@ -938,7 +938,7 @@
     function escapeHtmlSafe(s) {
         return (window.SignalML && typeof SignalML.escapeHtml === "function")
             ? SignalML.escapeHtml(s == null ? "" : String(s))
-            : String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+            : String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
     }
 
     function formatClusterDisplayName(clusterId, labelMap = currentClusterLabelMap) {
@@ -986,7 +986,7 @@
                 const isIdec = m.task_type === "idec_clustering" || (m.name || "").toLowerCase().includes("idec");
                 const isAe = m.task_type === "autoencoder" || (m.name || "").toLowerCase().includes("autoencoder");
                 const badge = isIdec ? " [IDEC]" : (isAe ? " [Autoencoder]" : "");
-                return `<option value="${m.id}">${m.name}${badge} (${(m.trainable_params || 0).toLocaleString()} p)</option>`;
+                return `<option value="${escapeHtmlSafe(m.id)}">${escapeHtmlSafe(m.name)}${escapeHtmlSafe(badge)} (${(m.trainable_params || 0).toLocaleString()} p)</option>`;
             }).join("");
             idecModelsLoaded = true;
         } catch (e) {
@@ -1061,6 +1061,9 @@
     }
 
     async function initClusteringView() {
+        if (window.SignalML && window.SignalML.ready) {
+            await SignalML.ready;
+        }
         pcaVis = new PCAVisualizer("pca-vis-container");
         pcaVis.onClusterClick = (cId) => {
             selectClusterGroup(cId);
@@ -1102,6 +1105,7 @@
 
         const params = new URLSearchParams(window.location.search);
         const queryFeatureId = params.get("feature_id");
+        const queryClusteringId = params.get("clustering_id");
         if (queryFeatureId) {
             srcTypeSel.value = "features";
         }
@@ -1119,10 +1123,47 @@
         document.getElementById("run-clustering-btn").onclick = executeClustering;
         bindWaveformInspectorControls();
 
-        // Load saved runs table and auto-populate latest run on initial view
+        const savedRunsBody = document.getElementById("saved-clusterings-body");
+        if (savedRunsBody && !savedRunsBody._smlBound) {
+            savedRunsBody._smlBound = true;
+            savedRunsBody.addEventListener("click", (e) => {
+                const btn = e.target.closest("button[data-run-action]");
+                if (!btn) return;
+                const action = btn.getAttribute("data-run-action");
+                const runId = btn.getAttribute("data-run-id");
+                if (!runId) return;
+                if (action === "load") {
+                    loadClusteringRun(runId);
+                } else if (action === "csv") {
+                    downloadClusteringCSV(runId);
+                } else if (action === "delete") {
+                    deleteClusteringRun(runId);
+                }
+            });
+        }
+
+        const lineageBar = document.getElementById("subcluster-lineage-bar");
+        if (lineageBar && !lineageBar._smlBound) {
+            lineageBar._smlBound = true;
+            lineageBar.addEventListener("click", (e) => {
+                const btn = e.target.closest("button[data-load-run-id]");
+                if (!btn) return;
+                const runId = btn.getAttribute("data-load-run-id");
+                if (runId) loadClusteringRun(runId);
+            });
+        }
+
+        // Load saved runs table and auto-populate requested or latest run on initial view
         const savedRuns = await loadSavedClusterings();
-        if (Array.isArray(savedRuns) && savedRuns.length > 0 && !currentClusteringId) {
-            await loadClusteringRun(savedRuns[0].id, true);
+        if (!currentClusteringId) {
+            if (queryClusteringId) {
+                await loadClusteringRun(queryClusteringId, true);
+                if (!currentClusteringId && Array.isArray(savedRuns) && savedRuns.length > 0) {
+                    await loadClusteringRun(savedRuns[0].id, true);
+                }
+            } else if (Array.isArray(savedRuns) && savedRuns.length > 0) {
+                await loadClusteringRun(savedRuns[0].id, true);
+            }
         }
     }
 
@@ -1132,17 +1173,17 @@
 
         try {
             if (type === "dataset") {
-                const res = await fetch(`/api/data/list/${SignalML.currentProjectId}`);
+                const res = await fetch(`/api/data/list/${encodeURIComponent(SignalML.currentProjectId)}`);
                 const datasets = await SignalML.safeJson(res);
-                sel.innerHTML = (Array.isArray(datasets) ? datasets : []).map(d => `<option value="${d.id}">${d.name} (${d.row_count} x ${d.col_count})</option>`).join("");
+                sel.innerHTML = (Array.isArray(datasets) ? datasets : []).map(d => `<option value="${escapeHtmlSafe(d.id)}">${escapeHtmlSafe(d.name)} (${d.row_count} x ${d.col_count})</option>`).join("");
             } else {
-                const res = await fetch(`/api/features/list/${SignalML.currentProjectId}`);
+                const res = await fetch(`/api/features/list/${encodeURIComponent(SignalML.currentProjectId)}`);
                 const features = await SignalML.safeJson(res);
                 const fList = Array.isArray(features) ? features : [];
                 if (fList.length === 0) {
                     sel.innerHTML = `<option value="">No extracted features found</option>`;
                 } else {
-                    sel.innerHTML = fList.map(f => `<option value="${f.id}" data-dataset-id="${f.dataset_id || ''}">Layer: ${f.layer_id} (${f.sample_count} samples)</option>`).join("");
+                    sel.innerHTML = fList.map(f => `<option value="${escapeHtmlSafe(f.id)}" data-dataset-id="${escapeHtmlSafe(f.dataset_id || '')}">Layer: ${escapeHtmlSafe(f.layer_id)} (${f.sample_count} samples)</option>`).join("");
                 }
             }
         } catch (e) {
@@ -1168,9 +1209,9 @@
         }
 
         const buildCheckboxes = () => currentExtraColumns.map(col => `
-            <label class="check text-xs text-secondary mr-1" title="Include extra column '${col}' from main table in CSV export">
-                <input type="checkbox" class="clustering-extra-col-cb" data-col="${col}" value="${col}" checked onchange="syncExtraColCheckboxes(this)">
-                <span>${col}</span>
+            <label class="check text-xs text-secondary mr-1" title="Include extra column '${escapeHtmlSafe(col)}' from main table in CSV export">
+                <input type="checkbox" class="clustering-extra-col-cb" data-col="${escapeHtmlSafe(col)}" value="${escapeHtmlSafe(col)}" checked onchange="syncExtraColCheckboxes(this)">
+                <span>${escapeHtmlSafe(col)}</span>
             </label>
         `).join("");
 
@@ -1186,9 +1227,8 @@
 
     function syncExtraColCheckboxes(sourceCb) {
         const col = sourceCb.getAttribute("data-col") || sourceCb.value;
-        const allMatching = document.querySelectorAll(`.clustering-extra-col-cb[data-col="${col}"]`);
-        allMatching.forEach(cb => {
-            if (cb !== sourceCb) {
+        document.querySelectorAll(".clustering-extra-col-cb").forEach(cb => {
+            if (cb !== sourceCb && (cb.getAttribute("data-col") || cb.value) === col) {
                 cb.checked = sourceCb.checked;
             }
         });
@@ -1481,6 +1521,9 @@
     const WF_MISSING_STRINGS = new Set(["", "nan", "none", "null", "na", "n/a", "<na>"]);
 
     function wfIsMissing(v) {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.isMissing === "function") {
+            return SignalML.ColumnFilter.isMissing(v);
+        }
         if (v === null || v === undefined) return true;
         if (typeof v === "number") return !Number.isFinite(v);
         if (typeof v === "boolean") return false;
@@ -1489,6 +1532,9 @@
     }
 
     function wfToFiniteNumber(v) {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.toFiniteNumber === "function") {
+            return SignalML.ColumnFilter.toFiniteNumber(v);
+        }
         if (wfIsMissing(v) || typeof v === "boolean") return null;
         if (typeof v === "number") return Number.isFinite(v) ? v : null;
         let s = String(v).trim();
@@ -1500,6 +1546,9 @@
     }
 
     function wfFormatGroupKey(v) {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.formatGroupKey === "function") {
+            return SignalML.ColumnFilter.formatGroupKey(v);
+        }
         if (wfIsMissing(v)) return WF_MISSING_LABEL;
         if (typeof v === "boolean") return v ? "True" : "False";
         if (typeof v === "number") {
@@ -1511,6 +1560,9 @@
     }
 
     function wfNaturalCompare(a, b) {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.naturalCompare === "function") {
+            return SignalML.ColumnFilter.naturalCompare(a, b);
+        }
         if (a === b) return 0;
         if (a === WF_MISSING_LABEL) return 1;
         if (b === WF_MISSING_LABEL) return -1;
@@ -1555,6 +1607,9 @@
     }
 
     function wfBuildGroupedColumnOptions(columns, selectedVal = "") {
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.buildGroupedColumnOptions === "function") {
+            return SignalML.ColumnFilter.buildGroupedColumnOptions(columns, selectedVal, escapeHtmlSafe);
+        }
         const groupLabels = {
             clustering: "Clustering Results",
             id: "Identifiers",
@@ -1760,6 +1815,13 @@
 
     function getWfMatchingFilterValues(colName) {
         const distinct = getWfColumnDistinctValues(colName);
+        if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.getMatchingValues === "function") {
+            return SignalML.ColumnFilter.getMatchingValues(
+                distinct,
+                wfFilterSearchQuery,
+                (val) => wfDisplayCategoryValue(colName, val)
+            );
+        }
         const q = (wfFilterSearchQuery || "").trim().toLowerCase();
         if (!q) return { all: distinct, matched: distinct };
         const matched = distinct.filter((val) => {
@@ -1774,7 +1836,7 @@
         const hintEl = document.getElementById("wf-filter-search-hint");
         if (!hintEl) return;
         const q = (wfFilterSearchQuery || "").trim();
-        if (q || matched.length > maxRendered) {
+        if (q || matched.length > maxRendered || wfFilterDraftSelected.size < distinct.length) {
             const parts = [];
             if (matched.length > maxRendered) {
                 parts.push(`Showing first ${maxRendered} of ${matched.length.toLocaleString("en-US")} matching values`);
@@ -2258,21 +2320,32 @@
                 const col = document.getElementById("wf-filter-col-select")?.value;
                 if (!col || !wfColMap[col]) return;
                 const allDistinct = getWfColumnDistinctValues(col);
-                const selected = allDistinct.filter((v) => wfFilterDraftSelected.has(v));
-                const unchecked = allDistinct.filter((v) => !wfFilterDraftSelected.has(v));
+                let update;
+                if (typeof SignalML !== "undefined" && SignalML && SignalML.ColumnFilter && typeof SignalML.ColumnFilter.computeFilterUpdate === "function") {
+                    update = SignalML.ColumnFilter.computeFilterUpdate(allDistinct, wfFilterDraftSelected);
+                } else {
+                    const selected = allDistinct.filter((v) => wfFilterDraftSelected.has(v));
+                    const unchecked = allDistinct.filter((v) => !wfFilterDraftSelected.has(v));
+                    if (unchecked.length === 0) {
+                        update = { mode: "clear", values: [] };
+                    } else if (selected.length === 0) {
+                        update = { mode: "exclude", values: allDistinct.slice() };
+                    } else if (unchecked.length < selected.length) {
+                        update = { mode: "exclude", values: unchecked };
+                    } else {
+                        update = { mode: "include", values: selected };
+                    }
+                }
 
-                if (unchecked.length === 0) {
+                if (update.mode === "clear") {
                     delete wfFilters[col];
                     delete wfExcludeFilters[col];
-                } else if (selected.length === 0) {
+                } else if (update.mode === "exclude") {
                     delete wfFilters[col];
-                    wfExcludeFilters[col] = allDistinct.slice();
-                } else if (unchecked.length < selected.length) {
-                    delete wfFilters[col];
-                    wfExcludeFilters[col] = unchecked;
+                    wfExcludeFilters[col] = update.values;
                 } else {
                     delete wfExcludeFilters[col];
-                    wfFilters[col] = selected;
+                    wfFilters[col] = update.values;
                 }
                 await onWfFiltersChanged();
             });
@@ -2893,12 +2966,12 @@
             return `
                 <tr>
                     <td>
-                        <strong class="mono">${p.input_id || p.sample_id}</strong>
-                        <div class="mono text-micro text-muted">#${p.sample_id}</div>
+                        <strong class="mono">${escapeHtmlSafe((p.input_id !== undefined && p.input_id !== null && p.input_id !== "") ? p.input_id : p.sample_id)}</strong>
+                        <div class="mono text-micro text-muted">#${escapeHtmlSafe(p.sample_id)}</div>
                     </td>
                     <td>
-                        <span class="badge" style="border-color: ${cColor}; color: ${cColor};">
-                            ${clusterName}
+                        <span class="badge" style="border-color: ${escapeHtmlSafe(cColor)}; color: ${escapeHtmlSafe(cColor)};">
+                            ${escapeHtmlSafe(clusterName)}
                         </span>
                     </td>
                     <td class="num">
@@ -2995,23 +3068,25 @@
 
                 const silColorClass = sil !== "—" && Number(sil) > 0.4 ? "text-success fw-600" : "mono";
                 const sourceDisplay = formatSavedRunSource(r);
+                const safeRunId = escapeHtmlSafe(r.id);
+                const safeParams = escapeHtmlSafe(paramsSummary);
 
                 return `
                     <tr>
-                        <td class="text-sm text-secondary">${dateStr}</td>
+                        <td class="text-sm text-secondary">${escapeHtmlSafe(dateStr)}</td>
                         <td>${algoBadge}</td>
                         <td class="text-sm" title="${sourceDisplay.title}">${sourceDisplay.html}</td>
-                        <td class="mono text-micro text-muted truncate max-w-sm" title="${paramsSummary}">${paramsSummary || '—'}</td>
+                        <td class="mono text-micro text-muted truncate max-w-sm" title="${safeParams}">${safeParams || '—'}</td>
                         <td class="num ${silColorClass}">${sil}</td>
                         <td class="text-right">
                             <div class="cluster justify-end">
-                                <button type="button" class="btn btn-primary btn-sm" onclick="loadClusteringRun('${r.id}')">
+                                <button type="button" class="btn btn-primary btn-sm" data-run-action="load" data-run-id="${safeRunId}">
                                     ${SignalML.icon('rotate-ccw')} <span>Load</span>
                                 </button>
-                                <button type="button" class="btn btn-secondary btn-sm" onclick="downloadClusteringCSV('${r.id}')">
+                                <button type="button" class="btn btn-secondary btn-sm" data-run-action="csv" data-run-id="${safeRunId}">
                                     ${SignalML.icon('download')} <span>CSV</span>
                                 </button>
-                                <button type="button" class="btn btn-danger btn-sm" onclick="deleteClusteringRun('${r.id}')">
+                                <button type="button" class="btn btn-danger btn-sm" data-run-action="delete" data-run-id="${safeRunId}">
                                     ${SignalML.icon('trash')} <span>Delete</span>
                                 </button>
                             </div>
@@ -3750,7 +3825,7 @@
                 if (b.deleted) {
                     return `${sep}<span class="badge text-muted" style="font-style:italic;">${escapeHtmlSafe(fullLbl)} (Deleted)</span>`;
                 }
-                return `${sep}<button type="button" class="btn btn-ghost btn-xs" onclick="loadClusteringRun('${escapeHtmlSafe(b.clustering_id)}')">${escapeHtmlSafe(fullLbl)}</button>`;
+                return `${sep}<button type="button" class="btn btn-ghost btn-xs" data-load-run-id="${escapeHtmlSafe(b.clustering_id)}">${escapeHtmlSafe(fullLbl)}</button>`;
             }).join("");
         }
 
@@ -3763,7 +3838,7 @@
                     : `Sub: C${ch.label_prefix || (ch.parent_clusters || []).join("+")}`;
                 const nStr = ch.num_samples !== null && ch.num_samples !== undefined ? ` (${Number(ch.num_samples).toLocaleString()})` : "";
                 const btnCls = chKind === "merged" ? "btn btn-primary btn-xs" : "btn btn-secondary btn-xs";
-                return `<button type="button" class="${btnCls}" onclick="loadClusteringRun('${escapeHtmlSafe(ch.clustering_id)}')">${escapeHtmlSafe(lbl + nStr)}</button>`;
+                return `<button type="button" class="${btnCls}" data-load-run-id="${escapeHtmlSafe(ch.clustering_id)}">${escapeHtmlSafe(lbl + nStr)}</button>`;
             }).join("");
         } else if (childrenRow) {
             setElementVisible(childrenRow, false);

@@ -47,44 +47,46 @@ def get_waveforms(payload: SignalWaveformRequest):
         }
 
     num_samples, seq_len = data.shape
+    max_points = max(1, min(int(payload.max_points if payload.max_points is not None else 1000), 50000))
+    max_waveforms = max(1, min(int(getattr(payload, "max_waveforms", 100) if getattr(payload, "max_waveforms", None) is not None else 100), 500))
     waveforms = []
 
-    for idx in payload.sample_indices:
-        if 0 <= idx < num_samples:
-            sig = np.nan_to_num(data[idx], copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-            finite_sig = sig[np.isfinite(sig)]
-            # Downsample if length exceeds max_points
-            if seq_len > payload.max_points and payload.max_points > 0:
-                step = int(np.ceil(seq_len / payload.max_points))
-                raw_pts = sig[::step]
-                x_axis = list(range(0, seq_len, step))
-            else:
-                raw_pts = sig
-                x_axis = list(range(seq_len))
+    valid_indices = [idx for idx in payload.sample_indices if 0 <= idx < num_samples][:max_waveforms]
+    for idx in valid_indices:
+        sig = np.nan_to_num(data[idx], copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        finite_sig = sig[np.isfinite(sig)]
+        # Downsample if length exceeds max_points
+        if seq_len > max_points:
+            step = int(np.ceil(seq_len / max_points))
+            raw_pts = sig[::step]
+            x_axis = list(range(0, seq_len, step))
+        else:
+            raw_pts = sig
+            x_axis = list(range(seq_len))
 
-            points = [float(v) if np.isfinite(v) else 0.0 for v in raw_pts]
+        points = [float(v) if np.isfinite(v) else 0.0 for v in raw_pts]
 
-            label_val = None
-            if labels is not None and idx < len(labels):
-                raw_l = labels[idx]
-                label_val = int(raw_l) if np.issubdtype(type(raw_l), np.integer) else str(raw_l)
+        label_val = None
+        if labels is not None and idx < len(labels):
+            raw_l = labels[idx]
+            label_val = int(raw_l) if np.issubdtype(type(raw_l), np.integer) else str(raw_l)
 
-            min_v = float(np.min(finite_sig)) if len(finite_sig) > 0 and np.isfinite(np.min(finite_sig)) else 0.0
-            max_v = float(np.max(finite_sig)) if len(finite_sig) > 0 and np.isfinite(np.max(finite_sig)) else 0.0
-            mean_v = float(np.mean(finite_sig)) if len(finite_sig) > 0 and np.isfinite(np.mean(finite_sig)) else 0.0
-            std_v = float(np.std(finite_sig)) if len(finite_sig) > 0 and np.isfinite(np.std(finite_sig)) else 0.0
+        min_v = float(np.min(finite_sig)) if len(finite_sig) > 0 and np.isfinite(np.min(finite_sig)) else 0.0
+        max_v = float(np.max(finite_sig)) if len(finite_sig) > 0 and np.isfinite(np.max(finite_sig)) else 0.0
+        mean_v = float(np.mean(finite_sig)) if len(finite_sig) > 0 and np.isfinite(np.mean(finite_sig)) else 0.0
+        std_v = float(np.std(finite_sig)) if len(finite_sig) > 0 and np.isfinite(np.std(finite_sig)) else 0.0
 
-            waveforms.append({
-                "sample_index": idx,
-                "label": label_val,
-                "length": seq_len,
-                "x": x_axis,
-                "y": points,
-                "min": min_v,
-                "max": max_v,
-                "mean": mean_v,
-                "std": std_v
-            })
+        waveforms.append({
+            "sample_index": idx,
+            "label": label_val,
+            "length": seq_len,
+            "x": x_axis,
+            "y": points,
+            "min": min_v,
+            "max": max_v,
+            "mean": mean_v,
+            "std": std_v
+        })
 
     return {
         "dataset_id": payload.dataset_id,
@@ -533,8 +535,15 @@ def group_waveform_analysis(payload: Dict[str, Any]):
     min_wf = np.min(clean_signals, axis=0)
     max_wf = np.max(clean_signals, axis=0)
 
-    max_points = int(payload.get("max_points", 1000))
-    if seq_len > max_points and max_points > 0:
+    raw_max_points = payload.get("max_points")
+    raw_max_wfs = payload.get("max_waveforms")
+    try:
+        max_points = max(1, min(int(raw_max_points if raw_max_points is not None else 1000), 50000))
+        max_wfs = max(1, min(int(raw_max_wfs if raw_max_wfs is not None else 100), 500))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid max_points or max_waveforms: {exc}")
+
+    if seq_len > max_points:
         step = int(np.ceil(seq_len / max_points))
         x_axis = list(range(0, seq_len, step))
         mean_y = [float(v) if np.isfinite(v) else 0.0 for v in mean_wf[::step]]
@@ -549,7 +558,6 @@ def group_waveform_analysis(payload: Dict[str, Any]):
         min_y = [float(v) if np.isfinite(v) else 0.0 for v in min_wf]
         max_y = [float(v) if np.isfinite(v) else 0.0 for v in max_wf]
 
-    max_wfs = int(payload.get("max_waveforms", 100))
     if len(indices) > max_wfs:
         sub_indices = np.linspace(0, len(indices) - 1, max_wfs, dtype=int)
         sampled_signals = group_signals[sub_indices]

@@ -70,6 +70,14 @@
                 <div class="tile-title text-danger">6. Clustering &amp; 3D PCA</div>
                 <div class="tile-desc">Run K-Means/DBSCAN, interactive 2D/3D scatter plots with tooltips.</div>
             </a>
+            <a href="/cluster-analysis" class="tile-link">
+                <div class="tile-title text-info">7. Pivot &amp; Charts</div>
+                <div class="tile-desc">Cross-tabulate clusters, build custom plots, and export CSV or LaTeX tables.</div>
+            </a>
+            <a href="/workflow-builder" class="tile-link">
+                <div class="tile-title text-success">8. Workflow Builder</div>
+                <div class="tile-desc">Chain datasets, signal pipelines, models, training, and clustering visually.</div>
+            </a>
         </div>
     </div>
 
@@ -85,6 +93,21 @@
 {% block scripts %}
 <script>
     document.addEventListener("DOMContentLoaded", async () => {
+        const projNameEl = document.getElementById("dash-project-name");
+        const fallbackProjectName = () => {
+            const list = Array.isArray(SignalML.projects) ? SignalML.projects : [];
+            const match = list.find(p => p.id === SignalML.currentProjectId);
+            return (match && match.name) ? match.name : "No Active Project";
+        };
+
+        try {
+            if (window.SignalML && window.SignalML.ready) {
+                await SignalML.ready;
+            }
+        } catch (e) {
+            console.error(e);
+        }
+
         try {
             const healthRes = await fetch("/health");
             if (healthRes.ok) {
@@ -92,11 +115,16 @@
                 document.getElementById("dash-tf-version").textContent = `Keras / TF ${h.tensorflow_version || ""}`;
                 document.getElementById("dash-tf-device").textContent = h.gpu_available ? `GPU: ${h.gpu_devices[0]}` : "CPU Optimized Execution";
             }
+        } catch (e) {
+            console.error(e);
+        }
 
-            const projRes = await fetch(`/api/projects/${SignalML.currentProjectId}`);
+        try {
+            const projectId = SignalML.getProjectId ? SignalML.getProjectId() : SignalML.currentProjectId;
+            const projRes = await fetch(`/api/projects/${encodeURIComponent(projectId)}`);
             if (projRes.ok) {
                 const p = await SignalML.safeJson(projRes);
-                document.getElementById("dash-project-name").textContent = p.name;
+                if (projNameEl) projNameEl.textContent = p.name || fallbackProjectName();
                 document.getElementById("dash-datasets-count").textContent = p.datasets ? p.datasets.length : 0;
                 document.getElementById("dash-models-count").textContent = p.models ? p.models.length : 0;
 
@@ -104,14 +132,17 @@
                 if (p.recent_training_runs && p.recent_training_runs.length > 0) {
                     runsContainer.innerHTML = p.recent_training_runs.map(r => `
                         <div class="row-between py-1 border-b text-sm">
-                            <span class="mono">Model ${r.model_id.slice(0, 6)}</span>
-                            <span class="status-badge ${r.status === 'completed' ? 'success' : (r.status === 'running' ? 'running' : 'error')}">${r.status}</span>
+                            <span class="mono">Model ${SignalML.escapeHtml(String(r.model_id || "").slice(0, 6))}</span>
+                            <span class="status-badge ${r.status === 'completed' ? 'success' : (r.status === 'running' ? 'running' : 'error')}">${SignalML.escapeHtml(r.status)}</span>
                         </div>
                     `).join("");
                 }
+            } else {
+                if (projNameEl) projNameEl.textContent = fallbackProjectName();
             }
         } catch (e) {
             console.error(e);
+            if (projNameEl) projNameEl.textContent = fallbackProjectName();
         }
     });
 </script>

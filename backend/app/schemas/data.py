@@ -1,5 +1,5 @@
 from typing import Optional, List, Dict, Any, Union
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class DatasetCreateConfig(BaseModel):
@@ -101,13 +101,11 @@ class SequenceGroupSuggestion(BaseModel):
 
 
 class DatasetUpdateConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     name: Optional[str] = None
     schema_config: Optional[Union[str, Dict[str, Any]]] = None
     metadata: Optional[Dict[str, Any]] = None
-    row_count: Optional[int] = None
-    num_rows: Optional[int] = None
-    col_count: Optional[int] = None
-    num_cols: Optional[int] = None
 
 
 class DatasetPreview(BaseModel):

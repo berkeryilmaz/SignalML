@@ -1,24 +1,36 @@
+import contextlib
 import sqlite3
 import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from app.core.config import SQLITE_DB_PATH
 
 
-def get_db_connection() -> sqlite3.Connection:
-    """Returns a SQLite connection with Row factory enabled."""
+@contextlib.contextmanager
+def get_db_connection() -> Iterator[sqlite3.Connection]:
+    """Context manager yielding a SQLite connection with Row factory, committing on normal exit and always closing."""
     conn = sqlite3.connect(str(SQLITE_DB_PATH), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 30000")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_database() -> None:
-    """Initializes the database schema if not present."""
+    """Initializes the database schema and configures WAL mode if not present."""
+    Path(SQLITE_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with get_db_connection() as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS projects (
             id TEXT PRIMARY KEY,

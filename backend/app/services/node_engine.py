@@ -161,7 +161,9 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
                 "default": "zscore"
             },
             "per_signal": {"type": "boolean", "default": True},
-            "scope": {"type": "select", "options": ["row", "column", "global"], "default": "row"}
+            "scope": {"type": "select", "options": ["row", "column", "global"], "default": "row"},
+            "min": {"type": "float", "default": 0.0},
+            "max": {"type": "float", "default": 1.0}
         }
     },
     "normalize_l1": {
@@ -670,7 +672,8 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
         "parameters": {
             "target_length": {"type": "int", "default": 512},
             "output_format": {"type": "select", "options": ["csv", "txt", "npy", "npz"], "default": "csv"},
-            "filename": {"type": "string", "default": "exported_signals"}
+            "filename": {"type": "string", "default": "exported_signals"},
+            "include_id": {"type": "boolean", "default": True}
         }
     }
 }
@@ -789,10 +792,10 @@ class NodeEngine:
             origin_outputs = origin_node.get("outputs") or cat_origin.get("outputs", [])
             target_inputs = target_node.get("inputs") or cat_target.get("inputs", [])
 
-            if link["origin_slot"] >= len(origin_outputs):
+            if link["origin_slot"] < 0 or link["origin_slot"] >= len(origin_outputs):
                 errors.append(f"Node {origin_id} output slot {link['origin_slot']} out of bounds")
                 continue
-            if link["target_slot"] >= len(target_inputs):
+            if link["target_slot"] < 0 or link["target_slot"] >= len(target_inputs):
                 errors.append(f"Node {target_id} input slot {link['target_slot']} out of bounds")
                 continue
 

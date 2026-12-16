@@ -1174,9 +1174,10 @@ class ClusteringService:
         """
         Sanitizes ground-truth labels:
         - If not include_ground_truth or gt is None: return None.
-        - Converts gt to numpy array.
-        - If 2D with shape (N, 1): squeezes to 1D.
+        - Converts gt to numpy array and squeezes (N, 1) -> (N,).
         - If not 1D or len != num_samples: return None.
+        - Sanitizes None/missing/NaN/bytes/object values so np.unique and
+          allow_pickle=False serialization never fail.
         """
         if not include_ground_truth or gt is None:
             return None
@@ -1186,7 +1187,89 @@ class ClusteringService:
                 gt_arr = gt_arr.squeeze(1)
             if gt_arr.ndim != 1 or len(gt_arr) != num_samples:
                 return None
-            return gt_arr
+
+            if np.issubdtype(gt_arr.dtype, np.integer) or np.issubdtype(gt_arr.dtype, np.bool_):
+                return gt_arr
+
+            if np.issubdtype(gt_arr.dtype, np.floating):
+                finite_mask = np.isfinite(gt_arr)
+                if finite_mask.all():
+                    return gt_arr
+                if not finite_mask.any():
+                    return None
+                cleaned = [
+                    str(float(v)) if np.isfinite(v) else "(Missing)"
+                    for v in gt_arr
+                ]
+                return np.array(cleaned, dtype=str)
+
+            if np.issubdtype(gt_arr.dtype, np.bytes_):
+                decoded = [
+                    v.decode("utf-8", errors="ignore").strip() or "(Missing)"
+                    for v in gt_arr.tolist()
+                ]
+                return np.array(decoded, dtype=str)
+
+            if np.issubdtype(gt_arr.dtype, np.str_):
+                return gt_arr
+
+            # Object or mixed dtype: sanitize None / NaN / Inf / bytes cleanly
+            raw_list = gt_arr.tolist()
+            has_missing = False
+            has_str = False
+            for v in raw_list:
+                if v is None:
+                    has_missing = True
+                elif isinstance(v, (float, np.floating)) and not np.isfinite(float(v)):
+                    has_missing = True
+                elif isinstance(v, (str, bytes, np.bytes_)):
+                    has_str = True
+                    s_v = v.decode("utf-8", errors="ignore").strip() if isinstance(v, (bytes, np.bytes_)) else v.strip()
+                    if s_v == "" or s_v.lower() in ("nan", "none", "null"):
+                        has_missing = True
+
+            if not has_missing and not has_str:
+                try:
+                    if all(isinstance(v, (bool, int, np.integer)) and not isinstance(v, bool) for v in raw_list):
+                        return np.asarray(raw_list, dtype=np.int64)
+                    num_arr = np.asarray(raw_list, dtype=np.float64)
+                    if np.isfinite(num_arr).all():
+                        return num_arr
+                except Exception:
+                    pass
+
+            cleaned_strs: List[str] = []
+            non_missing_count = 0
+            for v in raw_list:
+                if v is None:
+                    cleaned_strs.append("(Missing)")
+                elif isinstance(v, (bytes, np.bytes_)):
+                    s_v = v.decode("utf-8", errors="ignore").strip()
+                    if not s_v or s_v.lower() in ("nan", "none", "null"):
+                        cleaned_strs.append("(Missing)")
+                    else:
+                        cleaned_strs.append(s_v)
+                        non_missing_count += 1
+                elif isinstance(v, (float, np.floating)):
+                    if not np.isfinite(float(v)):
+                        cleaned_strs.append("(Missing)")
+                    else:
+                        cleaned_strs.append(str(int(v)) if float(v).is_integer() else str(float(v)))
+                        non_missing_count += 1
+                elif isinstance(v, (int, np.integer)) and not isinstance(v, bool):
+                    cleaned_strs.append(str(int(v)))
+                    non_missing_count += 1
+                else:
+                    s_v = str(v).strip()
+                    if not s_v or s_v.lower() in ("nan", "none", "null"):
+                        cleaned_strs.append("(Missing)")
+                    else:
+                        cleaned_strs.append(s_v)
+                        non_missing_count += 1
+
+            if non_missing_count == 0:
+                return None
+            return np.array(cleaned_strs, dtype=str)
         except Exception:
             return None
 
@@ -1309,6 +1392,11 @@ class ClusteringService:
                     pass
             if "reduction_metric" in params and params["reduction_metric"] is not None:
                 reduction_metric = str(params["reduction_metric"])
+            if "random_state" in params and params["random_state"] is not None:
+                try:
+                    random_state = int(params["random_state"])
+                except Exception:
+                    pass
 
         method_norm = str(reduction_method or "pca").strip().lower()
         if method_norm not in ("pca", "tsne", "umap"):
@@ -1545,280 +1633,309 @@ class ClusteringService:
                 "metric": metric
             }
         elif algo_lower == "idec":
-            # 1. Retrieve model_id if not explicitly provided
-            if not model_id:
-                with get_db_connection() as conn:
-                    p_row = conn.execute("SELECT active_model_id FROM projects WHERE id = ?", (project_id,)).fetchone()
-                    if p_row and p_row["active_model_id"]:
-                        model_id = p_row["active_model_id"]
-                    if not model_id:
-                        m_row = conn.execute("SELECT id FROM models WHERE project_id = ? ORDER BY created_at DESC LIMIT 1", (project_id,)).fetchone()
-                        if m_row:
-                            model_id = m_row["id"]
-                        else:
-                            m_row = conn.execute("SELECT id FROM models ORDER BY created_at DESC LIMIT 1").fetchone()
+            from app.services.split_utils import apply_random_seed
+            from app.services.training_service import TrainingService, acquire_tf_session, release_tf_session_if_idle
+
+            if n_clusters < 1:
+                raise ValueError(f"IDEC clustering requires n_clusters >= 1, got {n_clusters}.")
+            if num_samples < n_clusters:
+                raise ValueError(f"IDEC clustering requires at least n_clusters ({n_clusters}) samples, got {num_samples}.")
+
+            apply_random_seed(random_state)
+
+            model = None
+            idec_model = None
+            encoder = None
+            ae_model = None
+            acquire_tf_session()
+            try:
+                # 1. Retrieve model_id if not explicitly provided
+                if not model_id:
+                    with get_db_connection() as conn:
+                        p_row = conn.execute("SELECT active_model_id FROM projects WHERE id = ?", (project_id,)).fetchone()
+                        if p_row and p_row["active_model_id"]:
+                            model_id = p_row["active_model_id"]
+                        if not model_id:
+                            m_row = conn.execute("SELECT id FROM models WHERE project_id = ? ORDER BY created_at DESC LIMIT 1", (project_id,)).fetchone()
                             if m_row:
                                 model_id = m_row["id"]
+                            else:
+                                m_row = conn.execute("SELECT id FROM models ORDER BY created_at DESC LIMIT 1").fetchone()
+                                if m_row:
+                                    model_id = m_row["id"]
 
-            if not model_id:
-                raise ValueError("No model found for IDEC clustering. Please select or train a model first.")
+                if not model_id:
+                    raise ValueError("No model found for IDEC clustering. Please select or train a model first.")
 
-            with get_db_connection() as conn:
-                model_row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
-                if not model_row:
-                    raise ValueError(f"Model '{model_id}' not found in database.")
-                model_record = dict(model_row)
+                with get_db_connection() as conn:
+                    model_row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+                    if not model_row:
+                        raise ValueError(f"Model '{model_id}' not found in database.")
+                    model_record = dict(model_row)
 
-            # 2. Load model from weights or rebuild from graph_json
-            weights_path = resolve_storage_path(model_record.get("weights_path"))
-            model = None
-            if weights_path and weights_path.exists():
-                try:
-                    model = keras.models.load_model(str(weights_path), custom_objects={"ClusteringLayer": ClusteringLayer})
-                except Exception:
-                    model = None
+                # 2. Load model from weights or rebuild from graph_json
+                weights_path = resolve_storage_path(model_record.get("weights_path"))
+                if weights_path and weights_path.exists():
+                    try:
+                        model = keras.models.load_model(
+                            str(weights_path),
+                            custom_objects=TrainingService._build_custom_objects(model_record),
+                        )
+                    except Exception:
+                        model = None
 
-            if model is None:
-                graph_json_str = model_record.get("graph_json")
-                if graph_json_str:
-                    graph_json = json.loads(graph_json_str)
-                    model, _ = KerasModelBuilder.build_model(graph_json)
-                else:
-                    raise ValueError(f"Could not load model '{model_id}': weights not found and graph_json missing.")
+                if model is None:
+                    graph_json_str = model_record.get("graph_json")
+                    if graph_json_str:
+                        graph_json = json.loads(graph_json_str)
+                        model, _ = KerasModelBuilder.build_model(graph_json)
+                    else:
+                        raise ValueError(f"Could not load model '{model_id}': weights not found and graph_json missing.")
 
-            # 3. Prepare input array matching model.input_shape (including multi-channel & multi-input + subset slicing)
-            X_input = None
-            ds_id_for_idec = source_id if source_type in ("dataset", "processed") else resolved_ds_id
-            if ds_id_for_idec:
-                try:
-                    from app.services.training_service import TrainingService
-                    prep_idec = TrainingService.prepare_model_inputs(model, ds_id_for_idec, model_record=model_record)
-                    X_input = prep_idec.X
-                    # Align X_input strictly via source_row_indices (subset-safe for sub-clustering!)
-                    max_row_idx = int(np.max(source_row_indices)) if len(source_row_indices) > 0 else -1
-                    if isinstance(X_input, list):
-                        if len(X_input) > 0:
-                            if max_row_idx >= 0 and max_row_idx < len(X_input[0]):
-                                X_input = [arr[source_row_indices] for arr in X_input]
-                            elif len(X_input[0]) > num_samples:
-                                X_input = [arr[:num_samples] for arr in X_input]
-                    elif X_input is not None:
-                        if max_row_idx >= 0 and max_row_idx < len(X_input):
-                            X_input = X_input[source_row_indices]
-                        elif len(X_input) > num_samples:
-                            X_input = X_input[:num_samples]
-                except Exception:
-                    X_input = None
+                # 3. Prepare input array matching model.input_shape (including multi-channel & multi-input + subset slicing)
+                X_input = None
+                ds_id_for_idec = source_id if source_type in ("dataset", "processed") else resolved_ds_id
+                if ds_id_for_idec:
+                    try:
+                        prep_idec = TrainingService.prepare_model_inputs(model, ds_id_for_idec, model_record=model_record)
+                        X_input = prep_idec.X
+                        # Align X_input strictly via source_row_indices (subset-safe for sub-clustering!)
+                        max_row_idx = int(np.max(source_row_indices)) if len(source_row_indices) > 0 else -1
+                        if isinstance(X_input, list):
+                            if len(X_input) > 0:
+                                if max_row_idx >= 0 and max_row_idx < len(X_input[0]):
+                                    X_input = [arr[source_row_indices] for arr in X_input]
+                                elif len(X_input[0]) > num_samples:
+                                    X_input = [arr[:num_samples] for arr in X_input]
+                        elif X_input is not None:
+                            if max_row_idx >= 0 and max_row_idx < len(X_input):
+                                X_input = X_input[source_row_indices]
+                            elif len(X_input) > num_samples:
+                                X_input = X_input[:num_samples]
+                    except Exception:
+                        X_input = None
 
-            model_in_shape = model.input_shape
-            is_multi_model_input = isinstance(model_in_shape, list) and len(model_in_shape) > 1
-            if isinstance(model_in_shape, list) and not is_multi_model_input:
-                model_in_shape = model_in_shape[0]
+                model_in_shape = model.input_shape
+                is_multi_model_input = isinstance(model_in_shape, list) and len(model_in_shape) > 1
+                if isinstance(model_in_shape, list) and not is_multi_model_input:
+                    model_in_shape = model_in_shape[0]
 
-            if X_input is None:
-                X_input = np.asarray(X, dtype=np.float32)
+                if X_input is None:
+                    X_input = np.asarray(X, dtype=np.float32)
 
-            if not isinstance(X_input, list):
-                X_input = np.asarray(X_input, dtype=np.float32)
-                if len(model_in_shape) == 3:
-                    target_seq = model_in_shape[1]
-                    target_ch = model_in_shape[2]
-                    if X_input.ndim == 2:
-                        if target_seq is not None and target_ch is not None and target_ch > 1 and X_input.shape[1] == target_seq * target_ch:
-                            X_input = X_input.reshape(X_input.shape[0], target_seq, target_ch)
-                        else:
+                if not isinstance(X_input, list):
+                    X_input = np.asarray(X_input, dtype=np.float32)
+                    if len(model_in_shape) == 3:
+                        target_seq = model_in_shape[1]
+                        target_ch = model_in_shape[2]
+                        if X_input.ndim == 2:
+                            if target_seq is not None and target_ch is not None and target_ch > 1 and X_input.shape[1] == target_seq * target_ch:
+                                X_input = X_input.reshape(X_input.shape[0], target_seq, target_ch)
+                            else:
+                                if target_seq is not None:
+                                    if X_input.shape[1] < target_seq:
+                                        X_input = np.pad(X_input, ((0, 0), (0, target_seq - X_input.shape[1])), mode="constant")
+                                    elif X_input.shape[1] > target_seq:
+                                        X_input = X_input[:, :target_seq]
+                                X_input = np.expand_dims(X_input, axis=-1)
+                        elif X_input.ndim == 3:
                             if target_seq is not None:
                                 if X_input.shape[1] < target_seq:
-                                    X_input = np.pad(X_input, ((0, 0), (0, target_seq - X_input.shape[1])), mode="constant")
+                                    X_input = np.pad(X_input, ((0, 0), (0, target_seq - X_input.shape[1]), (0, 0)), mode="constant")
                                 elif X_input.shape[1] > target_seq:
-                                    X_input = X_input[:, :target_seq]
-                            X_input = np.expand_dims(X_input, axis=-1)
-                    elif X_input.ndim == 3:
-                        if target_seq is not None:
-                            if X_input.shape[1] < target_seq:
-                                X_input = np.pad(X_input, ((0, 0), (0, target_seq - X_input.shape[1]), (0, 0)), mode="constant")
-                            elif X_input.shape[1] > target_seq:
-                                X_input = X_input[:, :target_seq, :]
+                                    X_input = X_input[:, :target_seq, :]
 
-                    if target_ch is not None and X_input.ndim == 3 and X_input.shape[2] != target_ch:
-                        if X_input.shape[2] > target_ch:
-                            X_input = X_input[:, :, :target_ch]
-                        elif X_input.shape[2] == 1 and target_ch > 1:
-                            X_input = np.repeat(X_input, target_ch, axis=-1)
-                        else:
-                            X_input = np.pad(X_input, ((0, 0), (0, 0), (0, target_ch - X_input.shape[2])), mode="constant")
-                elif len(model_in_shape) == 2:
-                    target_dim = model_in_shape[1]
-                    if X_input.ndim > 2:
-                        X_input = X_input.reshape(X_input.shape[0], -1)
-                    if target_dim is not None:
-                        if X_input.shape[1] < target_dim:
-                            X_input = np.pad(X_input, ((0, 0), (0, target_dim - X_input.shape[1])), mode="constant")
-                        elif X_input.shape[1] > target_dim:
-                            X_input = X_input[:, :target_dim]
+                        if target_ch is not None and X_input.ndim == 3 and X_input.shape[2] != target_ch:
+                            if X_input.shape[2] > target_ch:
+                                X_input = X_input[:, :, :target_ch]
+                            elif X_input.shape[2] == 1 and target_ch > 1:
+                                X_input = np.repeat(X_input, target_ch, axis=-1)
+                            else:
+                                X_input = np.pad(X_input, ((0, 0), (0, 0), (0, target_ch - X_input.shape[2])), mode="constant")
+                    elif len(model_in_shape) == 2:
+                        target_dim = model_in_shape[1]
+                        if X_input.ndim > 2:
+                            X_input = X_input.reshape(X_input.shape[0], -1)
+                        if target_dim is not None:
+                            if X_input.shape[1] < target_dim:
+                                X_input = np.pad(X_input, ((0, 0), (0, target_dim - X_input.shape[1])), mode="constant")
+                            elif X_input.shape[1] > target_dim:
+                                X_input = X_input[:, :target_dim]
 
-            # 4. Locate or attach ClusteringLayer
-            clustering_layer = None
-            for layer in model.layers:
-                if isinstance(layer, ClusteringLayer) or layer.__class__.__name__ == "ClusteringLayer" or "clustering" in getattr(layer, "name", "").lower():
-                    clustering_layer = layer
-                    break
-
-            outputs = model.outputs if isinstance(model.outputs, list) else [model.output]
-
-            if clustering_layer is not None and getattr(clustering_layer, "n_clusters", None) == n_clusters:
-                bottleneck_tensor = clustering_layer.input
-                if isinstance(bottleneck_tensor, list):
-                    bottleneck_tensor = bottleneck_tensor[0]
-
-                clustering_out_idx = 0
-                for idx, out_t in enumerate(outputs):
-                    layer = None
-                    if hasattr(out_t, "_keras_history"):
-                        hist = out_t._keras_history
-                        layer = hist[0] if isinstance(hist, tuple) else getattr(hist, "operation", None)
-                    if layer is not None and (isinstance(layer, ClusteringLayer) or layer.__class__.__name__ == "ClusteringLayer" or "clustering" in getattr(layer, "name", "").lower()):
-                        clustering_out_idx = idx
+                # 4. Locate or attach ClusteringLayer
+                clustering_layer = None
+                for layer in model.layers:
+                    if isinstance(layer, ClusteringLayer) or layer.__class__.__name__ == "ClusteringLayer" or "clustering" in getattr(layer, "name", "").lower():
+                        clustering_layer = layer
                         break
 
-                if len(outputs) == 2:
-                    idec_model = model
-                    clustering_out = outputs[clustering_out_idx]
-                    recon_out = outputs[1 - clustering_out_idx]
+                outputs = model.outputs if isinstance(model.outputs, list) else [model.output]
+
+                if clustering_layer is not None and getattr(clustering_layer, "n_clusters", None) == n_clusters:
+                    bottleneck_tensor = clustering_layer.input
+                    if isinstance(bottleneck_tensor, list):
+                        bottleneck_tensor = bottleneck_tensor[0]
+
+                    clustering_out_idx = 0
+                    for idx, out_t in enumerate(outputs):
+                        layer = None
+                        if hasattr(out_t, "_keras_history"):
+                            hist = out_t._keras_history
+                            layer = hist[0] if isinstance(hist, tuple) else getattr(hist, "operation", None)
+                        if layer is not None and (isinstance(layer, ClusteringLayer) or layer.__class__.__name__ == "ClusteringLayer" or "clustering" in getattr(layer, "name", "").lower()):
+                            clustering_out_idx = idx
+                            break
+
+                    if len(outputs) == 2:
+                        idec_model = model
+                        clustering_out = outputs[clustering_out_idx]
+                        recon_out = outputs[1 - clustering_out_idx]
+                    else:
+                        clustering_out = outputs[0]
+                        recon_out = outputs[0]
+                        idec_model = model
                 else:
-                    clustering_out = outputs[0]
+                    candidate_layers = []
+                    for layer in model.layers[1:-1]:
+                        l_cls = layer.__class__.__name__.lower()
+                        if "dense" in l_cls:
+                            units = getattr(layer, "units", None)
+                            if units is not None:
+                                candidate_layers.append((units, layer))
+                            elif hasattr(layer, "output_shape") and layer.output_shape:
+                                shape = layer.output_shape
+                                if isinstance(shape, tuple) and len(shape) >= 2 and shape[-1] is not None:
+                                    candidate_layers.append((shape[-1], layer))
+
+                    if candidate_layers:
+                        candidate_layers.sort(key=lambda item: item[0])
+                        bottleneck_layer = candidate_layers[0][1]
+                    else:
+                        mid_idx = len(model.layers) // 2
+                        bottleneck_layer = model.layers[mid_idx]
+
+                    bottleneck_tensor = bottleneck_layer.output
+                    if isinstance(bottleneck_tensor, list):
+                        bottleneck_tensor = bottleneck_tensor[0]
+                    if len(bottleneck_tensor.shape) > 2:
+                        bottleneck_tensor = keras.layers.Flatten(name="latent_flatten")(bottleneck_tensor)
+
+                    clustering_layer = ClusteringLayer(n_clusters=n_clusters, name="clustering_idec")
+                    clustering_out = clustering_layer(bottleneck_tensor)
                     recon_out = outputs[0]
-                    idec_model = model
-            else:
-                candidate_layers = []
-                for layer in model.layers[1:-1]:
-                    l_cls = layer.__class__.__name__.lower()
-                    if "dense" in l_cls:
-                        units = getattr(layer, "units", None)
-                        if units is not None:
-                            candidate_layers.append((units, layer))
-                        elif hasattr(layer, "output_shape") and layer.output_shape:
-                            shape = layer.output_shape
-                            if isinstance(shape, tuple) and len(shape) >= 2 and shape[-1] is not None:
-                                candidate_layers.append((shape[-1], layer))
+                    idec_model = keras.Model(inputs=model.inputs, outputs=[clustering_out, recon_out])
+                    clustering_out_idx = 0
 
-                if candidate_layers:
-                    candidate_layers.sort(key=lambda item: item[0])
-                    bottleneck_layer = candidate_layers[0][1]
-                else:
-                    mid_idx = len(model.layers) // 2
-                    bottleneck_layer = model.layers[mid_idx]
+                # 5. Build encoder for latent representations
+                encoder = keras.Model(inputs=model.inputs, outputs=bottleneck_tensor)
 
-                bottleneck_tensor = bottleneck_layer.output
-                if isinstance(bottleneck_tensor, list):
-                    bottleneck_tensor = bottleneck_tensor[0]
-                if len(bottleneck_tensor.shape) > 2:
-                    bottleneck_tensor = keras.layers.Flatten(name="latent_flatten")(bottleneck_tensor)
+                # 6. Pre-train reconstruction branch if requested
+                base_recon_src = X_input[0] if isinstance(X_input, list) else X_input
+                target_recon = np.copy(base_recon_src)
+                recon_shape = recon_out.shape
+                if len(recon_shape) == 2 and target_recon.ndim == 3:
+                    if target_recon.shape[-1] == 1:
+                        target_recon = target_recon.squeeze(-1)
+                    else:
+                        target_recon = target_recon[:, :, 0]
+                elif len(recon_shape) == 3 and target_recon.ndim == 2:
+                    target_recon = np.expand_dims(target_recon, axis=-1)
 
-                clustering_layer = ClusteringLayer(n_clusters=n_clusters, name="clustering_idec")
-                clustering_out = clustering_layer(bottleneck_tensor)
-                recon_out = outputs[0]
-                idec_model = keras.Model(inputs=model.inputs, outputs=[clustering_out, recon_out])
-                clustering_out_idx = 0
+                if len(recon_shape) >= 2 and recon_shape[1] is not None and target_recon.shape[1] != recon_shape[1]:
+                    diff = recon_shape[1] - target_recon.shape[1]
+                    if diff > 0:
+                        pad_cfg = ((0, 0), (0, diff)) if target_recon.ndim == 2 else ((0, 0), (0, diff), (0, 0))
+                        target_recon = np.pad(target_recon, pad_cfg, mode="constant")
+                    else:
+                        target_recon = target_recon[:, :recon_shape[1]]
 
-            # 5. Build encoder for latent representations
-            encoder = keras.Model(inputs=model.inputs, outputs=bottleneck_tensor)
+                if len(recon_shape) == 3 and recon_shape[2] is not None and target_recon.ndim == 3 and target_recon.shape[2] != recon_shape[2]:
+                    r_ch = recon_shape[2]
+                    if target_recon.shape[2] > r_ch:
+                        target_recon = target_recon[:, :, :r_ch]
+                    elif target_recon.shape[2] == 1 and r_ch > 1:
+                        target_recon = np.repeat(target_recon, r_ch, axis=-1)
+                    else:
+                        target_recon = np.pad(target_recon, ((0, 0), (0, 0), (0, r_ch - target_recon.shape[2])), mode="constant")
 
-            # 6. Pre-train reconstruction branch if requested
-            base_recon_src = X_input[0] if isinstance(X_input, list) else X_input
-            target_recon = np.copy(base_recon_src)
-            recon_shape = recon_out.shape
-            if len(recon_shape) == 2 and target_recon.ndim == 3:
-                if target_recon.shape[-1] == 1:
-                    target_recon = target_recon.squeeze(-1)
-                else:
-                    target_recon = target_recon[:, :, 0]
-            elif len(recon_shape) == 3 and target_recon.ndim == 2:
-                target_recon = np.expand_dims(target_recon, axis=-1)
+                if pretrain_epochs > 0:
+                    try:
+                        ae_model = keras.Model(inputs=model.inputs, outputs=recon_out)
+                        ae_model.compile(optimizer=keras.optimizers.Adam(learning_rate=0.001), loss="mse")
+                        ae_model.fit(X_input, target_recon, batch_size=32, epochs=pretrain_epochs, verbose=0, shuffle=True)
+                    except Exception as e:
+                        warnings.warn(f"Autoencoder pre-training skipped: {e}")
 
-            if len(recon_shape) >= 2 and recon_shape[1] is not None and target_recon.shape[1] != recon_shape[1]:
-                diff = recon_shape[1] - target_recon.shape[1]
-                if diff > 0:
-                    pad_cfg = ((0, 0), (0, diff)) if target_recon.ndim == 2 else ((0, 0), (0, diff), (0, 0))
-                    target_recon = np.pad(target_recon, pad_cfg, mode="constant")
-                else:
-                    target_recon = target_recon[:, :recon_shape[1]]
+                # 7. Extract bottleneck features Z and initialize ClusteringLayer with KMeans
+                Z = encoder.predict(X_input, verbose=0)
+                if Z.ndim > 2:
+                    Z = Z.reshape(Z.shape[0], -1)
 
-            if len(recon_shape) == 3 and recon_shape[2] is not None and target_recon.ndim == 3 and target_recon.shape[2] != recon_shape[2]:
-                r_ch = recon_shape[2]
-                if target_recon.shape[2] > r_ch:
-                    target_recon = target_recon[:, :, :r_ch]
-                elif target_recon.shape[2] == 1 and r_ch > 1:
-                    target_recon = np.repeat(target_recon, r_ch, axis=-1)
-                else:
-                    target_recon = np.pad(target_recon, ((0, 0), (0, 0), (0, r_ch - target_recon.shape[2])), mode="constant")
+                if len(Z) < n_clusters:
+                    raise ValueError(
+                        f"IDEC clustering requires at least n_clusters ({n_clusters}) latent samples, got {len(Z)}."
+                    )
 
-            if pretrain_epochs > 0:
-                try:
-                    ae_model = keras.Model(inputs=model.inputs, outputs=recon_out)
-                    ae_model.compile(optimizer=keras.optimizers.Adam(learning_rate=0.001), loss="mse")
-                    ae_model.fit(X_input, target_recon, batch_size=32, epochs=pretrain_epochs, verbose=0, shuffle=True)
-                except Exception as e:
-                    warnings.warn(f"Autoencoder pre-training skipped: {e}")
-
-            # 7. Extract bottleneck features Z and initialize ClusteringLayer with KMeans
-            Z = encoder.predict(X_input, verbose=0)
-            if Z.ndim > 2:
-                Z = Z.reshape(Z.shape[0], -1)
-
-            actual_k = min(n_clusters, len(Z))
-            kmeans_init = KMeans(n_clusters=actual_k, n_init=20, random_state=random_state)
-            kmeans_init.fit(Z)
-            if actual_k == n_clusters:
+                kmeans_init = KMeans(n_clusters=n_clusters, n_init=20, random_state=random_state)
+                kmeans_init.fit(Z)
                 clustering_layer.set_weights([kmeans_init.cluster_centers_])
 
-            # 8. Iterative IDEC training loop if epochs > 0
-            def compute_target_distribution(q: np.ndarray) -> np.ndarray:
-                weight = q ** 2 / np.maximum(q.sum(axis=0), 1e-10)
-                return (weight.T / np.maximum(weight.sum(axis=1), 1e-10)).T
+                # 8. Iterative IDEC training loop if epochs > 0
+                def compute_target_distribution(q: np.ndarray) -> np.ndarray:
+                    weight = q ** 2 / np.maximum(q.sum(axis=0), 1e-10)
+                    return (weight.T / np.maximum(weight.sum(axis=1), 1e-10)).T
 
-            if epochs > 0:
-                losses = ["kld", "mse"] if clustering_out_idx == 0 else ["mse", "kld"]
-                loss_weights = [gamma, 1.0] if clustering_out_idx == 0 else [1.0, gamma]
-                idec_model.compile(
-                    optimizer=keras.optimizers.Adam(learning_rate=0.001),
-                    loss=losses,
-                    loss_weights=loss_weights
-                )
+                if epochs > 0:
+                    losses = ["kld", "mse"] if clustering_out_idx == 0 else ["mse", "kld"]
+                    loss_weights = [gamma, 1.0] if clustering_out_idx == 0 else [1.0, gamma]
+                    idec_model.compile(
+                        optimizer=keras.optimizers.Adam(learning_rate=0.001),
+                        loss=losses,
+                        loss_weights=loss_weights
+                    )
 
-                current_P = None
-                for ep in range(epochs):
-                    if ep % max(1, update_interval) == 0 or current_P is None:
-                        curr_preds = idec_model.predict(X_input, verbose=0)
-                        curr_Q = curr_preds[clustering_out_idx] if isinstance(curr_preds, list) else curr_preds
-                        current_P = compute_target_distribution(curr_Q)
+                    current_P = None
+                    for ep in range(epochs):
+                        if ep % max(1, update_interval) == 0 or current_P is None:
+                            curr_preds = idec_model.predict(X_input, verbose=0)
+                            curr_Q = curr_preds[clustering_out_idx] if isinstance(curr_preds, list) else curr_preds
+                            current_P = compute_target_distribution(curr_Q)
 
-                    y_targets = [current_P, target_recon] if clustering_out_idx == 0 else [target_recon, current_P]
-                    idec_model.fit(X_input, y_targets, batch_size=32, epochs=1, verbose=0, shuffle=True)
+                        y_targets = [current_P, target_recon] if clustering_out_idx == 0 else [target_recon, current_P]
+                        idec_model.fit(X_input, y_targets, batch_size=32, epochs=1, verbose=0, shuffle=True)
 
-            # 9. Compute final soft probabilities Q and cluster assignments
-            final_preds = idec_model.predict(X_input, verbose=0)
-            Q = final_preds[clustering_out_idx] if isinstance(final_preds, list) else final_preds
-            probabilities = np.asarray(Q, dtype=np.float64)
-            cluster_labels = np.argmax(probabilities, axis=1).astype(int)
-            confidence = np.max(probabilities, axis=1)
-            prob_safe = np.clip(probabilities, 1e-12, 1.0)
-            entropy = -np.sum(probabilities * np.log(prob_safe), axis=1)
-            uncertainty = np.clip(entropy / np.log(max(2, n_clusters)), 0.0, 1.0)
+                # 9. Compute final soft probabilities Q and cluster assignments
+                final_preds = idec_model.predict(X_input, verbose=0)
+                Q = final_preds[clustering_out_idx] if isinstance(final_preds, list) else final_preds
+                probabilities = np.asarray(Q, dtype=np.float64)
+                cluster_labels = np.argmax(probabilities, axis=1).astype(int)
+                confidence = np.max(probabilities, axis=1)
+                if n_clusters <= 1:
+                    uncertainty = np.zeros(len(probabilities), dtype=np.float64)
+                else:
+                    prob_safe = np.clip(probabilities, 1e-12, 1.0)
+                    entropy = -np.sum(prob_safe * np.log(prob_safe), axis=1)
+                    uncertainty = np.clip(entropy / np.log(n_clusters), 0.0, 1.0)
 
-            Z = encoder.predict(X_input, verbose=0)
-            if Z.ndim > 2:
-                Z = Z.reshape(Z.shape[0], -1)
-            Z = np.asarray(Z, dtype=np.float64)
+                Z = encoder.predict(X_input, verbose=0)
+                if Z.ndim > 2:
+                    Z = Z.reshape(Z.shape[0], -1)
+                Z = np.asarray(Z, dtype=np.float64)
 
-            params = {
-                "model_id": model_id,
-                "n_clusters": n_clusters,
-                "epochs": epochs,
-                "pretrain_epochs": pretrain_epochs,
-                "gamma": gamma,
-                "update_interval": update_interval
-            }
+                params = {
+                    "model_id": model_id,
+                    "n_clusters": n_clusters,
+                    "epochs": epochs,
+                    "pretrain_epochs": pretrain_epochs,
+                    "gamma": gamma,
+                    "update_interval": update_interval
+                }
+            finally:
+                model = None
+                idec_model = None
+                encoder = None
+                ae_model = None
+                release_tf_session_if_idle(decrement=True)
         else:
             raise ValueError(f"Unsupported clustering algorithm: {algorithm}")
 
@@ -4055,23 +4172,35 @@ class ClusteringService:
     @staticmethod
     def delete_clustering(clustering_id: str) -> bool:
         """
-        Deletes the clustering record from DB and its .npz file from disk.
+        Deletes the clustering record from DB and its result/pca .npz files from disk.
         """
         with get_db_connection() as conn:
             row = conn.execute("SELECT * FROM clusterings WHERE id = ?", (clustering_id,)).fetchone()
             if not row:
                 raise ValueError(f"Clustering run {clustering_id} not found")
             result_path_str = row["result_path"]
+            pca_path_str = row["pca_path"]
             conn.execute("DELETE FROM clusterings WHERE id = ?", (clustering_id,))
             conn.commit()
 
-        if result_path_str:
-            file_path = resolve_storage_path(result_path_str)
-            if file_path and file_path.exists():
-                try:
-                    file_path.unlink()
-                except Exception:
-                    pass
+        seen_paths = set()
+        for path_str in (result_path_str, pca_path_str):
+            if not path_str:
+                continue
+            file_path = resolve_storage_path(path_str)
+            if file_path and str(file_path) not in seen_paths:
+                seen_paths.add(str(file_path))
+                if file_path.exists():
+                    try:
+                        file_path.unlink()
+                    except Exception:
+                        pass
+
+        try:
+            from app.services.analysis_service import AnalysisService
+            AnalysisService.invalidate_cache(clustering_id)
+        except Exception:
+            pass
         return True
 
     @staticmethod

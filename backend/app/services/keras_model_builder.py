@@ -376,9 +376,10 @@ class KerasModelBuilder:
         class_name = str(props.get("class_name", "CustomSignalLayer") or "CustomSignalLayer").strip()
 
         if code and str(code).strip():
+            from app.core.security import safe_exec_custom_layer
             scope: Dict[str, Any] = {"keras": keras, "layers": layers, "ops": ops, "tf": tf, "np": np}
             try:
-                exec(code, scope)
+                safe_exec_custom_layer(code, scope)
             except Exception as ex:
                 raise KerasGraphError(f"Error compiling custom layer code: {str(ex)}")
 
@@ -2461,12 +2462,11 @@ def build_signal_channels(base_signal, channels=None, normalize_channels=False):
     return np.stack(ch_list, axis=-1)
 
 
-def load_and_preprocess_dataset(csv_path: str = "{dataset_filename}"):
+def load_and_preprocess_dataset(csv_path: str = "{dataset_filename}", scaler_type: str = "standard"):
     """
-    Loads raw CSV dataset, extracts and preserves 'Input ID',
-    scales numeric signal columns with StandardScaler,
-    encodes categorical attributes with OneHotEncoder,
-    and formats input tensors for neural network consumption.
+    Loads raw CSV dataset, extracts and preserves 'Input ID' and target labels,
+    splits into Train / Val / Test BEFORE fitting StandardScaler/MinMaxScaler and
+    OneHotEncoder strictly on the training split, and transforms Val/Test without leakage.
     """
     if not os.path.exists(csv_path):
         print(f"[!] Warning: File '{{csv_path}}' not found. Generating dummy dataset for demonstration.")
@@ -2508,31 +2508,69 @@ def load_and_preprocess_dataset(csv_path: str = "{dataset_filename}"):
     else:
         y_raw = None
 
-    # 1.3 Numeric Scaling & Categorical One-Hot Encoding
+    # 1.3 Split indices FIRST before fitting any scaler or encoder (prevents data leakage)
+    all_idx = np.arange(len(features_df))
+    if TEST_SPLIT > 0.0:
+        rem_idx, idx_test = train_test_split(all_idx, test_size=TEST_SPLIT, random_state=RANDOM_SEED)
+    else:
+        rem_idx, idx_test = all_idx, None
+    if VAL_SPLIT > 0.0:
+        rel_val = VAL_SPLIT / (1.0 - TEST_SPLIT) if TEST_SPLIT > 0.0 else VAL_SPLIT
+        idx_train, idx_val = train_test_split(rem_idx, test_size=rel_val, random_state=RANDOM_SEED)
+    else:
+        idx_train, idx_val = rem_idx, None
+
+    # 1.4 Numeric Scaling & Categorical One-Hot Encoding (fit STRICTLY on X_train)
     numeric_cols = features_df.select_dtypes(include=[np.number]).columns.tolist()
     categorical_cols = features_df.select_dtypes(exclude=[np.number]).columns.tolist()
 
+    scaler = MinMaxScaler() if str(scaler_type).lower() == "minmax" else StandardScaler()
+    encoder = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
+
     if numeric_cols:
-        scaler = StandardScaler()
-        X_num = scaler.fit_transform(features_df[numeric_cols].fillna(0.0))
-    else:
-        X_num = np.empty((len(features_df), 0))
-
+        scaler.fit(features_df.iloc[idx_train][numeric_cols].fillna(0.0))
     if categorical_cols:
-        encoder = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
-        X_cat = encoder.fit_transform(features_df[categorical_cols].fillna("missing"))
-        X_all = np.hstack([X_num, X_cat])
-    else:
-        X_all = X_num
+        encoder.fit(features_df.iloc[idx_train][categorical_cols].fillna("missing"))
 
-    # 1.4 Sequence Reshape: ensure shape matches 1D Convolutional input (samples, seq_len, 1)
-    if X_all.ndim == 2:
-        X_signal = np.expand_dims(X_all, axis=-1)
-    else:
-        X_signal = X_all
+    def _transform_split(sub_df):
+        if numeric_cols:
+            X_num = scaler.transform(sub_df[numeric_cols].fillna(0.0))
+        else:
+            X_num = np.empty((len(sub_df), 0))
+        if categorical_cols:
+            X_cat = encoder.transform(sub_df[categorical_cols].fillna("missing"))
+            X_combined = np.hstack([X_num, X_cat])
+        else:
+            X_combined = X_num
+        # Sequence Reshape: ensure shape matches 1D Convolutional input (samples, seq_len, 1)
+        if X_combined.ndim == 2:
+            return np.expand_dims(X_combined, axis=-1)
+        return X_combined
 
-    print(f"[*] Processed Signal Tensor Shape: {{X_signal.shape}}")
-    return input_ids, X_signal, y_raw
+    X_train = _transform_split(features_df.iloc[idx_train])
+    X_val = _transform_split(features_df.iloc[idx_val]) if idx_val is not None else None
+    X_test = _transform_split(features_df.iloc[idx_test]) if idx_test is not None else None
+    X_all = _transform_split(features_df)
+
+    y_train = y_raw[idx_train] if y_raw is not None else None
+    y_val = y_raw[idx_val] if (y_raw is not None and idx_val is not None) else None
+    y_test = y_raw[idx_test] if (y_raw is not None and idx_test is not None) else None
+
+    print(f"[*] Processed Train Tensor Shape: {{X_train.shape}}")
+    return {{
+        "input_ids": input_ids,
+        "X_all": X_all,
+        "y_all": y_raw,
+        "X_train": X_train,
+        "y_train": y_train,
+        "ids_train": input_ids[idx_train],
+        "X_val": X_val,
+        "y_val": y_val,
+        "ids_val": input_ids[idx_val] if idx_val is not None else None,
+        "X_test": X_test,
+        "y_test": y_test,
+        "ids_test": input_ids[idx_test] if idx_test is not None else None,
+    }}
 
 
 # =====================================================================
@@ -2567,8 +2605,17 @@ def main():
     print(" SignalML — Keras Functional API Model Pipeline")
     print("=" * 70)
 
-    # 1. Load Data
-    input_ids, X_data, y_labels = load_and_preprocess_dataset()
+    # 1. Load and Split Data (scalers/encoders fitted strictly on X_train)
+    data_bundle = load_and_preprocess_dataset()
+    input_ids = data_bundle["input_ids"]
+    X_data = data_bundle["X_all"]
+    X_train = data_bundle["X_train"]
+    X_val = data_bundle["X_val"]
+    X_test = data_bundle["X_test"]
+    y_labels = data_bundle["y_all"]
+    y_train_raw = data_bundle["y_train"]
+    y_val_raw = data_bundle["y_val"]
+    y_test_raw = data_bundle["y_test"]
 
     # 2. Build Model
     model = build_{model_name.replace(" ", "_")}()
@@ -2589,8 +2636,8 @@ def main():
         metrics=[["accuracy"], ["mae"]]
     )
 
-    # 4. Automated IDEC Initialization via KMeans on Bottleneck Embeddings
-    print("[*] Initializing Clustering centers via KMeans on bottleneck embeddings...")
+    # 4. Automated IDEC Initialization via KMeans STRICTLY on X_train Bottleneck Embeddings
+    print("[*] Initializing Clustering centers via KMeans on training bottleneck embeddings...")
     clustering_layer = None
     for l in model.layers:
         if isinstance(l, ClusteringLayer) or l.__class__.__name__ == "ClusteringLayer":
@@ -2599,35 +2646,26 @@ def main():
 
     if clustering_layer is not None and hasattr(clustering_layer, "input"):
         encoder = keras.Model(inputs=model.inputs, outputs=clustering_layer.input)
-        bottleneck_features = encoder.predict(X_data, verbose=0)
+        bottleneck_features = encoder.predict(X_train, verbose=0)
+        if bottleneck_features.ndim > 2:
+            bottleneck_features = bottleneck_features.reshape(len(bottleneck_features), -1)
         n_clusters = clustering_layer.n_clusters
         kmeans = KMeans(n_clusters=n_clusters, n_init=20, random_state=RANDOM_SEED)
         kmeans.fit(bottleneck_features)
         clustering_layer.set_weights([kmeans.cluster_centers_])
-        print(f"[+] Successfully initialized {{n_clusters}} cluster centers!")
+        print(f"[+] Successfully initialized {{n_clusters}} cluster centers on X_train!")
 
-    # Compute Initial Target Distribution P
-    initial_preds = model.predict(X_data, verbose=0)
-    q_initial = initial_preds[{clustering_out_idx}] if isinstance(initial_preds, list) else initial_preds
-    P_targets = target_distribution(q_initial)
+    # Compute Initial Target Distributions P separately per split (no leakage across splits)
+    preds_train = model.predict(X_train, verbose=0)
+    q_train = preds_train[{clustering_out_idx}] if isinstance(preds_train, list) else preds_train
+    P_train = target_distribution(q_train)
 
-    # Split Train / Val / (optional Test)
-    all_idx = np.arange(len(X_data))
-    if TEST_SPLIT > 0.0:
-        rem_idx, idx_test = train_test_split(all_idx, test_size=TEST_SPLIT, random_state=RANDOM_SEED)
+    if X_val is not None:
+        preds_val = model.predict(X_val, verbose=0)
+        q_val = preds_val[{clustering_out_idx}] if isinstance(preds_val, list) else preds_val
+        P_val = target_distribution(q_val)
     else:
-        rem_idx, idx_test = all_idx, None
-    if VAL_SPLIT > 0.0:
-        rel_val = VAL_SPLIT / (1.0 - TEST_SPLIT) if TEST_SPLIT > 0.0 else VAL_SPLIT
-        idx_train, idx_val = train_test_split(rem_idx, test_size=rel_val, random_state=RANDOM_SEED)
-    else:
-        idx_train, idx_val = rem_idx, None
-    X_train = X_data[idx_train]
-    X_val = X_data[idx_val] if idx_val is not None else None
-    ids_train = input_ids[idx_train]
-    ids_val = input_ids[idx_val] if idx_val is not None else None
-    P_train = P_targets[idx_train]
-    P_val = P_targets[idx_val] if idx_val is not None else None
+        P_val = None
 
     # Target sets for dual-output model
     if {clustering_out_idx} == 0:
@@ -2673,24 +2711,10 @@ def main():
         metrics={metrics_choice}
     )
 
-    # Split Train / Val / (optional Test)
-    y_target = y_labels if y_labels is not None else X_data
-    all_idx = np.arange(len(X_data))
-    if TEST_SPLIT > 0.0:
-        rem_idx, idx_test = train_test_split(all_idx, test_size=TEST_SPLIT, random_state=RANDOM_SEED)
-    else:
-        rem_idx, idx_test = all_idx, None
-    if VAL_SPLIT > 0.0:
-        rel_val = VAL_SPLIT / (1.0 - TEST_SPLIT) if TEST_SPLIT > 0.0 else VAL_SPLIT
-        idx_train, idx_val = train_test_split(rem_idx, test_size=rel_val, random_state=RANDOM_SEED)
-    else:
-        idx_train, idx_val = rem_idx, None
-
-    X_train, y_train, ids_train = X_data[idx_train], y_target[idx_train], input_ids[idx_train]
-    X_val = X_data[idx_val] if idx_val is not None else None
-    y_val = y_target[idx_val] if idx_val is not None else None
-    X_test = X_data[idx_test] if idx_test is not None else None
-    y_test = y_target[idx_test] if idx_test is not None else None
+    # Align targets per pre-split subset (fitting already done strictly on X_train)
+    y_train = y_train_raw if y_train_raw is not None else X_train
+    y_val = (y_val_raw if y_val_raw is not None else X_val) if X_val is not None else None
+    y_test = (y_test_raw if y_test_raw is not None else X_test) if X_test is not None else None
 
     print("[*] Training model...")
     model.fit(

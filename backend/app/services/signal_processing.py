@@ -106,20 +106,23 @@ def align_starts(signals: np.ndarray, threshold_ratio: float = 0.1) -> np.ndarra
     arr = ensure_2d_array(signals)
     num_samples, seq_len = arr.shape
     aligned = np.zeros_like(arr)
+    ratio = float(threshold_ratio) if np.isfinite(threshold_ratio) else 0.1
+    finite_arr = np.nan_to_num(arr, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
 
     for i in range(num_samples):
         sig = arr[i]
-        max_val = np.max(np.abs(sig))
-        if max_val == 0:
+        sig_det = finite_arr[i]
+        max_val = float(np.max(np.abs(sig_det))) if seq_len > 0 else 0.0
+        if max_val == 0.0:
             aligned[i] = sig
             continue
 
-        threshold = threshold_ratio * max_val
-        indices = np.where(np.abs(sig) >= threshold)[0]
+        threshold = ratio * max_val
+        indices = np.where(np.abs(sig_det) >= threshold)[0]
         if len(indices) == 0:
             aligned[i] = sig
         else:
-            first_idx = indices[0]
+            first_idx = int(indices[0])
             shifted = sig[first_idx:]
             aligned[i, :len(shifted)] = shifted
 
@@ -133,20 +136,23 @@ def align_ends(signals: np.ndarray, threshold_ratio: float = 0.1) -> np.ndarray:
     arr = ensure_2d_array(signals)
     num_samples, seq_len = arr.shape
     aligned = np.zeros_like(arr)
+    ratio = float(threshold_ratio) if np.isfinite(threshold_ratio) else 0.1
+    finite_arr = np.nan_to_num(arr, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
 
     for i in range(num_samples):
         sig = arr[i]
-        max_val = np.max(np.abs(sig))
-        if max_val == 0:
+        sig_det = finite_arr[i]
+        max_val = float(np.max(np.abs(sig_det))) if seq_len > 0 else 0.0
+        if max_val == 0.0:
             aligned[i] = sig
             continue
 
-        threshold = threshold_ratio * max_val
-        indices = np.where(np.abs(sig) >= threshold)[0]
+        threshold = ratio * max_val
+        indices = np.where(np.abs(sig_det) >= threshold)[0]
         if len(indices) == 0:
             aligned[i] = sig
         else:
-            last_idx = indices[-1]
+            last_idx = int(indices[-1])
             trimmed = sig[:last_idx + 1]
             aligned[i, -len(trimmed):] = trimmed
 
@@ -164,17 +170,24 @@ def peak_asymmetric_window(
     If the window extends outside signal boundaries, it is zero-padded.
     The resulting signal length is exactly left_m + right_k + 1.
     """
+    left_m = max(0, int(left_m))
+    right_k = max(0, int(right_k))
     arr = ensure_2d_array(signals)
     num_samples, seq_len = arr.shape
     window_length = left_m + right_k + 1
     result = np.zeros((num_samples, window_length), dtype=np.float32)
+    if seq_len == 0:
+        return result
+
+    finite_arr = np.nan_to_num(arr, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
 
     for i in range(num_samples):
         sig = arr[i]
+        sig_det = finite_arr[i]
         if mode == "max_abs":
-            peak_idx = int(np.argmax(np.abs(sig)))
+            peak_idx = int(np.argmax(np.abs(sig_det)))
         else:
-            peak_idx = int(np.argmax(sig))
+            peak_idx = int(np.argmax(sig_det))
 
         start_idx = peak_idx - left_m
         end_idx = peak_idx + right_k + 1
@@ -1030,26 +1043,35 @@ def scale_max(
 def handle_missing(
     signals: np.ndarray,
     strategy: str = "interpolate",
-    fill_value: float = 0.0
-) -> np.ndarray:
+    fill_value: float = 0.0,
+    return_indices: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
     """
     Handles missing values (NaN or Inf).
     Strategies: 'interpolate', 'fill_value', 'fill_mean', 'drop'.
+    When return_indices=True, returns (processed_array, kept_row_indices).
     """
     arr = ensure_2d_array(signals).copy()
+    all_indices = np.arange(arr.shape[0], dtype=int)
     # Replace infinities with NaN
     arr[~np.isfinite(arr)] = np.nan
 
     if strategy == "drop":
         valid_rows = ~np.isnan(arr).any(axis=1)
-        res = arr[valid_rows]
-        return res if len(res) > 0 else np.zeros((1, arr.shape[1]), dtype=np.float32)
+        if valid_rows.any():
+            res = arr[valid_rows]
+            kept = all_indices[valid_rows]
+        else:
+            res = np.zeros((1, arr.shape[1]), dtype=np.float32)
+            kept = np.array([], dtype=int)
+        return (res, kept) if return_indices else res
 
     if not np.isnan(arr).any():
-        return arr
+        return (arr, all_indices) if return_indices else arr
 
     if strategy == "fill_value":
-        return np.nan_to_num(arr, nan=fill_value)
+        res = np.nan_to_num(arr, nan=fill_value)
+        return (res, all_indices) if return_indices else res
 
     if strategy == "fill_mean":
         for i in range(arr.shape[0]):
@@ -1060,7 +1082,7 @@ def handle_missing(
             elif nans.any():
                 mean_val = np.nanmean(sig)
                 arr[i, nans] = mean_val
-        return arr
+        return (arr, all_indices) if return_indices else arr
 
     if strategy == "interpolate":
         # Linear interpolation per signal
@@ -1073,9 +1095,10 @@ def handle_missing(
                 x = np.arange(len(sig))
                 sig[nans] = np.interp(x[nans], x[~nans], sig[~nans])
                 arr[i] = sig
-        return arr
+        return (arr, all_indices) if return_indices else arr
 
-    return np.nan_to_num(arr, nan=fill_value)
+    res = np.nan_to_num(arr, nan=fill_value)
+    return (res, all_indices) if return_indices else res
 
 
 def _parse_bool_param(val: Any, default: bool = True) -> bool:

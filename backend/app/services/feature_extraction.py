@@ -10,7 +10,6 @@ from app.core.config import FEATURES_DIR, MODELS_DIR, DATASETS_DIR, resolve_stor
 from app.core.database import get_db_connection
 from app.core.responses import sanitize_for_json
 from app.services.data_manager import DataManager
-from app.services.training_service import TrainingService
 from datetime import datetime, timezone
 
 
@@ -62,8 +61,11 @@ class FeatureExtractor:
             raise FeatureExtractionError(f"Model weights file not found on disk: {weights_path}")
 
         try:
-            from app.services.keras_model_builder import ClusteringLayer
-            model = keras.models.load_model(str(weights_path), custom_objects={"ClusteringLayer": ClusteringLayer})
+            from app.services.training_service import TrainingService
+            model = keras.models.load_model(
+                str(weights_path),
+                custom_objects=TrainingService._build_custom_objects(dict(row)),
+            )
         except Exception as e:
             raise FeatureExtractionError(f"Failed to load Keras model: {str(e)}")
 
@@ -141,95 +143,107 @@ class FeatureExtractor:
         if not weights_path or not weights_path.exists():
             raise FeatureExtractionError(f"Model weights file not found: {weights_path}")
 
+        from app.services.training_service import TrainingService, acquire_tf_session, release_tf_session_if_idle
+
+        full_model = None
+        extractor_model = None
+        acquire_tf_session()
         try:
-            from app.services.keras_model_builder import ClusteringLayer
-            full_model = keras.models.load_model(str(weights_path), custom_objects={"ClusteringLayer": ClusteringLayer})
-        except Exception as e:
-            raise FeatureExtractionError(f"Could not load model: {str(e)}")
-
-        # Find target layer
-        try:
-            target_layer = full_model.get_layer(layer_name)
-        except ValueError:
-            valid_names = [l.name for l in full_model.layers]
-            raise FeatureExtractionError(
-                f"Layer '{layer_name}' not found. Available layers: {', '.join(valid_names)}"
-            )
-
-        # Create submodel: inputs -> target_layer.output
-        try:
-            extractor_model = keras.Model(inputs=full_model.inputs, outputs=target_layer.output)
-        except Exception as e:
-            raise FeatureExtractionError(f"Failed to create submodel for layer '{layer_name}': {str(e)}")
-
-        # Override any stale dataset_id stored in the model summary/graph so the selected dataset is used
-        model_rec = dict(model_row) if model_row else {}
-        if "summary_json" in model_rec and model_rec["summary_json"]:
             try:
-                s_data = json.loads(model_rec["summary_json"])
-                if "input_configs" in s_data and isinstance(s_data["input_configs"], list):
-                    for ic in s_data["input_configs"]:
-                        if isinstance(ic, dict):
-                            ic["dataset_id"] = dataset_id
-                    model_rec["summary_json"] = json.dumps(s_data)
-            except Exception:
-                pass
-        if "graph_json" in model_rec and model_rec["graph_json"]:
+                full_model = keras.models.load_model(
+                    str(weights_path),
+                    custom_objects=TrainingService._build_custom_objects(dict(model_row)),
+                )
+            except Exception as e:
+                raise FeatureExtractionError(f"Could not load model: {str(e)}")
+
+            # Find target layer
             try:
-                g_data = json.loads(model_rec["graph_json"])
-                if "nodes" in g_data and isinstance(g_data["nodes"], list):
-                    for n in g_data["nodes"]:
-                        if n.get("type") == "input" and "properties" in n and isinstance(n["properties"], dict):
-                            n["properties"]["dataset_id"] = dataset_id
-                    model_rec["graph_json"] = json.dumps(g_data)
-            except Exception:
-                pass
+                target_layer = full_model.get_layer(layer_name)
+            except ValueError:
+                valid_names = [l.name for l in full_model.layers]
+                raise FeatureExtractionError(
+                    f"Layer '{layer_name}' not found. Available layers: {', '.join(valid_names)}"
+                )
 
-        if hasattr(full_model, "_input_configs") and full_model._input_configs:
-            updated_cfgs = copy.deepcopy(full_model._input_configs)
-            for ic in updated_cfgs:
-                if isinstance(ic, dict):
-                    ic["dataset_id"] = dataset_id
-            full_model._input_configs = updated_cfgs
-        else:
+            # Create submodel: inputs -> target_layer.output
             try:
-                s_data = json.loads(model_rec.get("summary_json") or "{}")
-                if "input_configs" in s_data and isinstance(s_data["input_configs"], list):
-                    full_model._input_configs = s_data["input_configs"]
-            except Exception:
-                pass
+                extractor_model = keras.Model(inputs=full_model.inputs, outputs=target_layer.output)
+            except Exception as e:
+                raise FeatureExtractionError(f"Failed to create submodel for layer '{layer_name}': {str(e)}")
 
-        # Load dataset prepared for full_model (supports single, multi-channel, and multi-input)
-        data, labels, dataset_record = TrainingService.prepare_model_inputs(full_model, dataset_id, model_record=model_rec)
-        num_samples = len(data[0]) if isinstance(data, list) else (len(data) if data is not None else 0)
-        if num_samples == 0:
-            raise FeatureExtractionError(f"Target dataset '{dataset_id}' contains no samples for feature extraction.")
+            # Override any stale dataset_id stored in the model summary/graph so the selected dataset is used
+            model_rec = dict(model_row) if model_row else {}
+            if "summary_json" in model_rec and model_rec["summary_json"]:
+                try:
+                    s_data = json.loads(model_rec["summary_json"])
+                    if "input_configs" in s_data and isinstance(s_data["input_configs"], list):
+                        for ic in s_data["input_configs"]:
+                            if isinstance(ic, dict):
+                                ic["dataset_id"] = dataset_id
+                        model_rec["summary_json"] = json.dumps(s_data)
+                except Exception:
+                    pass
+            if "graph_json" in model_rec and model_rec["graph_json"]:
+                try:
+                    g_data = json.loads(model_rec["graph_json"])
+                    if "nodes" in g_data and isinstance(g_data["nodes"], list):
+                        for n in g_data["nodes"]:
+                            if n.get("type") == "input" and "properties" in n and isinstance(n["properties"], dict):
+                                n["properties"]["dataset_id"] = dataset_id
+                        model_rec["graph_json"] = json.dumps(g_data)
+                except Exception:
+                    pass
 
-        if sample_limit is not None and sample_limit > 0 and sample_limit < num_samples:
-            if isinstance(data, list):
-                data = [arr[:sample_limit] for arr in data]
+            if hasattr(full_model, "_input_configs") and full_model._input_configs:
+                updated_cfgs = copy.deepcopy(full_model._input_configs)
+                for ic in updated_cfgs:
+                    if isinstance(ic, dict):
+                        ic["dataset_id"] = dataset_id
+                full_model._input_configs = updated_cfgs
             else:
-                data = data[:sample_limit]
-            if labels is not None:
-                labels = labels[:sample_limit]
-            num_samples = min(num_samples, sample_limit)
+                try:
+                    s_data = json.loads(model_rec.get("summary_json") or "{}")
+                    if "input_configs" in s_data and isinstance(s_data["input_configs"], list):
+                        full_model._input_configs = s_data["input_configs"]
+                except Exception:
+                    pass
 
-        # Run batch prediction
-        features_list = []
-        for i in range(0, num_samples, batch_size):
-            if isinstance(data, list):
-                batch = [arr[i : i + batch_size] for arr in data]
-            else:
-                batch = data[i : i + batch_size]
-            batch_output = extractor_model.predict_on_batch(batch)
-            if hasattr(batch_output, "numpy"):
-                batch_output = batch_output.numpy()
-            features_list.append(batch_output)
+            # Load dataset prepared for full_model (supports single, multi-channel, and multi-input)
+            data, labels, dataset_record = TrainingService.prepare_model_inputs(full_model, dataset_id, model_record=model_rec)
+            num_samples = len(data[0]) if isinstance(data, list) else (len(data) if data is not None else 0)
+            if num_samples == 0:
+                raise FeatureExtractionError(f"Target dataset '{dataset_id}' contains no samples for feature extraction.")
 
-        if len(features_list) == 0:
-            raise FeatureExtractionError("No features extracted from submodel.")
+            if sample_limit is not None and sample_limit > 0 and sample_limit < num_samples:
+                if isinstance(data, list):
+                    data = [arr[:sample_limit] for arr in data]
+                else:
+                    data = data[:sample_limit]
+                if labels is not None:
+                    labels = labels[:sample_limit]
+                num_samples = min(num_samples, sample_limit)
 
-        features = np.concatenate(features_list, axis=0)
+            # Run batch prediction
+            features_list = []
+            for i in range(0, num_samples, batch_size):
+                if isinstance(data, list):
+                    batch = [arr[i : i + batch_size] for arr in data]
+                else:
+                    batch = data[i : i + batch_size]
+                batch_output = extractor_model.predict_on_batch(batch)
+                if hasattr(batch_output, "numpy"):
+                    batch_output = batch_output.numpy()
+                features_list.append(batch_output)
+
+            if len(features_list) == 0:
+                raise FeatureExtractionError("No features extracted from submodel.")
+
+            features = np.concatenate(features_list, axis=0)
+        finally:
+            full_model = None
+            extractor_model = None
+            release_tf_session_if_idle(decrement=True)
 
         # Sanitize any NaNs or Infs from intermediate layer activations
         if np.isnan(features).any() or np.isinf(features).any():
@@ -287,8 +301,9 @@ class FeatureExtractor:
 
         save_dict = {"features": features}
         if clean_labels is not None and len(clean_labels) == num_samples:
-            if isinstance(clean_labels, np.ndarray) and (np.isnan(clean_labels).any() or np.isinf(clean_labels).any()):
-                clean_labels = np.nan_to_num(clean_labels, nan=0.0, posinf=0.0, neginf=0.0)
+            if isinstance(clean_labels, np.ndarray) and np.issubdtype(clean_labels.dtype, np.number):
+                if np.isnan(clean_labels).any() or np.isinf(clean_labels).any():
+                    clean_labels = np.nan_to_num(clean_labels, nan=0.0, posinf=0.0, neginf=0.0)
             save_dict["labels"] = clean_labels
         if sample_ids is not None and len(sample_ids) == num_samples:
             save_dict["sample_ids"] = np.array(sample_ids, dtype=str)
@@ -384,8 +399,9 @@ class FeatureExtractor:
                 labels = labels.squeeze(1)
             elif labels.ndim != 1 or len(labels) != len(flat_features):
                 labels = None
-            if labels is not None and (np.isnan(labels).any() or np.isinf(labels).any()):
-                labels = np.nan_to_num(labels, nan=0.0, posinf=0.0, neginf=0.0)
+            if labels is not None and np.issubdtype(labels.dtype, np.number):
+                if np.isnan(labels).any() or np.isinf(labels).any():
+                    labels = np.nan_to_num(labels, nan=0.0, posinf=0.0, neginf=0.0)
 
         return flat_features.astype(np.float32), labels, record
 

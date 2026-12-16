@@ -3,10 +3,16 @@ __pycache__
 *.pyo
 *.pyd
 .pytest_cache
+**/.pytest_cache
 .coverage
 htmlcov
 .git
 .gitignore
+.env
+*.log
+docs/
+reports/
+host_*_screenshot.png
 storage/*
 !storage/.gitkeep
 data/*

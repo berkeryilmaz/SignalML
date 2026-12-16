@@ -20,6 +20,7 @@ _TEST_DATA.mkdir(parents=True, exist_ok=True)
 
 os.environ["SIGNALML_STORAGE_DIR"] = str(_TEST_STORAGE)
 os.environ["SIGNALML_DATA_DIR"] = str(_TEST_DATA)
+os.environ.setdefault("SIGNALML_ALLOWED_EXTRA_ROOTS", tempfile.gettempdir())
 
 import pytest
 from app.core.database import init_database, ensure_default_project

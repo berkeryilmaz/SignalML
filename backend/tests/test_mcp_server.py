@@ -91,8 +91,9 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 90
-        assert len(full_names) == 90
+        assert len(full_tools) == 91
+        assert len(full_names) == 91
+        assert "read_export_file" in full_names
         assert "split_dataset" in full_names
         assert "get_dataset_balance_preview" in full_names
         assert "balance_dataset" in full_names
@@ -143,6 +144,10 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         ):
             assert forbidden not in ro_names
         assert "get_clustering_tree" in ro_names
+        assert "read_export_file" in ro_names
+        ro_by_name = {t.name: t for t in ro_tools}
+        assert "get_idec_probabilities" in ro_by_name
+        assert ro_by_name["get_idec_probabilities"].annotations.readOnlyHint is True
 
     anyio.run(_run)
 
@@ -259,6 +264,17 @@ def test_mcp_end_to_end_pipeline():
         assert Path(ds_export["file_path"]).exists()
         assert ds_export["row_count"] == 24
 
+        read_exp = await _call_tool(
+            mcp,
+            "read_export_file",
+            {"filename": "mcp_ds_export.csv", "offset_line": 0, "max_lines": 5},
+        )
+        assert read_exp["filename"] == "mcp_ds_export.csv"
+        assert read_exp["total_lines"] == 25
+        assert read_exp["returned_lines"] == 5
+        assert read_exp["has_more"] is True
+        assert len(read_exp["lines"]) == 5
+
         # 3. Signal Processing
         ops = await _call_tool(mcp, "list_signal_pipeline_operations")
         assert len(ops["operations"]) >= 20
@@ -345,6 +361,57 @@ def test_mcp_end_to_end_pipeline():
 
         py_code = await _call_tool(mcp, "export_model_python", {"model_id": model_id})
         assert "keras.Model" in py_code["code"]
+
+        py_code_splits = await _call_tool(
+            mcp,
+            "export_model_python",
+            {"model_id": model_id, "val_split": 0.15, "test_split": 0.1, "seed": 123},
+        )
+        assert "VAL_SPLIT = 0.15" in py_code_splits["code"]
+        assert "TEST_SPLIT = 0.1" in py_code_splits["code"]
+        assert "RANDOM_SEED = 123" in py_code_splits["code"]
+
+        idec_graph = {
+            "nodes": [
+                {"id": "1", "type": "input", "properties": {"shape": "16, 1"}},
+                {"id": "2", "type": "flatten", "properties": {}},
+                {"id": "3", "type": "dense", "properties": {"units": 4, "activation": "relu"}},
+                {"id": "4", "type": "clustering", "properties": {"n_clusters": 2}},
+                {"id": "5", "type": "output", "properties": {"activation": "linear"}},
+                {"id": "6", "type": "dense", "properties": {"units": 16, "activation": "linear"}},
+                {"id": "7", "type": "reshape", "properties": {"target_shape": "16, 1"}},
+                {"id": "8", "type": "output", "properties": {"activation": "linear"}},
+            ],
+            "links": [
+                ["l1", "1", 0, "2", 0],
+                ["l2", "2", 0, "3", 0],
+                ["l3", "3", 0, "4", 0],
+                ["l4", "4", 0, "5", 0],
+                ["l5", "3", 0, "6", 0],
+                ["l6", "6", 0, "7", 0],
+                ["l7", "7", 0, "8", 0],
+            ],
+        }
+        idec_built = await _call_tool(
+            mcp,
+            "build_model",
+            {"project_id": proj_id, "name": "MCP IDEC", "graph": idec_graph, "task_type": "idec_clustering"},
+        )
+        idec_model_id = idec_built["model_id"]
+        idec_probs = await _call_tool(
+            mcp,
+            "get_idec_probabilities",
+            {"model_id": idec_model_id, "dataset_id": ds_id},
+        )
+        assert idec_probs["cluster_waveforms_omitted"] is True
+        assert len(idec_probs["cluster_stats"]) == 2
+        for cstat in idec_probs["cluster_stats"]:
+            assert cstat["waveforms"] == []
+            assert "mean_waveform" in cstat
+            assert "stats" in cstat
+            if cstat["count"] > 0:
+                assert len(cstat["mean_waveform"]) == 16
+        await _call_tool(mcp, "delete_model", {"model_id": idec_model_id})
 
         model_info = await _call_tool(mcp, "get_model_export_info", {"model_id": model_id})
         assert model_info["exists_on_disk"] is True
@@ -717,6 +784,8 @@ def test_mcp_end_to_end_pipeline():
         with pytest.raises(Exception):
             await _call_tool(mcp, "analyze_raw_file", {"file_path": "../../etc/passwd"})
         with pytest.raises(Exception):
+            await _call_tool(mcp, "read_export_file", {"filename": "../../etc/passwd"})
+        with pytest.raises(Exception):
             await _call_tool(mcp, "get_project", {"project_id": "nonexistent-proj-id"})
 
     anyio.run(_run)
@@ -817,7 +886,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 90
+                assert len(tools_res.tools) == 91
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True
