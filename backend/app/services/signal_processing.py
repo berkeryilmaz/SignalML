@@ -1,4 +1,5 @@
 import io
+import re
 from typing import List, Dict, Any, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
@@ -1480,126 +1481,287 @@ def compute_regional_labels(
     return np.expand_dims(mask_float, axis=-1)
 
 
+def _canonical_channel_op(ch: str) -> str:
+    """Normalizes a channel or derived-operation token to its canonical identifier."""
+    c = str(ch).strip().lower().replace("-", "_")
+    if c in ("raw", "original", "sig", "signal", "x"):
+        return "raw"
+    if c in ("raw_all", "all_raw"):
+        return "raw_all"
+    if c in ("derivative_1", "d1", "dx_dt", "first_derivative", "diff1", "deriv1"):
+        return "derivative_1"
+    if c in ("derivative_2", "d2", "d2x_dt2", "second_derivative", "diff2", "deriv2"):
+        return "derivative_2"
+    if c in ("region_mask", "regional_labels", "region_labels", "mask", "segmentation", "regions"):
+        return "region_mask"
+    if c in ("envelope_rms", "rms", "envelope"):
+        return "envelope_rms"
+    if c in ("rolling_mean", "smooth", "moving_average", "mean"):
+        return "rolling_mean"
+    if c in ("rolling_std", "rolling_sigma", "moving_std", "std"):
+        return "rolling_std"
+    if c in ("fft_magnitude", "fft", "spectrum", "rfft"):
+        return "fft_magnitude"
+    return c
+
+
+def resolve_channel_count(channels: Optional[List[str]], raw_channels: int = 1) -> int:
+    """
+    Computes the expanded channel count produced by a list of channel specifications.
+    Counts 'raw_all' (and 'raw_all:<op>') as max(1, raw_channels), and every other spec as 1.
+    """
+    if not channels:
+        return 1
+    raw_c = max(1, int(raw_channels or 1))
+    total = 0
+    for item in channels:
+        tok = str(item).strip()
+        if not tok:
+            continue
+        base = tok.split(":", 1)[0]
+        if _canonical_channel_op(base) == "raw_all":
+            total += raw_c
+        else:
+            total += 1
+    return max(1, total)
+
+
 def build_signal_channels(
     base_signal: np.ndarray,
     channels: Optional[List[str]] = None,
     normalize_channels: bool = False,
     region_threshold: float = 2.0,
-    existing_region_labels: Optional[np.ndarray] = None
+    existing_region_labels: Optional[np.ndarray] = None,
+    channel_names: Optional[List[str]] = None,
 ) -> np.ndarray:
     """
-    Constructs multi-channel 1D signal array from a base 1D/3D signal.
+    Constructs multi-channel 1D signal array from a base 1D/2D/3D signal.
 
     Parameters:
         base_signal: shape (N, seq_len) or (N, seq_len, C).
         channels: list of requested channel IDs. Supported:
-            - 'raw': Raw primary 1D signal x(t)
-            - 'raw_all': All channels from base_signal
+            - 'raw': Raw primary 1D signal x(t) (channel 0 when 3D)
+            - 'raw_all': All channels from base_signal (0..C-1)
+            - 'group:<name>': Named channel lookup in channel_names (case-insensitive fallback)
+            - 'ch:<idx>' / 'channel:<idx>' / 'channel_<idx>': 0-based channel index with bounds check
             - 'derivative_1' ('d1', 'dx_dt', 'first_derivative'): 1st derivative along axis 1 (np.gradient)
             - 'derivative_2' ('d2', 'd2x_dt2', 'second_derivative'): 2nd derivative along axis 1 (np.gradient twice)
             - 'region_mask' ('regional_labels', 'region_labels'): Binary event mask (N, seq_len)
             - 'envelope_rms' ('rms'): Moving RMS envelope along axis 1
             - 'rolling_mean' ('smooth'): Moving average along axis 1
+            - 'rolling_std' ('rolling_sigma'): Moving standard deviation along axis 1
             - 'fft_magnitude' ('fft'): Real FFT magnitude profile interpolated to seq_len
-        normalize_channels: If True, z-score normalize derived channels (except binary region_mask).
+            - Per-channel derivation '<base_spec>:<derived_op>', e.g. 'group:a:derivative_1',
+              'ch:1:derivative_2', or 'raw_all:derivative_1'
+        normalize_channels: If True, z-score normalize every channel except binary region_mask.
         region_threshold: Sigma threshold for automatic regional event mask.
         existing_region_labels: Optional pre-computed regional labels (N, seq_len) or (N, seq_len, 1).
+        channel_names: Optional list of dataset channel/group names corresponding to axis 2.
 
     Returns:
-        float32 numpy array of shape (N, seq_len, len(channels)).
+        float32 numpy array of shape (N, seq_len, expanded_channel_count).
     """
     arr = np.asarray(base_signal, dtype=np.float32)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
     if arr.ndim == 1:
         arr = arr.reshape(1, -1)
     if arr.ndim == 2:
         sig = arr
         N, seq_len = sig.shape
+        num_raw_ch = 1
     elif arr.ndim == 3:
-        N, seq_len, C = arr.shape
+        N, seq_len, num_raw_ch = arr.shape
         sig = arr[:, :, 0]
     else:
-        sig = arr.reshape(arr.shape[0], -1)
+        arr = arr.reshape(arr.shape[0], -1)
+        sig = arr
         N, seq_len = sig.shape
-
-    sig = np.nan_to_num(sig, nan=0.0, posinf=0.0, neginf=0.0)
+        num_raw_ch = 1
 
     if not channels:
         channels = ["raw"]
 
-    def _canonical_ch(ch: str) -> str:
-        c = str(ch).strip().lower().replace("-", "_")
-        if c in ("raw", "original", "sig", "signal", "x"):
-            return "raw"
-        if c in ("raw_all", "all_raw"):
-            return "raw_all"
-        if c in ("derivative_1", "d1", "dx_dt", "first_derivative", "diff1", "deriv1"):
-            return "derivative_1"
-        if c in ("derivative_2", "d2", "d2x_dt2", "second_derivative", "diff2", "deriv2"):
-            return "derivative_2"
-        if c in ("region_mask", "regional_labels", "region_labels", "mask", "segmentation", "regions"):
-            return "region_mask"
-        if c in ("envelope_rms", "rms", "envelope"):
-            return "envelope_rms"
-        if c in ("rolling_mean", "smooth", "moving_average", "mean"):
-            return "rolling_mean"
-        if c in ("fft_magnitude", "fft", "spectrum", "rfft"):
-            return "fft_magnitude"
-        return c
+    known_ops = {
+        "raw",
+        "derivative_1",
+        "derivative_2",
+        "region_mask",
+        "envelope_rms",
+        "rolling_mean",
+        "rolling_std",
+        "fft_magnitude",
+    }
 
     channel_arrays: List[np.ndarray] = []
-    w = max(3, seq_len // 32)
+    w = max(3, seq_len // 32) if seq_len > 0 else 1
 
-    for raw_key in channels:
-        key = _canonical_ch(raw_key)
+    def _get_raw_channel(idx: int) -> np.ndarray:
+        if idx < 0 or idx >= num_raw_ch:
+            raise ValueError(
+                f"Channel index {idx} out of bounds for signal with {num_raw_ch} channel(s)."
+            )
+        if arr.ndim == 3:
+            return arr[:, :, idx].copy()
+        return sig.copy()
 
-        if key == "raw":
-            ch_data = sig.copy()
-        elif key == "raw_all":
-            if arr.ndim == 3:
-                for c in range(arr.shape[2]):
-                    channel_arrays.append(arr[:, :, c].copy())
-                continue
-            else:
-                ch_data = sig.copy()
-        elif key == "derivative_1":
-            ch_data = np.gradient(sig, axis=1).astype(np.float32)
-        elif key == "derivative_2":
-            ch_data = np.gradient(np.gradient(sig, axis=1), axis=1).astype(np.float32)
-        elif key == "region_mask":
-            ch_data = compute_regional_labels(
-                base_signal=sig,
+    def _resolve_group_index(group_name: str) -> int:
+        if not channel_names:
+            raise ValueError(
+                f"Channel group '{group_name}' cannot be resolved because dataset has no channel_names."
+            )
+        if group_name in channel_names:
+            idx = channel_names.index(group_name)
+        else:
+            lower_map = {str(n).strip().lower(): i for i, n in enumerate(channel_names)}
+            g_low = group_name.strip().lower()
+            if g_low not in lower_map:
+                raise ValueError(
+                    f"Unknown channel group '{group_name}'. Available groups: {list(channel_names)}"
+                )
+            idx = lower_map[g_low]
+        if idx < 0 or idx >= num_raw_ch:
+            raise ValueError(
+                f"Channel group '{group_name}' resolves to index {idx}, out of bounds for {num_raw_ch} channel(s)."
+            )
+        return idx
+
+    def _derive_op(base_2d: np.ndarray, op_key: str, use_existing_reg: bool = False) -> np.ndarray:
+        if op_key == "raw":
+            return base_2d.copy()
+        if op_key == "derivative_1":
+            if seq_len < 2:
+                return np.zeros_like(base_2d, dtype=np.float32)
+            return np.gradient(base_2d, axis=1).astype(np.float32)
+        if op_key == "derivative_2":
+            if seq_len < 2:
+                return np.zeros_like(base_2d, dtype=np.float32)
+            return np.gradient(np.gradient(base_2d, axis=1), axis=1).astype(np.float32)
+        if op_key == "region_mask":
+            return compute_regional_labels(
+                base_signal=base_2d,
                 threshold_sigma=region_threshold,
-                existing_region_labels=existing_region_labels
+                existing_region_labels=existing_region_labels if use_existing_reg else None,
             )[:, :, 0]
-        elif key == "envelope_rms":
-            sig_sq = sig ** 2
+        if op_key == "envelope_rms":
+            if seq_len == 0:
+                return np.zeros_like(base_2d, dtype=np.float32)
+            sig_sq = base_2d ** 2
             mean_sq = uniform_filter1d(sig_sq, size=w, axis=1, mode="reflect")
-            ch_data = np.sqrt(np.maximum(0.0, mean_sq)).astype(np.float32)
-        elif key == "rolling_mean":
-            ch_data = uniform_filter1d(sig, size=w, axis=1, mode="reflect").astype(np.float32)
-        elif key == "fft_magnitude":
-            rfft = np.abs(np.fft.rfft(sig, axis=1))
+            return np.sqrt(np.maximum(0.0, mean_sq)).astype(np.float32)
+        if op_key == "rolling_mean":
+            if seq_len == 0:
+                return np.zeros_like(base_2d, dtype=np.float32)
+            return uniform_filter1d(base_2d, size=w, axis=1, mode="reflect").astype(np.float32)
+        if op_key == "rolling_std":
+            if seq_len == 0:
+                return np.zeros_like(base_2d, dtype=np.float32)
+            mu = uniform_filter1d(base_2d, size=w, axis=1, mode="reflect")
+            mu2 = uniform_filter1d(base_2d ** 2, size=w, axis=1, mode="reflect")
+            return np.sqrt(np.maximum(0.0, mu2 - mu ** 2)).astype(np.float32)
+        if op_key == "fft_magnitude":
+            if seq_len == 0:
+                return np.zeros_like(base_2d, dtype=np.float32)
+            rfft = np.abs(np.fft.rfft(base_2d, axis=1))
             rfft_len = rfft.shape[1]
             if rfft_len == seq_len:
-                ch_data = rfft.astype(np.float32)
-            else:
-                x_in = np.linspace(0.0, 1.0, rfft_len, endpoint=True)
-                x_out = np.linspace(0.0, 1.0, seq_len, endpoint=True)
-                ch_data = np.empty((N, seq_len), dtype=np.float32)
-                for i in range(N):
-                    ch_data[i] = np.interp(x_out, x_in, rfft[i])
-        else:
-            ch_data = sig.copy()
+                return rfft.astype(np.float32)
+            x_in = np.linspace(0.0, 1.0, rfft_len, endpoint=True)
+            x_out = np.linspace(0.0, 1.0, seq_len, endpoint=True)
+            out_fft = np.empty((N, seq_len), dtype=np.float32)
+            for i in range(N):
+                out_fft[i] = np.interp(x_out, x_in, rfft[i])
+            return out_fft
+        raise ValueError(f"Unknown derived channel operation: '{op_key}'")
 
-        ch_data = np.nan_to_num(ch_data, nan=0.0, posinf=0.0, neginf=0.0)
-
-        if normalize_channels and key != "region_mask":
+    def _finalize_channel(ch_data: np.ndarray, op_key: str) -> np.ndarray:
+        ch_data = np.nan_to_num(ch_data, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        if normalize_channels and op_key != "region_mask":
             m = np.mean(ch_data, axis=1, keepdims=True)
             s = np.std(ch_data, axis=1, keepdims=True)
             s = np.where(s < 1e-8, 1.0, s)
             ch_data = (ch_data - m) / s
+            ch_data = np.nan_to_num(ch_data, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        return ch_data
 
-        channel_arrays.append(ch_data)
+    for raw_key in channels:
+        tok = str(raw_key).strip()
+        if not tok:
+            continue
+        tok_low = tok.lower()
+
+        # 1. Named group channel: group:<name> or group:<name>:<derived_op>
+        if tok_low.startswith("group:"):
+            rest = tok[6:]
+            if ":" in rest:
+                group_name, op_part = rest.split(":", 1)
+                op_key = _canonical_channel_op(op_part)
+            else:
+                group_name, op_key = rest, "raw"
+            idx = _resolve_group_index(group_name.strip())
+            base_2d = _get_raw_channel(idx)
+            ch_data = _derive_op(base_2d, op_key, use_existing_reg=(idx == 0))
+            channel_arrays.append(_finalize_channel(ch_data, op_key))
+            continue
+
+        # 2. Indexed channel: ch:<idx>[:<op>] or channel:<idx>[:<op>]
+        if tok_low.startswith("ch:") or tok_low.startswith("channel:"):
+            prefix_len = 3 if tok_low.startswith("ch:") else 8
+            rest = tok[prefix_len:]
+            if ":" in rest:
+                idx_part, op_part = rest.split(":", 1)
+                op_key = _canonical_channel_op(op_part)
+            else:
+                idx_part, op_key = rest, "raw"
+            try:
+                idx = int(idx_part.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid channel index in '{tok}'") from exc
+            base_2d = _get_raw_channel(idx)
+            ch_data = _derive_op(base_2d, op_key, use_existing_reg=(idx == 0))
+            channel_arrays.append(_finalize_channel(ch_data, op_key))
+            continue
+
+        # 3. Underscore indexed channel: channel_<idx>[:<op>]
+        m_ch = re.match(r"^channel_(-?\d+)(?::(.+))?$", tok_low)
+        if m_ch:
+            idx = int(m_ch.group(1))
+            op_key = _canonical_channel_op(m_ch.group(2)) if m_ch.group(2) else "raw"
+            base_2d = _get_raw_channel(idx)
+            ch_data = _derive_op(base_2d, op_key, use_existing_reg=(idx == 0))
+            channel_arrays.append(_finalize_channel(ch_data, op_key))
+            continue
+
+        # 4. Colon-derived spec on raw_all or raw: e.g. raw_all:derivative_1
+        if ":" in tok:
+            base_part, op_part = tok.split(":", 1)
+            base_key = _canonical_channel_op(base_part)
+            op_key = _canonical_channel_op(op_part)
+            if base_key == "raw_all":
+                for c in range(num_raw_ch):
+                    base_2d = _get_raw_channel(c)
+                    ch_data = _derive_op(base_2d, op_key, use_existing_reg=(c == 0))
+                    channel_arrays.append(_finalize_channel(ch_data, op_key))
+                continue
+            if base_key == "raw":
+                ch_data = _derive_op(sig, op_key, use_existing_reg=True)
+                channel_arrays.append(_finalize_channel(ch_data, op_key))
+                continue
+            raise ValueError(f"Unsupported channel specification: '{tok}'")
+
+        # 5. Plain token: raw_all, raw, or derived operation on channel 0
+        key = _canonical_channel_op(tok)
+        if key == "raw_all":
+            for c in range(num_raw_ch):
+                base_2d = _get_raw_channel(c)
+                channel_arrays.append(_finalize_channel(base_2d, "raw"))
+        elif key in known_ops:
+            ch_data = _derive_op(sig, key, use_existing_reg=True)
+            channel_arrays.append(_finalize_channel(ch_data, key))
+        else:
+            channel_arrays.append(_finalize_channel(sig.copy(), "raw"))
+
+    if not channel_arrays:
+        channel_arrays.append(_finalize_channel(sig.copy(), "raw"))
 
     stacked = np.stack(channel_arrays, axis=-1).astype(np.float32)
     return np.nan_to_num(stacked, nan=0.0, posinf=0.0, neginf=0.0)

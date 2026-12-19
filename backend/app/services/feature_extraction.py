@@ -189,7 +189,7 @@ class FeatureExtractor:
                     g_data = json.loads(model_rec["graph_json"])
                     if "nodes" in g_data and isinstance(g_data["nodes"], list):
                         for n in g_data["nodes"]:
-                            if n.get("type") == "input" and "properties" in n and isinstance(n["properties"], dict):
+                            if n.get("type") in ("input", "keras/input") and "properties" in n and isinstance(n["properties"], dict):
                                 n["properties"]["dataset_id"] = dataset_id
                         model_rec["graph_json"] = json.dumps(g_data)
                 except Exception:

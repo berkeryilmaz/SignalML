@@ -106,6 +106,10 @@ def register_model_tools(mcp: FastMCP) -> None:
         For multi-input layers (e.g. keras/concatenate, keras/add, keras/multihead_attention), connect
         each branch to distinct target slots (0, 1, ...). Shorthand inputs (unprefixed layer types,
         string IDs, `edges`/`connections` dict links, omitted `pos`/`inputs`/`outputs`) are also accepted.
+        Multi-channel Input node `properties.channels` supports `"raw"`, `"raw_all"` (expands to all
+        dataset channels), `"group:<name>"`, `"ch:<idx>"` / `"channel:<idx>"` / `"channel_<idx>"`,
+        derived ops (`derivative_1`, `derivative_2`, `region_mask`, `envelope_rms`, `rolling_mean`,
+        `rolling_std`, `fft_magnitude`), and per-channel derivations (`"<base>:<op>"`, e.g. `"raw_all:derivative_1"`).
         """
         return await run_sync(api_models.validate_keras_graph, {"graph": graph})
 
@@ -125,6 +129,8 @@ def register_model_tools(mcp: FastMCP) -> None:
         integer node/link IDs, `keras/<layer>` types, wired node `inputs[].link` and `outputs[].links`,
         `last_node_id`/`last_link_id`, and topological DAG `pos` coordinates when omitted) so all layers
         render cleanly connected in NNBuilder without manual rewiring.
+        Input node `properties.channels` accepts `"raw"`, `"raw_all"`, `"group:<name>"`, `"ch:<idx>"`,
+        derived feature channels, and `"<base>:<op>"` per-channel derivations (e.g. `"group:a:derivative_1"`).
         """
         payload = {
             "project_id": project_id,
@@ -157,7 +163,8 @@ def register_model_tools(mcp: FastMCP) -> None:
         """
         Updates an existing model's graph architecture/configuration and rebuilds weights.
         Automatically normalizes the saved graph into canonical NNBuilder LiteGraph JSON with wired
-        input/output slot links and valid layout coordinates.
+        input/output slot links and valid layout coordinates. Input node `properties.channels` supports
+        `"raw"`, `"raw_all"`, `"group:<name>"`, `"ch:<idx>"`, derived ops, and `"<base>:<op>"`.
         """
 
         def _do_update() -> Dict[str, Any]:

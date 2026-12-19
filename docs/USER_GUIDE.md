@@ -113,6 +113,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
   - `signal_jitter`: Synthesizes minority waveforms by adding controlled Gaussian noise (`noise_std`) + mild amplitude scaling.
   - `smote`: Pure NumPy/scikit-learn k-NN linear interpolation within each minority group (`k_neighbors`).
 - **Tip:** Always split into Train/Val/Test **before** balancing so synthetic rows never leak into validation or test sets.
+- **Multi-Channel 3D Datasets (`.npy` / `.npz`):** You can register 3D tensors shaped `(N, L, C)` directly (with or without `schema_config`). SignalML stores both `X_seq` `(N, L, C)` and a backward-compatible channel-0 slice `data` `(N, L)`, sets `seq_length = L`, `seq_channels = C`, and assigns default channel names `["ch_0", ..., "ch_{C-1}"]` if none are specified. For `.npz` files, `X_seq` is detected first ahead of `data`, `x`, and `signals`.
 
 ### Screenshots
 
@@ -201,6 +202,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 
 ### Key Parameters & Tips
 - **Autoencoders & IDEC:** NN Builder also supports 1D Convolutional/LSTM Autoencoders and the IDEC `ClusteringLayer` for unsupervised joint reconstruction + clustering training.
+- **Multi-Channel Input Configuration:** Select a dataset context (or bind a dataset directly on the `Input` node) to expose **Dataset Channels** (`raw_all` for all `C` channels, plus individual `group:<name>` / `ch:<i>` entries) alongside **Derived Feature Channels** (`derivative_1`, `derivative_2`, `region_mask`, `envelope_rms`, `rolling_mean`, `rolling_std`, `fft_magnitude`). Per-channel derivations such as `group:a:derivative_1`, `ch:1:derivative_2`, and `raw_all:derivative_1` are supported across training, evaluation, feature extraction, workflows, and exported Python code. In the Architecture Wizard, choosing a multi-channel dataset automatically adds and selects `raw_all` and scales reconstruction output dimensions across all 1D templates (`conv_ae`, `dense_ae`, `cnn_classifier`, `bilstm`, `transformer_1d`, `idec_cnn`, `idec_dense`, `hybrid_cnn_tabular`, `lstm_ae`, `unet_1d`).
 - **Bottleneck Naming:** Give your latent `Dense` layer an explicit, readable name (like `latent_embed` or `Latent_Embed_16`) so it is immediately recognizable during **Feature Extraction**.
 
 ### Screenshots
@@ -231,7 +233,8 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 ### Key Parameters & Tips
 - **Reproducibility:** Set an explicit `seed` (e.g., `42`) and enable `stratify` for imbalanced datasets.
 - **Transfer Learning / Fine-Tuning:** Use **Resume Training** from checkpoints or freeze specific layers before fine-tuning on a new domain.
-- **IDEC Mode:** When training an autoencoder with a `ClusteringLayer`, toggle **IDEC Mode** to configure `n_clusters`, `pretrain_epochs`, KL-divergence weight `gamma`, and target distribution `update_interval`.
+- **IDEC Mode:** When training an autoencoder with a `ClusteringLayer`, toggle **IDEC Mode** to configure `n_clusters`, `pretrain_epochs`, KL-divergence weight `gamma`, and target distribution `update_interval`. Multi-channel `(N, L, C)` reconstruction targets are aligned automatically.
+- **Input Compatibility Strip:** Below the **Training dataset** selector, SignalML compares the selected model's expected `(seq_len, channels, channel_list)` against the dataset's `(seq_len, raw_channels, channel_names)` and warns if a multi-channel dataset is paired with a 1-channel model or if expanded channel counts conflict.
 
 ### Screenshots
 

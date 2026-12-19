@@ -676,6 +676,48 @@ class TrainingService:
         input_tensors = []
         sample_counts = []
 
+        def _extract_channel_names(entry_rec: Dict[str, Any]) -> Optional[List[str]]:
+            meta = (entry_rec or {}).get("metadata") or {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except Exception:
+                    meta = {}
+            if not isinstance(meta, dict):
+                return None
+            pstate = meta.get("pipeline_state") or {}
+            if isinstance(pstate, str):
+                try:
+                    pstate = json.loads(pstate)
+                except Exception:
+                    pstate = {}
+            if isinstance(pstate, dict) and pstate.get("sequence_group_names"):
+                return [str(n) for n in pstate["sequence_group_names"]]
+            if meta.get("sequence_group_names"):
+                return [str(n) for n in meta["sequence_group_names"]]
+            seq_grps = (pstate.get("sequence_groups") if isinstance(pstate, dict) else None) or meta.get("sequence_groups")
+            if isinstance(seq_grps, dict):
+                return [str(k) for k in seq_grps.keys()]
+            if isinstance(seq_grps, list) and seq_grps:
+                names = []
+                for sg in seq_grps:
+                    if isinstance(sg, dict) and (sg.get("channel_name") or sg.get("name")):
+                        names.append(str(sg.get("channel_name") or sg.get("name")))
+                if names:
+                    return names
+            return None
+
+        def _parse_channel_list(raw_val: Any) -> List[str]:
+            if raw_val is None:
+                return ["raw"]
+            if isinstance(raw_val, str):
+                parsed = [c.strip() for c in raw_val.split(",") if c.strip()]
+                return parsed or ["raw"]
+            if isinstance(raw_val, (list, tuple)):
+                parsed = [str(c).strip() for c in raw_val if str(c).strip()]
+                return parsed or ["raw"]
+            return ["raw"]
+
         for idx, in_shape in enumerate(shapes_to_process):
             cfg = input_configs[idx] if input_configs and idx < len(input_configs) else {}
             node_ds_id = str(cfg.get("dataset_id", "")).strip()
@@ -686,10 +728,11 @@ class TrainingService:
             X_tabular = entry["X_tabular"]
 
             input_source = cfg.get("input_source", "auto")
-            channels = cfg.get("channels", ["raw"])
-            normalize_channels = cfg.get("normalize_channels", False)
+            channels = _parse_channel_list(cfg.get("channels", ["raw"]))
+            normalize_channels = bool(cfg.get("normalize_channels", False))
             region_threshold = float(cfg.get("region_threshold", 2.0))
             selected_cols = cfg.get("selected_columns", [])
+            channel_names = _extract_channel_names(entry["record"])
 
             rank = len(in_shape)
             if rank == 3:
@@ -701,20 +744,41 @@ class TrainingService:
                 base_ndim = getattr(base, "ndim", 0)
                 base_channels = base.shape[2] if base_ndim == 3 else 1
 
-                if base_ndim == 3 and base_channels > 1 and (channels == ["raw"] or channels == ["raw_all"]) and (expected_ch == base_channels or expected_ch is None):
-                    arr = np.array(base, dtype=np.float32)
-                elif channels and (len(channels) > 1 or (channels[0] not in ("raw", "raw_all")) or input_source == "region_mask"):
+                if input_source == "region_mask":
+                    effective_channels = ["region_mask"]
+                elif base_ndim == 3 and base_channels > 1 and channels == ["raw"] and expected_ch == base_channels:
+                    effective_channels = ["raw_all"]
+                else:
+                    effective_channels = channels
+
+                needs_builder = (
+                    input_source == "region_mask"
+                    or normalize_channels
+                    or len(effective_channels) > 1
+                    or any(
+                        (
+                            c.lower().replace("-", "_") != "raw"
+                            or ":" in c
+                        )
+                        for c in effective_channels
+                    )
+                )
+
+                if needs_builder:
                     from app.services.signal_processing import build_signal_channels
                     arr = build_signal_channels(
                         base_signal=base,
-                        channels=channels if input_source != "region_mask" else ["region_mask"],
+                        channels=effective_channels,
                         normalize_channels=normalize_channels,
                         region_threshold=region_threshold,
-                        existing_region_labels=entry["region_labels"]
+                        existing_region_labels=entry["region_labels"],
+                        channel_names=channel_names,
                     )
                 else:
                     arr = np.array(base, dtype=np.float32)
-                    if arr.ndim == 2:
+                    if arr.ndim == 3 and arr.shape[2] > 1 and effective_channels == ["raw"]:
+                        arr = arr[:, :, :1]
+                    elif arr.ndim == 2:
                         arr = np.expand_dims(arr, axis=-1)
                     elif arr.ndim == 1:
                         arr = arr.reshape(-1, 1, 1)
@@ -728,10 +792,14 @@ class TrainingService:
 
                 expected_ch = in_shape[2]
                 if expected_ch is not None and arr.shape[2] != expected_ch:
-                    if arr.shape[2] > expected_ch:
-                        arr = arr[:, :, :expected_ch]
-                    elif arr.shape[2] == 1 and expected_ch > 1:
+                    if arr.shape[2] == 1 and expected_ch > 1:
                         arr = np.repeat(arr, expected_ch, axis=-1)
+                    else:
+                        raise ValueError(
+                            f"Input {idx} channel mismatch: prepared signal produced {arr.shape[2]} channel(s) "
+                            f"(from channels={effective_channels}, dataset raw_channels={base_channels}), "
+                            f"but model expects {expected_ch} channel(s)."
+                        )
 
                 arr = np.nan_to_num(arr, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
                 input_tensors.append(arr)
@@ -821,9 +889,30 @@ class TrainingService:
                         y_arr = np.pad(y_arr, ((0, 0), (0, out_shape[1] - y_arr.shape[1]), (0, 0)))
                 output_tensors.append(y_arr)
 
-            elif t_source == "reconstruction":
-                base_sig = _select_signal_for_output(out_entry, out_shape)
-                output_tensors.append(_align_target_to_shape(base_sig, out_shape))
+            elif t_source in ("reconstruction", "input_signal"):
+                target_channels_cfg = out_cfg.get("target_channels")
+                use_specific_target_channels = (
+                    target_channels_cfg is not None
+                    and str(target_channels_cfg).strip().lower() not in ("", "all")
+                )
+                if use_specific_target_channels:
+                    from app.services.signal_processing import build_signal_channels
+                    t_channels = _parse_channel_list(target_channels_cfg)
+                    raw_sig = out_entry["X_seq"] if out_entry["X_seq"] is not None else out_entry["data"]
+                    if raw_sig is None:
+                        raw_sig = _select_signal_for_output(out_entry, out_shape)
+                    y_built = build_signal_channels(
+                        base_signal=raw_sig[:min_n],
+                        channels=t_channels,
+                        normalize_channels=bool(out_cfg.get("normalize_channels", False)),
+                        region_threshold=float(out_cfg.get("region_threshold", 2.0)),
+                        existing_region_labels=out_entry["region_labels"][:min_n] if out_entry["region_labels"] is not None else None,
+                        channel_names=_extract_channel_names(out_entry["record"]),
+                    )
+                    output_tensors.append(_align_target_to_shape(y_built, out_shape))
+                else:
+                    base_sig = _select_signal_for_output(out_entry, out_shape)
+                    output_tensors.append(_align_target_to_shape(base_sig, out_shape))
 
             elif t_source in ("label_class", "regression"):
                 if ds_labels is not None:
@@ -1180,8 +1269,16 @@ class TrainingService:
                     has_test=X_test is not None,
                 )
 
-                recon_target = X_train[0] if isinstance(X_train, list) else X_train
-                recon_val_target = (X_val[0] if isinstance(X_val, list) else X_val) if X_val is not None else None
+                recon_out_shape = model.outputs[recon_out_idx].shape
+                recon_target = _align_target_to_shape(
+                    X_train[0] if isinstance(X_train, list) else X_train,
+                    recon_out_shape,
+                )
+                recon_val_target = (
+                    _align_target_to_shape(X_val[0] if isinstance(X_val, list) else X_val, recon_out_shape)
+                    if X_val is not None
+                    else None
+                )
 
                 if isinstance(recon_target, np.ndarray) and recon_target.size > 0:
                     callbacks[0].y_train_var = float(np.var(recon_target))
@@ -1341,7 +1438,10 @@ class TrainingService:
                 pred_clusters = np.argmax(q_eval, axis=1)
                 cluster_conf = float(np.mean(np.max(q_eval, axis=1)))
                 unique_c, counts_c = np.unique(pred_clusters, return_counts=True)
-                eval_X_arr = eval_X[0] if isinstance(eval_X, list) else eval_X
+                eval_X_arr = _align_target_to_shape(
+                    eval_X[0] if isinstance(eval_X, list) else eval_X,
+                    recon_out_shape,
+                )
                 rec_mse = float(mean_squared_error(eval_X_arr.flatten(), recon_eval.flatten()))
                 rec_mae = float(mean_absolute_error(eval_X_arr.flatten(), recon_eval.flatten()))
 
