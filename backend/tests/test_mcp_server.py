@@ -91,8 +91,8 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 94
-        assert len(full_names) == 94
+        assert len(full_tools) == 95
+        assert len(full_names) == 95
         assert "read_export_file" in full_names
         assert "split_dataset" in full_names
         assert "get_dataset_balance_preview" in full_names
@@ -101,6 +101,7 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         assert "get_clustering_tree" in full_names
         assert "merge_subclusters" in full_names
         assert "merge_clusters" in full_names
+        assert "recompute_clustering_metrics" in full_names
         assert "export_cluster_waveforms_csv" in full_names
         assert "get_project_research_flow" in full_names
         assert "get_entity_lineage" in full_names
@@ -139,6 +140,7 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
             "run_subclustering",
             "merge_subclusters",
             "merge_clusters",
+            "recompute_clustering_metrics",
             "execute_workflow",
             "delete_export_file",
             "export_cluster_waveforms_csv",
@@ -894,7 +896,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 94
+                assert len(tools_res.tools) == 95
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True

@@ -343,6 +343,20 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
 
         return await run_sync(_run)
 
+    async def recompute_clustering_metrics(
+        clustering_id: str,
+        exclude_noise_silhouette: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Recomputes density-based, partition, silhouette, and external quality metrics for an existing saved clustering run without modifying labels or projections."""
+        return await run_sync(
+            lambda: unwrap_response_data(
+                api_clustering.recompute_clustering_metrics(
+                    clustering_id,
+                    exclude_noise_silhouette=exclude_noise_silhouette,
+                )
+            )
+        )
+
     async def list_clusterings(project_id: str) -> List[Dict[str, Any]]:
         """Lists saved clustering runs for a project."""
         return await run_sync(lambda: unwrap_response_data(api_clustering.list_clusterings(project_id)))
@@ -555,6 +569,7 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
     register_tool(mcp, merge_subclusters, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, merge_clusters, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, reproject_clustering, annotations=UPDATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, recompute_clustering_metrics, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, list_clusterings, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_clustering_detail, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_cluster_group_waveforms, annotations=READ_ONLY_ANNOTATIONS, mutating=False)

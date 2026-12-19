@@ -518,7 +518,12 @@
         <div class="card qm-card mb-4" id="clustering-quality-metrics-card">
             <div class="qm-header">
                 <div class="qm-title">{{ icon('gauge', 'icon-sm') }} <span>Clustering quality metrics</span></div>
-                <span class="text-micro text-muted" id="qm-algo-hint">Run or load a clustering to inspect metrics</span>
+                <div class="row gap-2 align-items-center flex-wrap">
+                    <span class="text-micro text-muted" id="qm-algo-hint">Run or load a clustering to inspect metrics</span>
+                    <button type="button" class="btn btn-secondary btn-xs" id="recompute-metrics-btn" disabled onclick="recomputeCurrentMetrics()" title="Recompute all quality metrics for the currently loaded run without changing cluster labels or projections">
+                        {{ icon('refresh-cw', 'icon-xs') }} <span>Recompute metrics</span>
+                    </button>
+                </div>
             </div>
             <div class="qm-groups">
                 <div class="qm-group" id="qm-group-density">
@@ -1102,9 +1107,14 @@
             <span class="text-subhead">Saved Clustering Runs</span>
             <span id="saved-runs-count-badge" class="badge">0</span>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="loadSavedClusterings()">
-            {{ icon('refresh-cw') }} <span>Refresh</span>
-        </button>
+        <div class="row gap-2 align-items-center flex-wrap">
+            <button type="button" class="btn btn-secondary btn-sm" id="recompute-all-metrics-btn" onclick="backfillLegacyMetrics()" title="Compute missing density-based and partition quality metrics for legacy saved clustering runs">
+                {{ icon('refresh-cw') }} <span>Backfill legacy metrics</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="loadSavedClusterings()">
+                {{ icon('refresh-cw') }} <span>Refresh</span>
+            </button>
+        </div>
     </div>
     <div class="table-wrap">
         <table class="data-table" id="saved-clusterings-table">
@@ -3746,6 +3756,72 @@
         }
     }
 
+    function enableRecomputeMetricsButton(enabled) {
+        const btn = document.getElementById("recompute-metrics-btn");
+        if (btn) btn.disabled = !enabled;
+    }
+
+    async function recomputeCurrentMetrics() {
+        if (!currentClusteringId) {
+            SignalML.toast("Load a clustering run first", "warning");
+            return;
+        }
+        const btn = document.getElementById("recompute-metrics-btn");
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetch(`/api/clustering/${encodeURIComponent(currentClusteringId)}/recompute_metrics`, {
+                method: "POST",
+            });
+            const data = await SignalML.safeJson(res);
+            if (!res.ok) {
+                SignalML.toast(`Recompute failed: ${data.detail || res.statusText}`, "error");
+                return;
+            }
+            currentMetrics = data.metrics || null;
+            if (currentRunData) {
+                currentRunData.metrics = currentMetrics;
+            }
+            updateSilhouetteDisplay();
+            updateQualityMetricsDisplay(currentMetrics, data.algorithm || currentRunData?.algorithm);
+            await loadSavedClusterings();
+            SignalML.toast("Quality metrics recomputed", "success");
+        } catch (e) {
+            SignalML.toast(`Recompute failed: ${e.message}`, "error");
+        } finally {
+            enableRecomputeMetricsButton(Boolean(currentClusteringId));
+        }
+    }
+
+    async function backfillLegacyMetrics() {
+        const btn = document.getElementById("recompute-all-metrics-btn");
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetch(`/api/clustering/recompute_all/${encodeURIComponent(SignalML.currentProjectId)}?only_missing=true`, {
+                method: "POST",
+            });
+            const data = await SignalML.safeJson(res);
+            if (!res.ok) {
+                SignalML.toast(`Backfill failed: ${data.detail || res.statusText}`, "error");
+                return;
+            }
+            const updated = Number(data.updated_count || 0);
+            const skipped = Number(data.skipped_count || 0);
+            const failed = Number(data.failed_count || 0);
+            await loadSavedClusterings();
+            if (currentClusteringId && Array.isArray(data.updated_ids) && data.updated_ids.includes(currentClusteringId)) {
+                await loadClusteringRun(currentClusteringId, true);
+            }
+            const summary = failed > 0
+                ? `Updated ${updated}, skipped ${skipped}, failed ${failed}`
+                : `Updated ${updated}, skipped ${skipped}`;
+            SignalML.toast(summary, failed > 0 ? "warning" : "success");
+        } catch (e) {
+            SignalML.toast(`Backfill failed: ${e.message}`, "error");
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
     // =========================================================================
     // Sub-Clustering Studio, Cluster Merge, Lineage Breadcrumbs, & Merge Controls
     // =========================================================================
@@ -4440,6 +4516,7 @@
         lastLoadedReductionMethod = String(data.reduction_method || data.params?.reduction_method || "pca").toLowerCase();
         enableExportButton(true);
         enableReprojectButton(true);
+        enableRecomputeMetricsButton(true);
 
         const reprojHint = document.getElementById("reproject-status-hint");
         if (reprojHint) {
@@ -4550,6 +4627,7 @@
                 setElementVisible(document.getElementById("cluster-waveforms-card"), false);
                 enableExportButton(false);
                 enableReprojectButton(false);
+                enableRecomputeMetricsButton(false);
                 setElementVisible(document.getElementById("subcluster-lineage-bar"), false);
                 setElementVisible(document.getElementById("subcluster-studio-card"), false);
                 const inspectorCard = document.getElementById("cluster-inspector-card");

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from sklearn.cluster import KMeans
 from sklearn.datasets import make_blobs
 
-from app.core.config import DATASETS_DIR, MODELS_DIR
+from app.core.config import CLUSTERS_DIR, DATASETS_DIR, MODELS_DIR
 from app.core.database import ensure_default_project, get_db_connection, init_database
 from app.main import app
 from app.mcp.server import create_mcp_server
@@ -570,3 +570,176 @@ def test_all_algorithms_and_api_endpoints(tmp_path):
     assert mcp_res["metrics"]["dbcv_score"] is not None
     assert mcp_res["metrics"]["davies_bouldin_index"] is not None
     assert mcp_res["metrics"]["inertia_wcss"] is not None
+
+
+def test_recompute_and_backfill_legacy_clustering_metrics(tmp_path):
+    """Tests single-run recompute (with/without proj_input_matrix), batch backfill, API, and MCP."""
+    # Create an isolated project so other tests' runs don't affect batch counts.
+    proj_id = f"proj-recompute-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (proj_id, "Recompute Metrics Project", "", now, now),
+        )
+        conn.commit()
+
+    X, y = make_blobs(
+        n_samples=60,
+        n_features=5,
+        centers=[(-6, -6, 0, 0, 0), (0, 6, 6, 0, 0), (6, -6, -6, 0, 0)],
+        cluster_std=0.6,
+        random_state=42,
+    )
+    ds = _register_array_dataset(proj_id, "Legacy Backfill DS", X.astype(np.float32), labels=y, tmp_path=tmp_path)
+    ds_id = ds["id"]
+
+    # Run 1: modern run with proj_input_matrix, then simulate legacy metrics_json.
+    run1 = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_id,
+        algorithm="kmeans",
+        n_clusters=3,
+        standardize=False,
+        compute_pca=True,
+    )
+    cid1 = run1["clustering_id"]
+    orig_metrics_1 = dict(run1["metrics"])
+    detail1_before = ClusteringService.get_clustering_detail(cid1)
+
+    with get_db_connection() as conn:
+        conn.execute(
+            "UPDATE clusterings SET metrics_json = ? WHERE id = ?",
+            (json.dumps({"silhouette_score": orig_metrics_1["silhouette_score"], "num_samples": 60}), cid1),
+        )
+        conn.commit()
+
+    # Run 2: legacy non-IDEC run with proj_input_matrix stripped from .npz AND legacy metrics_json.
+    run2 = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_id,
+        algorithm="kmeans",
+        n_clusters=3,
+        standardize=True,
+        compute_pca=True,
+    )
+    cid2 = run2["clustering_id"]
+    orig_metrics_2 = dict(run2["metrics"])
+
+    with get_db_connection() as conn:
+        row2 = conn.execute("SELECT result_path FROM clusterings WHERE id = ?", (cid2,)).fetchone()
+        rpath2 = row2["result_path"]
+        conn.execute(
+            "UPDATE clusterings SET metrics_json = ? WHERE id = ?",
+            (json.dumps({"silhouette_score": orig_metrics_2["silhouette_score"], "num_samples": 60}), cid2),
+        )
+        conn.commit()
+
+    with np.load(rpath2, allow_pickle=False) as npz:
+        stripped = {k: npz[k] for k in npz.files if k != "proj_input_matrix"}
+    assert "proj_input_matrix" not in stripped
+    np.savez_compressed(rpath2, **stripped)
+
+    # Run 3: already-modern all-noise run (keys present with None values -> must be skipped by only_missing=True).
+    run3 = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds_id,
+        algorithm="dbscan",
+        eps=0.01,
+        min_samples=10,
+        standardize=False,
+        compute_pca=True,
+    )
+    cid3 = run3["clustering_id"]
+    assert run3["metrics"]["dbcv_score"] is None
+    assert "dbcv_score" in run3["metrics"]
+    assert "dunn_index" in run3["metrics"]
+    assert "inertia_wcss" in run3["metrics"]
+
+    # Run 4: unrecoverable legacy IDEC run (no proj_input_matrix) -> batch must record error and keep going.
+    cid4 = str(uuid.uuid4())
+    proj_clust_dir = CLUSTERS_DIR / proj_id
+    proj_clust_dir.mkdir(parents=True, exist_ok=True)
+    rpath4 = str(proj_clust_dir / f"{cid4}.npz")
+    np.savez_compressed(
+        rpath4,
+        cluster_labels=np.zeros(60, dtype=np.int64),
+    )
+    with get_db_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO clusterings (id, project_id, source_type, source_id, algorithm, params_json, result_path, pca_path, metrics_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (cid4, proj_id, "dataset", ds_id, "idec", "{}", rpath4, "", "{}", now),
+        )
+        conn.commit()
+
+    client = TestClient(app)
+
+    # Single-run API recompute on Run 1 (with proj_input_matrix present).
+    r_single = client.post(f"/api/clustering/{cid1}/recompute_metrics")
+    assert r_single.status_code == 200, r_single.text
+    single_data = r_single.json()
+    assert single_data["clustering_id"] == cid1
+    assert single_data["num_samples"] == 60
+    _assert_metrics_contract(single_data["metrics"])
+    assert single_data["metrics"]["dbcv_score"] == orig_metrics_1["dbcv_score"]
+    assert single_data["metrics"]["inertia_wcss"] == orig_metrics_1["inertia_wcss"]
+    assert single_data["metrics"]["dunn_index"] == orig_metrics_1["dunn_index"]
+
+    # Confirm persisted in SQLite and labels/projections are unchanged.
+    detail1_after = ClusteringService.get_clustering_detail(cid1)
+    assert detail1_after["metrics"] == single_data["metrics"]
+    assert detail1_after["points"] == detail1_before["points"]
+
+    # Batch API backfill with only_missing=true:
+    # - cid1 already recomputed -> skipped
+    # - cid3 already has keys (even though None) -> skipped
+    # - cid2 missing keys & non-IDEC without proj_input_matrix -> reconstructed & updated
+    # - cid4 legacy IDEC without proj_input_matrix -> failed cleanly without aborting batch
+    r_batch = client.post(f"/api/clustering/recompute_all/{proj_id}?only_missing=true")
+    assert r_batch.status_code == 200, r_batch.text
+    batch = r_batch.json()
+    assert batch["project_id"] == proj_id
+    assert batch["updated_count"] == 1
+    assert batch["updated_ids"] == [cid2]
+    assert batch["skipped_count"] == 2
+    assert batch["failed_count"] == 1
+    assert batch["errors"][0]["clustering_id"] == cid4
+
+    detail2_after = ClusteringService.get_clustering_detail(cid2)
+    _assert_metrics_contract(detail2_after["metrics"])
+    assert detail2_after["metrics"]["dbcv_score"] == orig_metrics_2["dbcv_score"]
+    assert detail2_after["metrics"]["inertia_wcss"] == orig_metrics_2["inertia_wcss"]
+    assert detail2_after["metrics"]["dunn_index"] == orig_metrics_2["dunn_index"]
+
+    # Second batch run with only_missing=true skips cid1, cid2, cid3 (only cid4 fails).
+    r_batch2 = client.post(f"/api/clustering/recompute_all/{proj_id}?only_missing=true")
+    assert r_batch2.status_code == 200, r_batch2.text
+    batch2 = r_batch2.json()
+    assert batch2["updated_count"] == 0
+    assert batch2["skipped_count"] == 3
+    assert batch2["failed_count"] == 1
+
+    # Verify legacy IDEC raises clear ValueError directly.
+    with pytest.raises(ValueError, match="proj_input_matrix"):
+        ClusteringService.recompute_clustering_metrics(cid4)
+
+    # MCP recompute_clustering_metrics tool (with explicit exclude_noise_silhouette override).
+    async def _run_mcp_recompute():
+        mcp = create_mcp_server()
+        return await _call_mcp_tool(
+            mcp,
+            "recompute_clustering_metrics",
+            {"clustering_id": cid1, "exclude_noise_silhouette": False},
+        )
+
+    mcp_res = asyncio.run(_run_mcp_recompute())
+    assert mcp_res["clustering_id"] == cid1
+    _assert_metrics_contract(mcp_res["metrics"])
+    assert mcp_res["metrics"]["silhouette_score"] == mcp_res["metrics"]["silhouette_score_incl_noise"]
+

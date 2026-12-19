@@ -421,6 +421,46 @@ def reproject_clustering(clustering_id: str, payload: ClusteringReprojectRequest
         raise _to_clustering_http_exception(e, "Re-projection failed")
 
 
+@router.post("/{clustering_id}/recompute_metrics", response_class=SafeJSONResponse)
+def recompute_clustering_metrics(
+    clustering_id: str,
+    exclude_noise_silhouette: Optional[bool] = None,
+):
+    """
+    Recomputes density-based, partition, silhouette, and external quality metrics for an
+    existing saved clustering run and updates metrics_json without altering labels or projections.
+    """
+    try:
+        return ClusteringService.recompute_clustering_metrics(
+            clustering_id=clustering_id,
+            exclude_noise_silhouette=exclude_noise_silhouette,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _to_clustering_http_exception(e, "Recomputing clustering metrics failed")
+
+
+@router.post("/recompute_all/{project_id}", response_class=SafeJSONResponse)
+def recompute_project_clustering_metrics(
+    project_id: str,
+    only_missing: bool = True,
+):
+    """
+    Batch-recomputes quality metrics for saved clustering runs in a project.
+    When only_missing=true (default), skips runs that already include the new metric keys.
+    """
+    try:
+        return ClusteringService.recompute_project_clustering_metrics(
+            project_id=project_id,
+            only_missing=only_missing,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _to_clustering_http_exception(e, "Batch recomputing clustering metrics failed")
+
+
 @router.get("/detail/{clustering_id}", response_class=SafeJSONResponse)
 def get_clustering_detail(clustering_id: str):
     """Reloads a saved clustering run from DB and .npz."""
