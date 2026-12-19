@@ -555,9 +555,21 @@
         const projMethod = String(s.reduction_method || "pca").toUpperCase();
         const totalN = Number(s.num_samples || 0);
         const filteredN = getFilteredRows().length;
-        const sil = s.metrics && s.metrics.silhouette_score !== null && s.metrics.silhouette_score !== undefined
-            ? Number(s.metrics.silhouette_score).toFixed(4)
-            : null;
+        const metrics = s.metrics && typeof s.metrics === "object" ? s.metrics : {};
+        const formatOptional = (val, compact = false) => {
+            if (val === null || val === undefined || val === "") return null;
+            const n = Number(val);
+            if (!Number.isFinite(n)) return null;
+            if (compact) {
+                if (Math.abs(n) >= 1000) return n.toLocaleString("en-US", { maximumFractionDigits: 1 });
+                if (Math.abs(n) >= 100) return n.toFixed(2);
+            }
+            return n.toFixed(4);
+        };
+        const sil = formatOptional(metrics.silhouette_score);
+        const dbcv = formatOptional(metrics.dbcv_score);
+        const dbIdx = formatOptional(metrics.davies_bouldin_index, true);
+        const chScore = formatOptional(metrics.calinski_harabasz_score, true);
 
         let html = `
             <span class="badge badge-accent">${SignalML.escapeHtml(algo)}</span>
@@ -576,7 +588,16 @@
             html += `<button type="button" class="btn btn-ghost btn-xs" id="ca-jump-parent-btn" data-parent-id="${SignalML.escapeHtml(s.parent_clustering_id)}">&larr; Parent Run</button>`;
         }
         if (sil !== null) {
-            html += `<span class="badge">Silhouette: <span class="mono">${sil}</span></span>`;
+            html += `<span class="badge" title="Silhouette score (-1 to 1, higher is better)">Silhouette: <span class="mono">${sil}</span></span>`;
+        }
+        if (dbcv !== null) {
+            html += `<span class="badge" title="DBCV (-1 to 1, higher is better)">DBCV: <span class="mono">${dbcv}</span></span>`;
+        }
+        if (dbIdx !== null) {
+            html += `<span class="badge" title="Davies-Bouldin index (lower is better)">DB: <span class="mono">${dbIdx}</span></span>`;
+        }
+        if (chScore !== null) {
+            html += `<span class="badge" title="Calinski-Harabasz score (higher is better)">CH: <span class="mono">${chScore}</span></span>`;
         }
         el.innerHTML = html;
         const jumpBtn = document.getElementById("ca-jump-parent-btn");

@@ -108,6 +108,122 @@
         font-size: 12px;
         line-height: 18px;
     }
+    .qm-card {
+        padding: var(--space-3) var(--space-4);
+    }
+    .qm-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        margin-bottom: var(--space-3);
+        flex-wrap: wrap;
+    }
+    .qm-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+    .qm-groups {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-3);
+    }
+    .qm-group {
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md);
+        padding: var(--space-2) var(--space-3) var(--space-3);
+        transition: border-color var(--dur) var(--ease);
+    }
+    .qm-group.is-recommended {
+        border-color: var(--accent);
+        border-left-width: 2px;
+    }
+    .qm-group-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        margin-bottom: var(--space-2);
+    }
+    .qm-group-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        line-height: 14px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--text-secondary);
+    }
+    .qm-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+        gap: var(--space-2);
+    }
+    .qm-item {
+        background: var(--surface-2);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-sm);
+        padding: 6px 8px;
+        min-width: 0;
+        cursor: help;
+    }
+    .qm-item-label {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+        font-size: 11px;
+        line-height: 14px;
+        color: var(--text-muted);
+    }
+    .qm-dir {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        font-size: 10px;
+        color: var(--text-muted);
+        white-space: nowrap;
+    }
+    .qm-dir .icon {
+        width: 11px;
+        height: 11px;
+    }
+    .qm-item-value {
+        margin-top: 3px;
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+        font-size: 14px;
+        line-height: 18px;
+        font-weight: 500;
+        color: var(--text-primary);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .qm-item-meta {
+        margin-top: 1px;
+        font-size: 10px;
+        line-height: 13px;
+        color: var(--text-muted);
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+    }
+    .saved-sil-sub {
+        display: block;
+        margin-top: 1px;
+        font-size: 10px;
+        line-height: 13px;
+        color: var(--text-muted);
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+    }
 </style>
 {% endblock %}
 
@@ -376,7 +492,7 @@
             </div>
         </div>
 
-        <div class="stat-grid mb-4">
+        <div class="stat-grid mb-3">
             <div class="stat">
                 <div class="stat-label">Silhouette Score</div>
                 <div class="stat-value num" id="metric-silhouette">—</div>
@@ -395,6 +511,101 @@
                 <div class="stat-label" id="metric-variance-label">PCA Explained Variance</div>
                 <div class="stat-value num text-accent" id="metric-variance">—</div>
                 <div class="stat-meta" id="metric-variance-meta">Top PCs captured variance</div>
+            </div>
+        </div>
+
+        <!-- Clustering Quality Metrics Strip -->
+        <div class="card qm-card mb-4" id="clustering-quality-metrics-card">
+            <div class="qm-header">
+                <div class="qm-title">{{ icon('gauge', 'icon-sm') }} <span>Clustering quality metrics</span></div>
+                <span class="text-micro text-muted" id="qm-algo-hint">Run or load a clustering to inspect metrics</span>
+            </div>
+            <div class="qm-groups">
+                <div class="qm-group" id="qm-group-density">
+                    <div class="qm-group-head">
+                        <span class="qm-group-label">{{ icon('radar', 'icon-xs') }} <span>Density-based</span></span>
+                        <span class="badge badge-accent is-hidden" id="qm-density-primary-badge">Primary</span>
+                    </div>
+                    <div class="qm-grid">
+                        <div class="qm-item" title="DBCV (Moulavi et al., SDM 2014). Range [-1, 1], higher is better. Log-space all-points core distance &amp; MST internal-edge density validity: sum((n_i / N) * (DSPC_i - DSC_i) / max(DSPC_i, DSC_i)).">
+                            <div class="qm-item-label"><span>DBCV</span><span class="qm-dir">{{ icon('arrow-up', 'icon-xs') }} higher</span></div>
+                            <div class="qm-item-value mono" id="metric-dbcv">—</div>
+                            <div class="qm-item-meta">[-1, 1]</div>
+                        </div>
+                        <div class="qm-item" title="CDbw (Halkidi &amp; Vazirgiannis, TKDD 2008). Range [0, ∞), higher is better. Multi-representative compactness * cohesion * density-weighted separation.">
+                            <div class="qm-item-label"><span>CDbw</span><span class="qm-dir">{{ icon('arrow-up', 'icon-xs') }} higher</span></div>
+                            <div class="qm-item-value mono" id="metric-cdbw">—</div>
+                            <div class="qm-item-meta">[0, ∞)</div>
+                        </div>
+                        <div class="qm-item" title="S_Dbw (Halkidi &amp; Vazirgiannis, ICDM 2001). Range [0, ∞), lower is better. Scat(c) + Dens_bw(c) measuring intra-cluster variance scattering plus inter-cluster midpoint density.">
+                            <div class="qm-item-label"><span>S_Dbw</span><span class="qm-dir">{{ icon('arrow-down', 'icon-xs') }} lower</span></div>
+                            <div class="qm-item-value mono" id="metric-s-dbw">—</div>
+                            <div class="qm-item-meta">[0, ∞)</div>
+                        </div>
+                        <div class="qm-item" title="Noise ratio. Range [0, 1], lower is better. Fraction of samples assigned to noise/outlier cluster (-1).">
+                            <div class="qm-item-label"><span>Noise ratio</span><span class="qm-dir">{{ icon('arrow-down', 'icon-xs') }} lower</span></div>
+                            <div class="qm-item-value mono" id="metric-noise-ratio">—</div>
+                            <div class="qm-item-meta" id="metric-noise-ratio-meta">[0, 1]</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="qm-group" id="qm-group-partition">
+                    <div class="qm-group-head">
+                        <span class="qm-group-label">{{ icon('grid-2x2', 'icon-xs') }} <span>Partition / K-Means</span></span>
+                        <span class="badge badge-accent is-hidden" id="qm-partition-primary-badge">Primary</span>
+                    </div>
+                    <div class="qm-grid">
+                        <div class="qm-item" title="Davies-Bouldin Index (non-noise points). Range [0, ∞), lower is better. Mean worst-case ratio of within-cluster scatter to centroid separation.">
+                            <div class="qm-item-label"><span>Davies-Bouldin</span><span class="qm-dir">{{ icon('arrow-down', 'icon-xs') }} lower</span></div>
+                            <div class="qm-item-value mono" id="metric-davies-bouldin">—</div>
+                            <div class="qm-item-meta">[0, ∞)</div>
+                        </div>
+                        <div class="qm-item" title="Calinski-Harabasz Score (non-noise points). Range [0, ∞), higher is better. Ratio of between-cluster to within-cluster variance dispersion.">
+                            <div class="qm-item-label"><span>Calinski-Harabasz</span><span class="qm-dir">{{ icon('arrow-up', 'icon-xs') }} higher</span></div>
+                            <div class="qm-item-value mono" id="metric-calinski-harabasz">—</div>
+                            <div class="qm-item-meta">[0, ∞)</div>
+                        </div>
+                        <div class="qm-item" title="Dunn Index (Dunn 1974). Range [0, ∞), higher is better. min inter-cluster distance / max intra-cluster diameter.">
+                            <div class="qm-item-label"><span>Dunn</span><span class="qm-dir">{{ icon('arrow-up', 'icon-xs') }} higher</span></div>
+                            <div class="qm-item-value mono" id="metric-dunn">—</div>
+                            <div class="qm-item-meta">[0, ∞)</div>
+                        </div>
+                        <div class="qm-item" title="Xie-Beni Index (Xie &amp; Beni 1991). Range [0, ∞), lower is better. WCSS / (N_valid * min_{j!=k} ||mu_j - mu_k||^2).">
+                            <div class="qm-item-label"><span>Xie-Beni</span><span class="qm-dir">{{ icon('arrow-down', 'icon-xs') }} lower</span></div>
+                            <div class="qm-item-value mono" id="metric-xie-beni">—</div>
+                            <div class="qm-item-meta">[0, ∞)</div>
+                        </div>
+                        <div class="qm-item" title="PBM Index (Pakhira et al., 2004). Range [0, ∞), higher is better. ((1 / K) * (E_1 / E_K) * D_K)^2.">
+                            <div class="qm-item-label"><span>PBM</span><span class="qm-dir">{{ icon('arrow-up', 'icon-xs') }} higher</span></div>
+                            <div class="qm-item-value mono" id="metric-pbm">—</div>
+                            <div class="qm-item-meta">[0, ∞)</div>
+                        </div>
+                        <div class="qm-item" title="Inertia / WCSS (non-noise points). Range [0, ∞), lower is better. Sum of squared Euclidean distances to assigned cluster centroids (matches KMeans.inertia_).">
+                            <div class="qm-item-label"><span>Inertia / WCSS</span><span class="qm-dir">{{ icon('arrow-down', 'icon-xs') }} lower</span></div>
+                            <div class="qm-item-value mono" id="metric-inertia-wcss">—</div>
+                            <div class="qm-item-meta" id="metric-mean-intra-meta">mean d: —</div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="qm-group is-hidden" id="qm-group-external">
+                    <div class="qm-group-head">
+                        <span class="qm-group-label">{{ icon('target', 'icon-xs') }} <span>External (ground truth)</span></span>
+                    </div>
+                    <div class="qm-grid">
+                        <div class="qm-item" title="Adjusted Rand Index. Range [-1, 1], higher is better (1.0 = exact match, 0.0 = random). Chance-corrected similarity against ground-truth labels.">
+                            <div class="qm-item-label"><span>ARI</span><span class="qm-dir">{{ icon('arrow-up', 'icon-xs') }} higher</span></div>
+                            <div class="qm-item-value mono" id="metric-ari">—</div>
+                            <div class="qm-item-meta">[-1, 1]</div>
+                        </div>
+                        <div class="qm-item" title="Normalized Mutual Information. Range [0, 1], higher is better (1.0 = exact match). Normalized mutual information against ground-truth labels.">
+                            <div class="qm-item-label"><span>NMI</span><span class="qm-dir">{{ icon('arrow-up', 'icon-xs') }} higher</span></div>
+                            <div class="qm-item-value mono" id="metric-nmi">—</div>
+                            <div class="qm-item-meta">[0, 1]</div>
+                        </div>
+                    </div>
+                </div>
             </div>
         </div>
 
@@ -3253,6 +3464,17 @@
                     ? Number(r.metrics.silhouette_score).toFixed(4)
                     : "—";
 
+                const algoKey = String(r.algorithm || "").toLowerCase();
+                const isDensityAlgo = ["dbscan", "hdbscan", "optics"].includes(algoKey);
+                let secondaryMetricHtml = "";
+                if (r.metrics) {
+                    if (isDensityAlgo && r.metrics.dbcv_score !== null && r.metrics.dbcv_score !== undefined && Number.isFinite(Number(r.metrics.dbcv_score))) {
+                        secondaryMetricHtml = `<span class="saved-sil-sub" title="DBCV (-1 to 1, higher is better)">DBCV ${Number(r.metrics.dbcv_score).toFixed(3)}</span>`;
+                    } else if (!isDensityAlgo && r.metrics.davies_bouldin_index !== null && r.metrics.davies_bouldin_index !== undefined && Number.isFinite(Number(r.metrics.davies_bouldin_index))) {
+                        secondaryMetricHtml = `<span class="saved-sil-sub" title="Davies-Bouldin (lower is better)">DB ${Number(r.metrics.davies_bouldin_index).toFixed(3)}</span>`;
+                    }
+                }
+
                 let paramsSummary = "";
                 if (r.params) {
                     paramsSummary = Object.entries(r.params).map(([k, v]) => `${k}=${v}`).join(", ");
@@ -3269,7 +3491,7 @@
                         <td>${algoBadge}</td>
                         <td class="text-sm" title="${sourceDisplay.title}">${sourceDisplay.html}</td>
                         <td class="mono text-micro text-muted truncate max-w-sm" title="${safeParams}">${safeParams || '—'}</td>
-                        <td class="num ${silColorClass}">${sil}</td>
+                        <td class="num ${silColorClass}">${sil}${secondaryMetricHtml}</td>
                         <td class="text-right">
                             <div class="cluster justify-end">
                                 <button type="button" class="btn btn-primary btn-sm" data-run-action="load" data-run-id="${safeRunId}">
@@ -3438,6 +3660,90 @@
 
     function onExcludeNoiseSilhouetteChange() {
         updateSilhouetteDisplay();
+    }
+
+    function formatQualityMetric(val, compact = false) {
+        if (val === null || val === undefined || val === "") return "—";
+        const n = Number(val);
+        if (!Number.isFinite(n)) return "—";
+        if (compact) {
+            if (Math.abs(n) >= 1000) return n.toLocaleString("en-US", { maximumFractionDigits: 1 });
+            if (Math.abs(n) >= 100) return n.toFixed(2);
+        }
+        return n.toFixed(4);
+    }
+
+    function updateQualityMetricsDisplay(metrics, algorithm = "") {
+        const m = metrics && typeof metrics === "object" ? metrics : null;
+        const setMetric = (id, val, compact = false) => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            el.textContent = m ? formatQualityMetric(val, compact) : "—";
+        };
+
+        setMetric("metric-dbcv", m ? m.dbcv_score : null);
+        setMetric("metric-cdbw", m ? m.cdbw_score : null, true);
+        setMetric("metric-s-dbw", m ? m.s_dbw_score : null, true);
+        setMetric("metric-noise-ratio", m ? m.noise_ratio : null);
+
+        const noiseMetaEl = document.getElementById("metric-noise-ratio-meta");
+        if (noiseMetaEl) {
+            if (m && m.noise_ratio !== null && m.noise_ratio !== undefined && Number.isFinite(Number(m.noise_ratio))) {
+                noiseMetaEl.textContent = `${(Number(m.noise_ratio) * 100).toFixed(1)}% of samples`;
+            } else {
+                noiseMetaEl.textContent = "[0, 1]";
+            }
+        }
+
+        setMetric("metric-davies-bouldin", m ? m.davies_bouldin_index : null, true);
+        setMetric("metric-calinski-harabasz", m ? m.calinski_harabasz_score : null, true);
+        setMetric("metric-dunn", m ? m.dunn_index : null, true);
+        setMetric("metric-xie-beni", m ? m.xie_beni_index : null, true);
+        setMetric("metric-pbm", m ? m.pbm_index : null, true);
+        setMetric("metric-inertia-wcss", m ? m.inertia_wcss : null, true);
+
+        const intraMetaEl = document.getElementById("metric-mean-intra-meta");
+        if (intraMetaEl) {
+            const mi = m ? formatQualityMetric(m.mean_intra_distance, true) : "—";
+            intraMetaEl.textContent = `mean d: ${mi}`;
+        }
+
+        // External ground-truth group shown only when ARI or NMI is non-null.
+        const hasAri = Boolean(m && m.adjusted_rand_index !== null && m.adjusted_rand_index !== undefined && Number.isFinite(Number(m.adjusted_rand_index)));
+        const hasNmi = Boolean(m && m.normalized_mutual_info !== null && m.normalized_mutual_info !== undefined && Number.isFinite(Number(m.normalized_mutual_info)));
+        const extGroup = document.getElementById("qm-group-external");
+        if (extGroup) {
+            extGroup.classList.toggle("is-hidden", !(hasAri || hasNmi));
+        }
+        setMetric("metric-ari", m ? m.adjusted_rand_index : null);
+        setMetric("metric-nmi", m ? m.normalized_mutual_info : null);
+
+        // Emphasize Density-Based vs Partition group based on algorithm family.
+        const algo = String(algorithm || "").trim().toLowerCase();
+        const isDensity = ["dbscan", "hdbscan", "optics"].includes(algo);
+        const isPartition = ["kmeans", "idec"].includes(algo);
+
+        const densGroup = document.getElementById("qm-group-density");
+        const partGroup = document.getElementById("qm-group-partition");
+        const densBadge = document.getElementById("qm-density-primary-badge");
+        const partBadge = document.getElementById("qm-partition-primary-badge");
+        const hintEl = document.getElementById("qm-algo-hint");
+
+        if (densGroup) densGroup.classList.toggle("is-recommended", isDensity);
+        if (partGroup) partGroup.classList.toggle("is-recommended", isPartition);
+        if (densBadge) densBadge.classList.toggle("is-hidden", !isDensity);
+        if (partBadge) partBadge.classList.toggle("is-hidden", !isPartition);
+        if (hintEl) {
+            if (!m) {
+                hintEl.textContent = "Run or load a clustering to inspect metrics";
+            } else if (isDensity) {
+                hintEl.textContent = `Primary focus: density-based metrics (${algo.toUpperCase()})`;
+            } else if (isPartition) {
+                hintEl.textContent = `Primary focus: partition metrics (${algo.toUpperCase()})`;
+            } else {
+                hintEl.textContent = algo ? `Algorithm: ${algo.toUpperCase()}` : "All internal metrics computed on non-noise points";
+            }
+        }
     }
 
     // =========================================================================
@@ -4154,6 +4460,7 @@
         // Update stats
         currentMetrics = data.metrics || null;
         updateSilhouetteDisplay();
+        updateQualityMetricsDisplay(currentMetrics, data.algorithm);
 
         const dist = data.cluster_distribution || {};
         const numClusters = Object.keys(dist).length;
@@ -4230,6 +4537,9 @@
                 currentRunData = null;
                 currentClusterLabelMap = {};
                 currentTreeData = null;
+                currentMetrics = null;
+                updateSilhouetteDisplay();
+                updateQualityMetricsDisplay(null, "");
                 selectedSubClusters.clear();
                 selectedMergeClusters.clear();
                 resetWaveformInspectorState();

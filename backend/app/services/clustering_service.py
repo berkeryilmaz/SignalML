@@ -17,10 +17,7 @@ from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import (
-    silhouette_score, adjusted_rand_score, normalized_mutual_info_score,
-    davies_bouldin_score, calinski_harabasz_score
-)
+from app.services.clustering_metrics import compute_clustering_quality_metrics
 import keras
 from app.services.keras_model_builder import KerasModelBuilder, ClusteringLayer
 
@@ -732,91 +729,15 @@ class ClusteringService:
         confidence: Optional[np.ndarray],
         exclude_noise_silhouette: bool = True,
     ) -> Dict[str, Optional[float]]:
-        """Computes silhouette (excl/incl noise), ARI, NMI, and IDEC internal metrics safely."""
-        num_samples = len(cluster_labels)
-        metrics: Dict[str, Optional[float]] = {
-            "silhouette_score": None,
-            "adjusted_rand_index": None,
-            "normalized_mutual_info": None,
-        }
-        if algo_lower == "idec":
-            metrics["davies_bouldin_index"] = None
-            metrics["calinski_harabasz_score"] = None
-            metrics["mean_cluster_confidence"] = (
-                float(round(float(np.mean(confidence)), 4))
-                if (confidence is not None and len(confidence) > 0)
-                else None
-            )
-
-        non_noise_mask = cluster_labels != -1
-        has_noise = bool(np.any(~non_noise_mask))
-        valid_labels = cluster_labels[non_noise_mask]
-        num_unique_valid = len(np.unique(valid_labels))
-
-        sil_excl: Optional[float] = None
-        if num_unique_valid >= 2 and np.sum(non_noise_mask) > num_unique_valid:
-            try:
-                sil = silhouette_score(eval_features[non_noise_mask], valid_labels)
-                if sil is not None and np.isfinite(sil):
-                    sil_excl = float(round(float(sil), 4))
-            except Exception:
-                sil_excl = None
-
-            if algo_lower == "idec":
-                try:
-                    db = davies_bouldin_score(eval_features[non_noise_mask], valid_labels)
-                    if db is not None and np.isfinite(db):
-                        metrics["davies_bouldin_index"] = float(round(float(db), 4))
-                except Exception:
-                    pass
-
-                try:
-                    ch = calinski_harabasz_score(eval_features[non_noise_mask], valid_labels)
-                    if ch is not None and np.isfinite(ch):
-                        metrics["calinski_harabasz_score"] = float(round(float(ch), 4))
-                except Exception:
-                    pass
-
-        if has_noise:
-            sil_incl: Optional[float] = None
-            num_unique_all = len(np.unique(cluster_labels))
-            if num_unique_all >= 2 and num_samples > num_unique_all:
-                try:
-                    sil_all = silhouette_score(eval_features, cluster_labels)
-                    if sil_all is not None and np.isfinite(sil_all):
-                        sil_incl = float(round(float(sil_all), 4))
-                except Exception:
-                    sil_incl = None
-        else:
-            sil_incl = sil_excl
-
-        metrics["silhouette_score_excl_noise"] = sil_excl
-        metrics["silhouette_score_incl_noise"] = sil_incl
-        metrics["silhouette_score"] = sil_excl if exclude_noise_silhouette else sil_incl
-
-        if ground_truth is not None and len(ground_truth) == num_samples:
-            gt_unique = len(np.unique(ground_truth))
-            cl_unique = len(np.unique(cluster_labels))
-            if gt_unique >= 2 and cl_unique >= 2:
-                try:
-                    ari = adjusted_rand_score(ground_truth, cluster_labels)
-                    if ari is not None and np.isfinite(ari):
-                        metrics["adjusted_rand_index"] = float(round(float(ari), 4))
-                    else:
-                        metrics["adjusted_rand_index"] = None
-                except Exception:
-                    metrics["adjusted_rand_index"] = None
-
-                try:
-                    nmi = normalized_mutual_info_score(ground_truth, cluster_labels)
-                    if nmi is not None and np.isfinite(nmi):
-                        metrics["normalized_mutual_info"] = float(round(float(nmi), 4))
-                    else:
-                        metrics["normalized_mutual_info"] = None
-                except Exception:
-                    metrics["normalized_mutual_info"] = None
-
-        return metrics
+        """Computes density-based, partition, silhouette, ARI, NMI, and IDEC metrics safely."""
+        return compute_clustering_quality_metrics(
+            eval_features=eval_features,
+            cluster_labels=cluster_labels,
+            ground_truth=ground_truth,
+            algo_lower=algo_lower,
+            confidence=confidence,
+            exclude_noise_silhouette=exclude_noise_silhouette,
+        )
 
     @staticmethod
     def _parse_lineage_metadata(

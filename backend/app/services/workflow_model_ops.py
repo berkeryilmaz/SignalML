@@ -1154,30 +1154,25 @@ CLUSTER_NODE_ALGOS = {
 
 
 def internal_cluster_metrics(X: np.ndarray, labels: np.ndarray) -> Dict[str, Any]:
-    """Silhouette, Davies-Bouldin and Calinski-Harabasz computed on non-noise points."""
-    from sklearn.metrics import calinski_harabasz_score, davies_bouldin_score, silhouette_score
+    """Density-based and partition clustering quality metrics on non-noise/all points."""
+    from app.services.clustering_metrics import compute_clustering_quality_metrics
 
-    labels = np.asarray(labels)
-    mask = labels != -1
-    valid = labels[mask]
-    uniq = np.unique(valid)
-    out: Dict[str, Any] = {
+    labels_arr = np.asarray(labels)
+    mask = labels_arr != -1
+    uniq = np.unique(labels_arr[mask])
+    metrics = compute_clustering_quality_metrics(
+        eval_features=X,
+        cluster_labels=labels_arr,
+        ground_truth=None,
+        algo_lower="",
+        confidence=None,
+        exclude_noise_silhouette=True,
+    )
+    return {
         "n_clusters": int(len(uniq)),
         "n_noise": int((~mask).sum()),
-        "silhouette_score": None,
-        "davies_bouldin_index": None,
-        "calinski_harabasz_score": None,
+        **metrics,
     }
-    if 2 <= len(uniq) < int(mask.sum()):
-        Xv = X[mask]
-        for key, fn in (("silhouette_score", silhouette_score), ("davies_bouldin_index", davies_bouldin_score),
-                        ("calinski_harabasz_score", calinski_harabasz_score)):
-            try:
-                v = float(fn(Xv, valid))
-                out[key] = round(v, 4) if np.isfinite(v) else None
-            except Exception:
-                out[key] = None
-    return out
 
 
 def _cluster_kwargs(algo: str, props: Dict[str, Any]) -> Dict[str, Any]:
@@ -1309,9 +1304,29 @@ def run_clustering(
             "labels": labels,
             "num_clusters": int(len(set(labels.tolist()) - {-1})) if labels is not None else 0,
             "cluster_distribution": res.get("cluster_distribution"),
-            "metrics": {k: metrics.get(k) for k in ("silhouette_score", "davies_bouldin_index",
-                                                     "calinski_harabasz_score", "adjusted_rand_index",
-                                                     "normalized_mutual_info") if k in metrics},
+            "metrics": {
+                k: metrics.get(k)
+                for k in (
+                    "silhouette_score",
+                    "silhouette_score_excl_noise",
+                    "silhouette_score_incl_noise",
+                    "davies_bouldin_index",
+                    "calinski_harabasz_score",
+                    "adjusted_rand_index",
+                    "normalized_mutual_info",
+                    "dbcv_score",
+                    "cdbw_score",
+                    "s_dbw_score",
+                    "noise_ratio",
+                    "dunn_index",
+                    "xie_beni_index",
+                    "pbm_index",
+                    "inertia_wcss",
+                    "mean_intra_distance",
+                    "mean_cluster_confidence",
+                )
+                if k in metrics
+            },
             "clustering_id": res.get("clustering_id"),
             "source_type": source_type,
             "source_id": source_id,
