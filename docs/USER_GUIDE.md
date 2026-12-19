@@ -154,7 +154,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
    1. **Baseline Removal:** `subtract_median` (removes per-waveform DC offset).
    2. **Smoothing / Filtering:** `savgol_filter` (`window_length = 7`, `polyorder = 2`) to suppress high-frequency sensor noise while preserving peak height and width.
    3. **Normalization:** `normalize_zscore` (`scope = "row"`) to standardize each waveform to zero mean and unit variance.
-3. Click **Preview Pipeline** to compare the raw (Before) and processed (After) waveforms interactively.
+3. Click **Preview pipeline** to compare the raw (Before) and processed (After) waveforms interactively. Use the **Sample Navigation** toolbar in the comparison card header (`Prev` / `Next`, the `1..N` sample index input, the random sample button, and the channel selector for multi-channel datasets) to inspect any waveform in the dataset along with its sample ID, label, and original vs. processed length and amplitude range.
 4. Enter `Transient Denoise & Z-Score` in the saved pipeline name box and click **Save Pipeline** (you can also export/import pipeline recipes as JSON).
 5. Click **Apply & Save as Dataset**, name it `processed_waveforms`, and confirm. SignalML automatically records the parent→child lineage link from `raw_sensor_waveforms` to `processed_waveforms` and carries over `id`, `label`, and `export_only` columns (`source`).
 

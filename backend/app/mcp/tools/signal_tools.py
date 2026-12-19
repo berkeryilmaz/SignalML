@@ -121,6 +121,9 @@ def register_signal_tools(mcp: FastMCP) -> None:
     async def preview_signal_pipeline(
         dataset_id: str,
         pipeline: List[Dict[str, Any]],
+        sample_indices: Optional[List[int]] = None,
+        sample_index: Optional[int] = None,
+        channel_index: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Applies a sequential signal processing pipeline to sample signals and returns before/after waveforms."""
         return await run_sync(
@@ -129,6 +132,9 @@ def register_signal_tools(mcp: FastMCP) -> None:
                     dataset_id=dataset_id,
                     pipeline=[PipelineStep(**s) for s in pipeline],
                     save_as_new_dataset=False,
+                    sample_indices=sample_indices,
+                    sample_index=sample_index,
+                    channel_index=channel_index,
                 )
             )
         )

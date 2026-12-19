@@ -1228,3 +1228,457 @@ def test_saved_signal_pipelines_crud_api():
     # 6. Verify 404 after delete
     r_gone = client.get(f"/api/signals/pipelines/detail/{pid}")
     assert r_gone.status_code == 404
+
+
+def test_api_process_preview_sample_navigation_and_edge_cases(tmp_path, monkeypatch):
+    """
+    Tests multi-signal preview navigation in POST /api/signals/process_preview:
+    - Default backward-compat preview_count == 3 with metadata enrichment
+    - Arbitrary sample_indices (order-preserving dedup + cap at 25) and sample_index
+    - 400 on out-of-bounds sample_index / sample_indices
+    - needs_full=True exact row indexing (column-scope zscore and handle_missing drop)
+    - Odd transpose out-of-range safety (processed=None, row_mapping_changed=True)
+    """
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.database import ensure_default_project
+    from app.services.data_manager import DataManager
+
+    client = TestClient(app)
+    proj_id = ensure_default_project()["id"]
+
+    # 30x4 dataset with explicit IDs and labels
+    n_rows = 30
+    mat = np.arange(n_rows * 4, dtype=np.float32).reshape(n_rows, 4)
+    mat[28] = np.array([500.0, -200.0, 100.0, 25.0], dtype=np.float32)
+    mat[29] = np.array([1000.0, -400.0, 200.0, 50.0], dtype=np.float32)
+    df = pd.DataFrame(mat, columns=["f0", "f1", "f2", "f3"])
+    df.insert(0, "id", [f"S_{100 + i}" for i in range(n_rows)])
+    df["label"] = [i % 3 for i in range(n_rows)]
+    csv_path = tmp_path / "nav_30x4.csv"
+    df.to_csv(csv_path, index=False)
+
+    ds = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Nav 30x4",
+        source_path=csv_path,
+        has_header=True,
+        label_col="label",
+    )
+    ds_id = ds["id"]
+
+    # 1. Default backward-compatible preview_count == 3 + metadata
+    r_def = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_id,
+        "pipeline": [{"name": "subtract_mean", "params": {"per_signal": True}}],
+    })
+    assert r_def.status_code == 200
+    b_def = r_def.json()
+    assert b_def["preview_count"] == 3
+    assert b_def["total_samples"] == n_rows
+    assert b_def["processed_total_samples"] == n_rows
+    assert b_def["row_mapping_changed"] is False
+    assert b_def["num_channels"] == 1
+    assert b_def["channel_index"] == 0
+    assert [r["sample_index"] for r in b_def["results"]] == [0, 1, 2]
+    assert [r["sample_id"] for r in b_def["results"]] == ["S_100", "S_101", "S_102"]
+    assert [r["label"] for r in b_def["results"]] == [0, 1, 2]
+
+    # 2. Single sample_index
+    r_single = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_id,
+        "pipeline": [],
+        "sample_index": 29,
+    })
+    assert r_single.status_code == 200
+    b_single = r_single.json()
+    assert b_single["preview_count"] == 1
+    assert b_single["results"][0]["sample_index"] == 29
+    assert b_single["results"][0]["sample_id"] == "S_129"
+    assert b_single["results"][0]["label"] == 2
+    assert np.allclose(b_single["results"][0]["original"]["y"], mat[29])
+    assert np.allclose(b_single["results"][0]["processed"]["y"], mat[29])
+
+    # 3. sample_indices deduplication (preserving order) & cap at 25
+    r_dedup = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_id,
+        "pipeline": [],
+        "sample_indices": [15, 3, 15, 29, 3],
+    })
+    assert r_dedup.status_code == 200
+    assert [r["sample_index"] for r in r_dedup.json()["results"]] == [15, 3, 29]
+
+    r_cap = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_id,
+        "pipeline": [],
+        "sample_indices": list(range(30)),
+    })
+    assert r_cap.status_code == 200
+    b_cap = r_cap.json()
+    assert b_cap["preview_count"] == 25
+    assert [r["sample_index"] for r in b_cap["results"]] == list(range(25))
+
+    # 4. Out-of-bounds indices -> 400
+    assert client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_id, "pipeline": [], "sample_index": 30
+    }).status_code == 400
+    assert client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_id, "pipeline": [], "sample_indices": [0, 30]
+    }).status_code == 400
+    assert client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_id, "pipeline": [], "sample_indices": [-1]
+    }).status_code == 400
+
+    # 5. needs_full=True exact row indexing (column-scope z-score on rows 28 and 29)
+    r_col = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_id,
+        "pipeline": [{"name": "normalize_zscore", "params": {"scope": "column"}}],
+        "sample_indices": [28, 29],
+    })
+    assert r_col.status_code == 200
+    b_col = r_col.json()
+    expected_col = normalize_zscore(mat, scope="column")
+    assert b_col["row_mapping_changed"] is False
+    assert b_col["processed_total_samples"] == n_rows
+    assert np.allclose(b_col["results"][0]["processed"]["y"], expected_col[28], atol=1e-5)
+    assert np.allclose(b_col["results"][1]["processed"]["y"], expected_col[29], atol=1e-5)
+
+    # 6. needs_full=True with handle_missing(strategy="drop")
+    orig_loader = DataManager.load_dataset_arrays
+    with monkeypatch.context() as mp:
+        def _loader_with_nan(target_ds_id: str):
+            arr, lbls, rec = orig_loader(target_ds_id)
+            if target_ds_id == ds_id:
+                arr = arr.copy()
+                arr[1, 2] = np.nan
+            return arr, lbls, rec
+
+        mp.setattr(DataManager, "load_dataset_arrays", staticmethod(_loader_with_nan))
+        r_drop = client.post("/api/signals/process_preview", json={
+            "dataset_id": ds_id,
+            "pipeline": [{"name": "handle_missing", "params": {"strategy": "drop"}}],
+            "sample_indices": [0, 1, 2],
+        })
+        assert r_drop.status_code == 200
+        b_drop = r_drop.json()
+        assert b_drop["processed_total_samples"] == n_rows - 1
+        assert b_drop["row_mapping_changed"] is False
+        assert b_drop["results"][0]["dropped"] is False
+        assert np.allclose(b_drop["results"][0]["processed"]["y"], mat[0])
+        assert b_drop["results"][1]["dropped"] is True
+        assert b_drop["results"][1]["processed"] is None
+        assert b_drop["results"][2]["dropped"] is False
+        assert np.allclose(b_drop["results"][2]["processed"]["y"], mat[2])
+
+    # 7. Odd transpose out-of-range safety (5x2 -> 2x5, request sample_indices=[0, 4])
+    mat_5x2 = np.arange(10, dtype=np.float32).reshape(5, 2)
+    csv_5x2 = tmp_path / "transpose_5x2.csv"
+    pd.DataFrame(mat_5x2, columns=["c0", "c1"]).to_csv(csv_5x2, index=False)
+    ds_5x2 = DataManager.register_dataset(
+        project_id=proj_id,
+        name="Transpose 5x2",
+        source_path=csv_5x2,
+        has_header=True,
+    )
+    r_tr = client.post("/api/signals/process_preview", json={
+        "dataset_id": ds_5x2["id"],
+        "pipeline": [{"name": "transpose", "params": {}}],
+        "sample_indices": [0, 4],
+    })
+    assert r_tr.status_code == 200
+    b_tr = r_tr.json()
+    assert b_tr["preview_count"] == 2
+    assert b_tr["processed_total_samples"] == 2
+    assert b_tr["row_mapping_changed"] is True
+    assert np.allclose(b_tr["results"][0]["processed"]["y"], mat_5x2.T[0])
+    assert b_tr["results"][1]["processed"] is None
+    assert np.allclose(b_tr["results"][1]["original"]["y"], mat_5x2[4])
+
+
+def test_api_process_preview_multichannel_and_mcp(tmp_path):
+    """Tests 3D multi-channel (X_seq and 3D data) channel_index selection & MCP preview_signal_pipeline."""
+    import asyncio
+    import json
+    from datetime import datetime, timezone
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.core.database import ensure_default_project, get_db_connection
+    from app.mcp.server import create_mcp_server
+
+    client = TestClient(app)
+    proj_id = ensure_default_project()["id"]
+
+    # Create a multi-channel .npz dataset in tmp_path with X_seq (4, 6, 3) and 2D data = ch 0
+    x_seq = np.zeros((4, 6, 3), dtype=np.float32)
+    for i in range(4):
+        x_seq[i, :, 0] = 10.0 + i
+        x_seq[i, :, 1] = 20.0 + i
+        x_seq[i, :, 2] = 30.0 + i
+    labels = np.array([0, 1, 0, 1], dtype=np.int64)
+    sample_ids = np.array(["MC_0", "MC_1", "MC_2", "MC_3"], dtype=str)
+
+    ds_id = "test_mc_preview_xseq"
+    ds_3d_id = "test_mc_preview_3d_data"
+    npz_path = tmp_path / f"{ds_id}.npz"
+    npz_3d_path = tmp_path / f"{ds_3d_id}.npz"
+    np.savez_compressed(
+        str(npz_path),
+        data=x_seq[:, :, 0],
+        X_seq=x_seq,
+        labels=labels,
+        sample_ids=sample_ids,
+    )
+    np.savez_compressed(str(npz_3d_path), data=x_seq, labels=labels, sample_ids=sample_ids)
+
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection() as conn:
+        conn.execute("DELETE FROM datasets WHERE id IN (?, ?)", (ds_id, ds_3d_id))
+        conn.execute(
+            """
+            INSERT INTO datasets (
+                id, project_id, name, file_path, file_format,
+                row_count, col_count, has_header, label_col, created_at, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ds_id, proj_id, "MC Preview XSeq", str(npz_path), "npz", 4, 6, 0, "label", now, "{}"),
+        )
+        conn.execute(
+            """
+            INSERT INTO datasets (
+                id, project_id, name, file_path, file_format,
+                row_count, col_count, has_header, label_col, created_at, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ds_3d_id, proj_id, "MC Preview 3D Data", str(npz_3d_path), "npz", 4, 6, 0, "label", now, "{}"),
+        )
+        conn.commit()
+
+    try:
+        # Channel 1 on sample_index=2
+        r_ch1 = client.post("/api/signals/process_preview", json={
+            "dataset_id": ds_id,
+            "pipeline": [],
+            "sample_index": 2,
+            "channel_index": 1,
+        })
+        assert r_ch1.status_code == 200
+        b_ch1 = r_ch1.json()
+        assert b_ch1["num_channels"] == 3
+        assert b_ch1["channel_index"] == 1
+        assert b_ch1["results"][0]["sample_id"] == "MC_2"
+        assert b_ch1["results"][0]["label"] == 0
+        assert np.allclose(b_ch1["results"][0]["original"]["y"], x_seq[2, :, 1])
+
+        # Out-of-bounds channel_index -> 400
+        r_ch_bad = client.post("/api/signals/process_preview", json={
+            "dataset_id": ds_id,
+            "pipeline": [],
+            "channel_index": 3,
+        })
+        assert r_ch_bad.status_code == 400
+
+        # 3D data array directly in .npz (no X_seq)
+        r_3d = client.post("/api/signals/process_preview", json={
+            "dataset_id": ds_3d_id,
+            "pipeline": [],
+            "sample_indices": [3],
+            "channel_index": 2,
+        })
+        assert r_3d.status_code == 200
+        b_3d = r_3d.json()
+        assert b_3d["num_channels"] == 3
+        assert b_3d["channel_index"] == 2
+        assert np.allclose(b_3d["results"][0]["original"]["y"], x_seq[3, :, 2])
+
+        # MCP preview_signal_pipeline forwards sample_indices, sample_index, channel_index
+        async def _run_mcp():
+            mcp = create_mcp_server()
+            res = await mcp.call_tool("preview_signal_pipeline", {
+                "dataset_id": ds_id,
+                "pipeline": [],
+                "sample_indices": [1, 3],
+                "channel_index": 2,
+            })
+            if isinstance(res, tuple) and len(res) == 2:
+                content_blocks, structured = res
+                if isinstance(structured, dict) and "result" in structured and len(structured) == 1:
+                    return structured["result"]
+                if structured is not None:
+                    return structured
+                res = content_blocks
+            return json.loads(res[0].text)
+
+        mcp_out = asyncio.run(_run_mcp())
+        assert mcp_out["num_channels"] == 3
+        assert mcp_out["channel_index"] == 2
+        assert [r["sample_index"] for r in mcp_out["results"]] == [1, 3]
+        assert np.allclose(mcp_out["results"][0]["original"]["y"], x_seq[1, :, 2])
+        assert np.allclose(mcp_out["results"][1]["original"]["y"], x_seq[3, :, 2])
+    finally:
+        with get_db_connection() as conn:
+            conn.execute("DELETE FROM datasets WHERE id IN (?, ?)", (ds_id, ds_3d_id))
+            conn.commit()
+
+
+def test_signal_processing_ui_preview_navigation_wiring():
+    """
+    Verifies signal_processing.html preview navigation controls, zero emojis,
+    and Node vm wiring for sample navigation, channel switching, and stale reqSeq guard.
+    """
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    assert node is not None
+
+    tpl_path = Path(__file__).resolve().parents[1] / "app" / "templates" / "signal_processing.html"
+    html = tpl_path.read_text(encoding="utf-8")
+
+    for token in (
+        'id="preview-nav-toolbar"',
+        'id="preview-prev-btn"',
+        'id="preview-sample-input"',
+        'id="preview-total-label"',
+        'id="preview-next-btn"',
+        'id="preview-random-btn"',
+        'id="preview-channel-select"',
+        'id="preview-sample-meta"',
+    ):
+        assert token in html, f"Missing preview navigation token: {token}"
+
+    # Verify zero emojis (non-ASCII surrogate / pictograph ranges)
+    assert not re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", html)
+
+    script_match = re.search(r'{%\s*block scripts\s*%}.*?<script>(.*?)</script>', html, re.S)
+    assert script_match is not None
+    inline_js = script_match.group(1)
+
+    harness = r"""
+const vm = require("vm");
+const inlineJs = process.argv[1];
+const elements = {};
+function makeEl(id) {
+    if (!elements[id]) {
+        elements[id] = {
+            id,
+            value: "",
+            innerHTML: "",
+            textContent: "",
+            checked: false,
+            disabled: false,
+            options: [],
+            classList: {
+                _set: new Set(),
+                add(c) { this._set.add(c); },
+                remove(c) { this._set.delete(c); }
+            },
+            onclick: null,
+            onchange: null,
+            onkeydown: null
+        };
+    }
+    return elements[id];
+}
+
+const fetchCalls = [];
+const chartSeries = [];
+const sandbox = {
+    document: {
+        getElementById: makeEl,
+        querySelectorAll: () => [],
+        addEventListener: () => {}
+    },
+    window: {},
+    fetch: async (url, opts) => {
+        const body = JSON.parse(opts.body);
+        fetchCalls.push({ url, body });
+        const idx = body.sample_indices[0];
+        const ch = body.channel_index || 0;
+        return {
+            ok: true,
+            statusText: "OK",
+            _json: {
+                dataset_id: body.dataset_id,
+                preview_count: 1,
+                total_samples: 5,
+                processed_total_samples: 5,
+                row_mapping_changed: false,
+                num_channels: 2,
+                channel_index: ch,
+                original_shape: [5, 4],
+                processed_shape: [5, 4],
+                results: [{
+                    sample_index: idx,
+                    sample_id: `ID_${idx}`,
+                    label: idx % 2,
+                    dropped: false,
+                    original: { length: 4, y: [1, 2, 3, 4], min: 1, max: 4 },
+                    processed: idx === 4 ? null : { length: 4, y: [0, 1, 2, 3], min: 0, max: 3 }
+                }]
+            }
+        };
+    },
+    SignalML: {
+        currentProjectId: "default",
+        icon: () => "",
+        toast: () => {},
+        safeJson: async (r) => r._json,
+        getThemePalette: () => ({ textMuted: "#888", accent: "#09f" })
+    },
+    Highcharts: {
+        chart: () => ({
+            series: chartSeries,
+            addSeries(s) { chartSeries.push({ ...s, remove() { chartSeries.length = 0; } }); },
+            redraw() {}
+        })
+    },
+    console
+};
+
+const ctx = vm.createContext(sandbox);
+vm.runInContext(inlineJs, ctx);
+
+(async () => {
+    makeEl("proc-dataset-select").value = "ds-1";
+    vm.runInContext("comparisonChart = Highcharts.chart('comparison-chart', {});", ctx);
+    await vm.runInContext("previewPipeline()", ctx);
+
+    // Navigate next -> index 1
+    await makeEl("preview-next-btn").onclick();
+    // Jump via input -> 1-based "5" -> index 4 (where processed === null)
+    makeEl("preview-sample-input").value = "5";
+    await makeEl("preview-sample-input").onchange({ target: makeEl("preview-sample-input") });
+    // Switch channel -> 1
+    makeEl("preview-channel-select").value = "1";
+    await makeEl("preview-channel-select").onchange({ target: makeEl("preview-channel-select") });
+
+    // Wait a tick for async fetches
+    await new Promise(r => setTimeout(r, 20));
+    const state = JSON.parse(JSON.stringify(vm.runInContext("previewState", ctx)));
+    const metaHtml = makeEl("preview-sample-meta").innerHTML;
+    const totalLbl = makeEl("preview-total-label").textContent;
+    console.log(JSON.stringify({ state, fetchCalls, metaHtml, totalLbl, seriesLen: chartSeries.length }));
+})();
+"""
+    proc = subprocess.run(
+        [node, "-e", harness, inline_js],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    out = json.loads(proc.stdout.strip())
+    assert out["state"]["currentIndex"] == 4
+    assert out["state"]["totalSamples"] == 5
+    assert out["state"]["numChannels"] == 2
+    assert out["state"]["channelIndex"] == 1
+    assert out["totalLbl"] == "5"
+    assert [c["body"]["sample_indices"] for c in out["fetchCalls"]] == [[0], [1], [4], [4]]
+    assert out["fetchCalls"][-1]["body"]["channel_index"] == 1
+    assert "ID_4" in out["metaHtml"]
+    assert "No processed output" in out["metaHtml"]
+    # Only original series rendered when processed === null (never crashes)
+    assert out["seriesLen"] == 1
