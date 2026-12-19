@@ -74,7 +74,7 @@ Multi-workspace management: create, switch, duplicate, rename, and delete isolat
 ### 3. Data Manager (`/data-manager`)
 - **Raw Signal Ingestion**: Upload CSV, TXT, TSV, JSON, NPY, NPZ, or ZIP archives (with Zip Slip & Zip Bomb protection), or import from mounted `/data`.
 - **Raw Amplitude Preservation**: Preserves raw signal values without applying premature scaling or categorical one-hot encoding in Data Manager; scaling and filtering are handled in the dedicated **Signal Processing** module.
-- **Interactive Schema & Preview**: Assign column roles (`ID / Key`, `Input (X)`, `Target / Label (y)`, `Ignore / Drop`), configure missing-value strategies (`zero`, `mean`, `ffill`, `drop`), configure Train/Val/Test split ratios, transpose single-column signals, and auto-group multi-prefix sequence columns (`s*`, `a_*`, `dvdt_*`) into 3D `(N, T, C)` tensors for 1D-CNN models.
+- **Interactive Schema & Preview**: Assign column roles (`ID / Key`, `Input (X)`, `Target / Label (y)`, `Ignore / Drop`), configure missing-value strategies (`zero`, `mean`, `ffill`, `drop`), configure Train/Val/Test split ratios, balance class/group distributions, deterministically shuffle rows `N` times (`full`, `within_groups`, or `block` mode with full `source_row_indices` lineage), transpose single-column signals, and auto-group multi-prefix sequence columns (`s*`, `a_*`, `dvdt_*`) into 3D `(N, T, C)` tensors for 1D-CNN models.
 - **Consistent Row & Column Tracking**: Synchronizes `row_count`, `num_rows`, and `total_rows` across registration, updates, previews, and downstream modules.
 
 ### 4. Signal Tagger (`/signal-tagger`)

@@ -421,25 +421,42 @@
             let matchedTest = null;
 
             if (selectedDs) {
-                const selectedMeta = getDatasetMeta(selectedDs);
+                let cursorDs = selectedDs;
                 let originSourceId = null;
+                const visitedIds = new Set();
 
-                if (
-                    selectedMeta.split_info &&
-                    selectedMeta.split_info.split_role === "train" &&
-                    selectedMeta.split_info.source_dataset_id
-                ) {
-                    originSourceId = selectedMeta.split_info.source_dataset_id;
-                } else if (selectedMeta.balance_info && selectedMeta.balance_info.source_dataset_id) {
-                    const parentDs = projectDatasets.find(d => d.id === selectedMeta.balance_info.source_dataset_id);
-                    const parentMeta = getDatasetMeta(parentDs);
+                while (cursorDs && !visitedIds.has(cursorDs.id) && visitedIds.size < 16) {
+                    visitedIds.add(cursorDs.id);
+                    const cursorMeta = getDatasetMeta(cursorDs);
+                    const derivedKind = String(cursorMeta.derived_from_kind || "").toLowerCase();
+                    const shfSrc = cursorMeta.shuffle_info && cursorMeta.shuffle_info.source_dataset_id;
+                    const balSrc = cursorMeta.balance_info && cursorMeta.balance_info.source_dataset_id;
+                    const splInfo = cursorMeta.split_info;
+
                     if (
-                        parentMeta.split_info &&
-                        parentMeta.split_info.split_role === "train" &&
-                        parentMeta.split_info.source_dataset_id
+                        splInfo &&
+                        splInfo.split_role === "train" &&
+                        splInfo.source_dataset_id &&
+                        derivedKind !== "shuffled" &&
+                        derivedKind !== "balanced"
                     ) {
-                        originSourceId = parentMeta.split_info.source_dataset_id;
+                        originSourceId = splInfo.source_dataset_id;
+                        break;
                     }
+                    let nextId = null;
+                    if (derivedKind === "shuffled" && shfSrc) {
+                        nextId = shfSrc;
+                    } else if (derivedKind === "balanced" && balSrc) {
+                        nextId = balSrc;
+                    } else if (shfSrc && (!balSrc || !splInfo)) {
+                        nextId = shfSrc;
+                    } else if (balSrc) {
+                        nextId = balSrc;
+                    } else if (splInfo && splInfo.split_role === "train" && splInfo.source_dataset_id) {
+                        originSourceId = splInfo.source_dataset_id;
+                        break;
+                    }
+                    cursorDs = nextId ? projectDatasets.find(d => d.id === nextId) : null;
                 }
 
                 if (originSourceId) {
@@ -451,14 +468,17 @@
                                 m.split_info.source_dataset_id === originSourceId &&
                                 m.split_info.split_role === role;
                         });
-                        return candidates.find(d => !getDatasetMeta(d).balance_info) || candidates[0] || null;
+                        return candidates.find(d => !getDatasetMeta(d).balance_info && !getDatasetMeta(d).shuffle_info)
+                            || candidates.find(d => !getDatasetMeta(d).balance_info)
+                            || candidates[0]
+                            || null;
                     };
                     matchedVal = findSiblingByRole("val");
                     matchedTest = findSiblingByRole("test");
                 }
 
                 if (!matchedVal || !matchedTest) {
-                    const nameMatch = (selectedDs.name || "").match(/^(.+)_train(?:_balanced(?:_.*)?)?$/i);
+                    const nameMatch = (selectedDs.name || "").match(/^(.+)_train(?:_(?:balanced|shuffled)(?:_.*)?)?$/i);
                     if (nameMatch) {
                         const prefix = nameMatch[1].toLowerCase();
                         if (!matchedVal) {

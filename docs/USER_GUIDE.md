@@ -99,6 +99,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 4. Choose a **Missing Value Strategy** (`zero`, `mean`, `ffill`, or `drop`) and click **Register Dataset** as `raw_sensor_waveforms`.
 5. **Train / Val / Test Split:** Click **Split** on `raw_sensor_waveforms`, set `test_size = 0.20`, `val_size = 0.15`, `seed = 42`, enable **Stratify** (preserves class proportions across splits), and apply to generate `raw_sensor_train`, `raw_sensor_val`, and `raw_sensor_test`.
 6. **Dataset Balancing:** Click **Balance** on `raw_sensor_train`, select `label` as the balance column, choose a strategy (e.g., **`signal_jitter`** with `noise_std = 0.02`, `seed = 42`), inspect the live before/after class count preview, and save as `raw_sensor_train_balanced`.
+7. **Deterministic N-Times Dataset Shuffling:** Click **Shuffle** on any registered dataset to run `n_shuffles` sequential permutation passes (`full`, `within_groups`, or `block` mode) with a configurable `seed`, optional `preserve_head`/`preserve_tail` rows, and `avoid_identity` retry protection. All row-aligned arrays (2D/3D signals, labels, sample IDs, and extra columns) are permuted together and `source_row_indices` is persisted for full lineage tracking.
 
 ### Key Parameters & Tips
 - **Raw Amplitude Preservation:** Data Manager intentionally never scales or one-hot encodes your raw waveforms—keep raw data untouched here and perform normalization/filtering in **Signal Processing** so you can always trace back to true physical amplitudes (`Root Raw`).
@@ -175,7 +176,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 
 ### What It Does
 - **Neural Network Builder (`/nn-builder`):** Visual drag-and-drop Keras Functional API studio with real-time tensor shape inference, parameter counting, 4-way layout orientation (`LR`, `RL`, `TB`, `BT`), grid snapping, **Custom Layer Studio** (Python `keras.layers.Layer` subclasses), **Architecture Wizard**, and one-click Python code export.
-- **Visual Workflow Builder (`/workflow-builder`):** General-purpose DAG pipeline editor connecting `data_source`, preprocessing steps, model training/inference, feature extraction, clustering, PCA, and exports into a single executable graph.
+- **Visual Workflow Builder (`/workflow-builder`):** General-purpose DAG pipeline editor connecting `data_source`, `shuffle_dataset`, preprocessing steps, model training/inference, feature extraction, clustering, PCA, and exports into a single executable graph.
 
 ### Step-by-Step Instructions
 
@@ -334,7 +335,7 @@ Performs unsupervised clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, or d
 ## 11. Research Flow & Signal Lineage (`/research-flow`)
 
 ### What It Does
-**Research Flow & Signal Lineage** visualizes the entire project provenance as an interactive multi-stage SVG DAG (Stage 0 Raw File → Stage 1 Raw Dataset → Stage 2 Processing/Split/Balance → Stage 3 Model & Training → Stage 4 Feature Extraction → Stage 5 Clustering → Stage 6 Sub-Cluster/Merge), generates reproducible **Academic Methods (Markdown/JSON)** reports, and exports **1:1 Aligned Raw Signals + Cluster Labels (CSV/NPZ)**.
+**Research Flow & Signal Lineage** visualizes the entire project provenance as an interactive multi-stage SVG DAG (Stage 0 Raw File → Stage 1 Raw Dataset → Stage 2 Processing/Split/Balance/Shuffle → Stage 3 Model & Training → Stage 4 Feature Extraction → Stage 5 Clustering → Stage 6 Sub-Cluster/Merge), generates reproducible **Academic Methods (Markdown/JSON)** reports, and exports **1:1 Aligned Raw Signals + Cluster Labels (CSV/NPZ)**.
 
 ### Step-by-Step Instructions
 1. Open **Analysis → Research Flow & Lineage** (`/research-flow`).

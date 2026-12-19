@@ -1,4 +1,4 @@
-from typing import Optional, List, Dict, Any, Union
+from typing import Optional, List, Dict, Any, Union, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -89,6 +89,20 @@ class DatasetBalanceRequest(BaseModel):
             raise ValueError("At least one non-empty balance column must be specified.")
         self.balance_columns = cleaned_cols
         return self
+
+
+class DatasetShuffleRequest(BaseModel):
+    n_shuffles: int = Field(default=1, ge=1, le=10000)
+    seed: Optional[int] = Field(default=42, ge=0)
+    mode: Literal["full", "within_groups", "block"] = "full"
+    group_by: Optional[str] = None
+    shuffle_group_order: bool = False
+    block_size: int = Field(default=10, ge=2, le=100000)
+    shuffle_within_blocks: bool = False
+    preserve_head: int = Field(default=0, ge=0)
+    preserve_tail: int = Field(default=0, ge=0)
+    avoid_identity: bool = False
+    name: Optional[str] = None
 
 
 class SequenceGroupSuggestion(BaseModel):

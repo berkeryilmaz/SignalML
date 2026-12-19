@@ -44,6 +44,8 @@ _STAGE_LABELS = {
     "split": "Dataset Split",
     "balance": "Dataset Balancing",
     "balanced": "Dataset Balancing",
+    "shuffle": "Dataset Shuffle",
+    "shuffled": "Dataset Shuffle",
     "workflow_dataset": "Workflow Dataset",
     "model": "Model Architecture",
     "training_run": "Model Training",
@@ -113,6 +115,7 @@ def _dataset_kind_to_node_kind(kind: str) -> str:
         "signal_processed": "signal_processing",
         "split": "split",
         "balanced": "balance",
+        "shuffled": "shuffle",
         "feature_dataset": "feature_dataset",
         "workflow_dataset": "workflow_dataset",
     }
@@ -261,6 +264,15 @@ class LineageService:
                 if binfo.get("n_synthetic"):
                     badges.append(f"{binfo['n_synthetic']} synth")
                 badges.append(str(strat))
+            elif node_kind == "shuffle":
+                shf_info = meta.get("shuffle_info") or {}
+                params["shuffle_info"] = shf_info
+                n_shuf = shf_info.get("n_shuffles", 1)
+                subtitle_parts.append(f"Shuffle: {n_shuf}x")
+                if shf_info.get("seed") is not None:
+                    subtitle_parts.append(f"seed={shf_info['seed']}")
+                badges.append(str(shf_info.get("mode") or "full"))
+                badges.append(f"{n_shuf}x")
             elif node_kind == "feature_dataset":
                 feat_id = meta.get("source_feature_id") or meta.get("feature_id")
                 if feat_id:
@@ -328,6 +340,7 @@ class LineageService:
                     "signal_processing": "preprocess",
                     "split": "split",
                     "balance": "balance",
+                    "shuffle": "shuffle",
                     "workflow": "workflow",
                 }.get(rel, "derive")
                 _add_edge(f"dataset:{parent_ds_id}", f"dataset:{ds_id}", rel, lbl)
@@ -650,6 +663,13 @@ class LineageService:
                 f"{binfo.get('balance_columns') or []} (seed={binfo.get('seed')}, "
                 f"n_before={binfo.get('n_before')}, n_after={binfo.get('n_after')}, "
                 f"n_synthetic={binfo.get('n_synthetic', 0)})."
+            )
+        if nk == "shuffle":
+            shf_info = params.get("shuffle_info") or {}
+            return (
+                f"Shuffled dataset {shf_info.get('n_shuffles', 1)}x using mode='{shf_info.get('mode', 'full')}' "
+                f"(seed={shf_info.get('seed')}, moved_count={shf_info.get('moved_count')}, "
+                f"displacement_mean={shf_info.get('displacement_mean')})."
             )
         if nk == "model":
             return (

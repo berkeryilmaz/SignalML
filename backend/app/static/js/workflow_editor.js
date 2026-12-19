@@ -170,6 +170,24 @@ class WorkflowEditor {
             },
             "Data & I/O"
         );
+        registerWfNode(
+            "shuffle_dataset",
+            "Shuffle Dataset",
+            [{ name: "signals", type: "Signal" }, { name: "labels", type: "Label Array" }],
+            [{ name: "signals", type: "Signal" }, { name: "labels", type: "Label Array" }],
+            {
+                n_shuffles: 1,
+                seed: 42,
+                mode: "full",
+                block_size: 10,
+                shuffle_within_blocks: false,
+                shuffle_group_order: false,
+                preserve_head: 0,
+                preserve_tail: 0,
+                avoid_identity: false
+            },
+            "Data & I/O"
+        );
 
         // 2. Preprocessing
         registerWfNode("fixed_length", "To Fixed Length", [{ name: "signals", type: "Signal" }], [{ name: "signals", type: "Signal" }], { target_length: 512, pad_mode: "constant", truncate_pos: "end" }, "Signal Preprocessing");
@@ -513,6 +531,13 @@ class WorkflowEditor {
                 { value: "hybrid", label: "Hybrid (median target)" },
                 { value: "signal_jitter", label: "Signal Jitter (noise + scale)" },
                 { value: "smote", label: "SMOTE (k-NN interpolation)" }
+            ];
+        }
+        if (propKey === "mode" && nodeType === "shuffle_dataset") {
+            return [
+                { value: "full", label: "Full permutation" },
+                { value: "within_groups", label: "Within groups" },
+                { value: "block", label: "Block shuffle" }
             ];
         }
         return table[propKey] || null;

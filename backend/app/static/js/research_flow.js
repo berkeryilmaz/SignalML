@@ -13,7 +13,7 @@
     const STAGE_TITLES = {
         0: "Stage 0 · Raw File",
         1: "Stage 1 · Raw Dataset",
-        2: "Stage 2 · Processing / Split / Balance",
+        2: "Stage 2 · Processing / Split / Balance / Shuffle",
         3: "Stage 3 · Model & Training",
         4: "Stage 4 · Feature Extraction",
         5: "Stage 5 · Clustering",
@@ -25,6 +25,7 @@
         signal_processing: "#00b8d9",
         split: "#f76b15",
         balance: "#ffc53d",
+        shuffle: "#12a594",
         workflow_dataset: "#3b9eff",
         model: "#8e4ec6",
         training_run: "#b066ff",
