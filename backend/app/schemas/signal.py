@@ -33,6 +33,20 @@ class SignalProcessRequest(BaseModel):
     pipeline: List[PipelineStep]
     save_as_new_dataset: bool = False
     new_dataset_name: Optional[str] = None
+    sample_indices: Optional[List[int]] = Field(
+        default=None,
+        description="0-based sample indices to preview (defaults to [0, 1, 2])",
+    )
+    sample_index: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Single 0-based sample index to preview",
+    )
+    channel_index: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Channel index for 3D multi-channel datasets",
+    )
 
 
 class SignalExportRequest(BaseModel):

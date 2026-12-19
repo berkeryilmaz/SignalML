@@ -92,6 +92,7 @@ Connect any Streamable HTTP MCP client to:
 - **Signal Processing**
   - `list_signal_pipeline_operations`, `get_signal_waveforms`, `preview_signal_pipeline`, `apply_signal_pipeline`, `analyze_group_waveforms`, `export_signal_dataset`
   - `list_saved_signal_pipelines`, `get_saved_signal_pipeline`, `save_signal_pipeline`, `delete_saved_signal_pipeline`
+  - *Preview Navigation & Multi-Channel Support*: `preview_signal_pipeline` accepts optional `sample_indices` (up to 25 0-based indices, defaults to `[0, 1, 2]`), `sample_index` (single 0-based index), and `channel_index` (for 3D multi-channel `.npz` / `X_seq` datasets), returning per-sample `sample_id`, `label`, `dropped`, and dataset metadata (`total_samples`, `processed_total_samples`, `row_mapping_changed`, `num_channels`, `channel_index`).
 - **Neural Network Builder & IDEC**
   - `validate_model_graph`, `build_model`, `list_models`, `get_model`, `update_model`, `freeze_model_layers`, `import_model_from_file`, `export_model_python`, `delete_model`
   - `get_custom_layer_template`, `list_custom_layers`, `create_custom_layer`, `update_custom_layer`, `delete_custom_layer`
