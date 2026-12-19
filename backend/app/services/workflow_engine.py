@@ -796,6 +796,8 @@ class WorkflowEngine:
                         "source_row_indices": composed_sri,
                         "shuffle_info": shuffle_info,
                     }
+                    if src_meta.get("channel_names") is not None:
+                        shuf_meta["channel_names"] = list(src_meta["channel_names"])
                     runtime_meta[nid] = shuf_meta
                     runtime_slot_meta[(nid, 0)] = shuf_meta
                     runtime_slot_meta[(nid, 1)] = shuf_meta

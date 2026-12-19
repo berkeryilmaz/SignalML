@@ -91,8 +91,8 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 95
-        assert len(full_names) == 95
+        assert len(full_tools) == 96
+        assert len(full_names) == 96
         assert "read_export_file" in full_names
         assert "split_dataset" in full_names
         assert "get_dataset_balance_preview" in full_names
@@ -898,7 +898,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 95
+                assert len(tools_res.tools) == 96
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True
