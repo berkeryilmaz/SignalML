@@ -102,8 +102,9 @@ Connect any Streamable HTTP MCP client to:
 - **Feature Extraction**
   - `get_model_layers`, `extract_features`, `list_features`, `rename_feature_set`, `save_features_as_dataset`, `export_features_csv`, `delete_feature_set`
 - **Clustering & Cluster Analysis / Pivot**
-  - `run_clustering`, `run_subclustering`, `get_clustering_tree`, `merge_subclusters`, `merge_clusters`, `reproject_clustering`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_cluster_waveforms_csv`, `export_clustering_csv`, `delete_clustering`
+  - `run_clustering`, `run_subclustering`, `get_clustering_tree`, `merge_subclusters`, `merge_clusters`, `reproject_clustering`, `recompute_clustering_metrics`, `list_clusterings`, `get_clustering_detail`, `get_cluster_group_waveforms`, `export_cluster_waveforms_csv`, `export_clustering_csv`, `delete_clustering`
   - `list_analysis_clusterings`, `get_clustering_analysis_schema`, `get_clustering_analysis_rows`, `compute_clustering_pivot`
+  - *Quality Metrics*: `run_clustering`, `run_subclustering`, `merge_subclusters`, `merge_clusters`, `recompute_clustering_metrics`, and `get_clustering_detail` return universal internal metrics (`silhouette_score`, `silhouette_score_excl_noise`, `silhouette_score_incl_noise`, `davies_bouldin_index`, `calinski_harabasz_score`, `dunn_index`, `xie_beni_index`, `pbm_index`, `inertia_wcss`, `mean_intra_distance`), density-based metrics (`dbcv_score`, `cdbw_score`, `s_dbw_score`, `noise_ratio`), and optional ground-truth metrics (`adjusted_rand_index`, `normalized_mutual_info`). Every metric is guaranteed to be a finite float (4 decimals) or `null`.
 - **Visual Workflow Engine**
   - `get_workflow_node_catalog`, `validate_workflow_graph`, `save_workflow`, `execute_workflow`, `list_workflows`, `get_workflow`, `delete_workflow`
 

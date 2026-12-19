@@ -273,7 +273,12 @@ Performs unsupervised clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, or d
 1. **Run Base Clustering:**
    - Open **Analysis → Clustering & Projection** (`/clustering`).
    - Set **Source Type** to `Feature Set`, select `Latent_Embed_16`, choose `K-Means` with `n_clusters = 3`, `standardize = true`, `reduction_method = PCA`, and click **Run Clustering**.
-   - Review the quality metrics (**Silhouette Score**, **Davies-Bouldin**, **Calinski-Harabasz**, and ground-truth **ARI / NMI**) and explore the interactive 3D/2D projection canvas.
+   - Review the **Clustering quality metrics** panel and explore the interactive 3D/2D projection canvas:
+     - **Primary:** **Silhouette Score** (with optional noise `-1` exclusion toggle).
+     - **Density-based** *(primary focus for `DBSCAN`, `HDBSCAN`, `OPTICS`)*: **DBCV** (`[-1, 1]`, higher is better; log-space core distance + MST density validity for high-D waveforms), **CDbw** (`[0, ∞)`, higher is better; multi-representative compactness × cohesion × separation), **S_Dbw** (`[0, ∞)`, lower is better; scattering + inter-cluster density), and **Noise ratio** (`[0, 1]`, lower is better).
+     - **Partition / K-Means** *(primary focus for `K-Means`, `IDEC`; computed universally on non-noise points for all algorithms)*: **Davies-Bouldin** (lower is better), **Calinski-Harabasz** (higher is better), **Dunn** (higher is better), **Xie-Beni** (lower is better), **PBM** (higher is better), and **Inertia / WCSS** with **mean intra-cluster distance** (`mean d`, lower is better).
+     - **External (ground truth, shown when labels are available):** **ARI** and **NMI**.
+     - For older saved runs created before these metrics were added, click **Recompute metrics** inside the metrics panel to refresh the loaded run, or **Backfill legacy metrics** in **Saved Clustering Runs** to populate missing metrics across the project without altering cluster assignments or projections.
 2. **Reproject (Optional):**
    - Use the **Reproject** controls to switch the same clustering between **PCA**, **t-SNE** (`perplexity`, `max_iter`), and **UMAP** (`n_neighbors`, `min_dist`) without altering cluster assignments.
 3. **Hierarchical Sub-Clustering & Merge:**

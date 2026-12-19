@@ -102,6 +102,7 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         assert "get_clustering_tree" in full_names
         assert "merge_subclusters" in full_names
         assert "merge_clusters" in full_names
+        assert "recompute_clustering_metrics" in full_names
         assert "export_cluster_waveforms_csv" in full_names
         assert "get_project_research_flow" in full_names
         assert "get_entity_lineage" in full_names
@@ -141,6 +142,7 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
             "run_subclustering",
             "merge_subclusters",
             "merge_clusters",
+            "recompute_clustering_metrics",
             "execute_workflow",
             "delete_export_file",
             "export_cluster_waveforms_csv",
