@@ -697,7 +697,11 @@ class DataManager:
             else:
                 with np.load(str(file_path), allow_pickle=False) as npz:
                     keys = list(npz.keys())
-                    data_key = next((k for k in keys if k.lower() in ("data", "x", "signals")), keys[0])
+                    keys_lower = {k.lower(): k for k in keys}
+                    data_key = next(
+                        (keys_lower[cand] for cand in ("x_seq", "data", "x", "signals") if cand in keys_lower),
+                        keys[0],
+                    )
                     data = npz[data_key]
                     if data.ndim == 1:
                         data = data.reshape(1, -1)
@@ -999,7 +1003,10 @@ class DataManager:
 
             # Missing value handling
             if missing_strategy == "drop":
-                valid_mask = np.all(np.isfinite(data), axis=1)
+                if data.ndim > 2:
+                    valid_mask = np.all(np.isfinite(data), axis=tuple(range(1, data.ndim)))
+                else:
+                    valid_mask = np.all(np.isfinite(data), axis=1)
                 data = data[valid_mask]
                 if labels is not None and len(labels) == len(valid_mask):
                     labels = labels[valid_mask]
@@ -1009,10 +1016,15 @@ class DataManager:
                     if len(extra_columns_dict[k_col]) == len(valid_mask):
                         extra_columns_dict[k_col] = [v for v, m in zip(extra_columns_dict[k_col], valid_mask) if m]
             elif missing_strategy == "mean":
-                col_means = np.nanmean(data, axis=0)
-                col_means = np.nan_to_num(col_means, nan=0.0)
-                inds = np.where(~np.isfinite(data))
-                data[inds] = np.take(col_means, inds[1])
+                if data.ndim == 3:
+                    col_means = np.nan_to_num(np.nanmean(data, axis=0), nan=0.0)
+                    inds = np.where(~np.isfinite(data))
+                    data[inds] = col_means[inds[1], inds[2]]
+                else:
+                    col_means = np.nanmean(data, axis=0)
+                    col_means = np.nan_to_num(col_means, nan=0.0)
+                    inds = np.where(~np.isfinite(data))
+                    data[inds] = np.take(col_means, inds[1])
             data = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
             if data.ndim == 1:
@@ -1020,7 +1032,15 @@ class DataManager:
             elif data.ndim == 0:
                 data = data.reshape(1, 1)
 
-            num_rows, num_cols = int(data.shape[0]), int(data.shape[1])
+            X_seq_raw_3d = None
+            seq_channels_raw = 1
+            if data.ndim == 3:
+                num_rows, num_cols, seq_channels_raw = int(data.shape[0]), int(data.shape[1]), int(data.shape[2])
+                X_seq_raw_3d = data.astype(np.float32)
+                data = X_seq_raw_3d[:, :, 0]
+            else:
+                num_rows, num_cols = int(data.shape[0]), int(data.shape[1])
+
             # Input ID Traceability: use extracted_sample_ids if matching row count, else default sample_ids
             if extracted_sample_ids is not None and len(extracted_sample_ids) == num_rows:
                 sample_ids = extracted_sample_ids.astype(str)
@@ -1032,6 +1052,8 @@ class DataManager:
                 "sample_ids": sample_ids,
                 "export_only_columns_json": np.array(json.dumps(export_only_cols))
             }
+            if X_seq_raw_3d is not None:
+                save_dict["X_seq"] = X_seq_raw_3d
             if extra_columns_dict:
                 save_dict["extra_columns_json"] = np.array(json.dumps(extra_columns_dict))
             if labels is not None:
@@ -1045,7 +1067,8 @@ class DataManager:
             np.savez_compressed(str(dest_path), **save_dict)
 
             missing_count = int(np.isnan(data).sum())
-            finite_data = data[np.isfinite(data)]
+            stats_source = X_seq_raw_3d if X_seq_raw_3d is not None else data
+            finite_data = stats_source[np.isfinite(stats_source)]
             if len(finite_data) > 0:
                 summary_stats = {
                     "min": float(np.min(finite_data)),
@@ -1081,6 +1104,13 @@ class DataManager:
                 "has_header": has_header,
                 "sample_ids_count": len(sample_ids)
             }
+            if X_seq_raw_3d is not None:
+                metadata["seq_length"] = num_cols
+                metadata["seq_channels"] = seq_channels_raw
+                metadata["seq_shape"] = list(X_seq_raw_3d.shape)
+                metadata["has_sequence"] = True
+                if "sequence_group_names" not in metadata:
+                    metadata["sequence_group_names"] = [f"ch_{i}" for i in range(seq_channels_raw)]
             if 'id_col_cand' in locals() and id_col_cand:
                 metadata["id_col"] = str(id_col_cand)
             if parsed_split_config:
@@ -1100,9 +1130,18 @@ class DataManager:
                     exclude_cols=exclude_cols,
                     transpose=transpose
                 )
-                num_rows, num_cols = data.shape
+                data = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+                if data.ndim == 3:
+                    num_rows, num_cols, num_channels = int(data.shape[0]), int(data.shape[1]), int(data.shape[2])
+                    X_seq = data.astype(np.float32)
+                    data = X_seq[:, :, 0]
+                else:
+                    if data.ndim == 1:
+                        data = data.reshape(1, -1)
+                    num_rows, num_cols = int(data.shape[0]), int(data.shape[1])
+                    num_channels = 1
+                    X_seq = np.expand_dims(data, axis=-1).astype(np.float32)
                 sample_ids = np.array([str(i) for i in range(num_rows)], dtype=str)
-                X_seq = np.expand_dims(data, axis=-1).astype(np.float32)
                 X_tabular = None
                 y = labels
                 task_type = "classification" if labels is not None else "unsupervised"
@@ -1112,6 +1151,8 @@ class DataManager:
                 pipeline_state = {
                     "sequence_normalization": "none",
                     "seq_len": int(num_cols),
+                    "seq_channels": int(num_channels),
+                    "sequence_group_names": [f"ch_{i}" for i in range(num_channels)],
                     "task_type": task_type,
                     "recommended_activation": recommended_activation,
                     "recommended_loss": recommended_loss,
@@ -1654,6 +1695,13 @@ class DataManager:
                 metadata["split_config"] = parsed_split_config
             if X_seq is not None:
                 metadata["seq_shape"] = list(X_seq.shape)
+                if X_seq.ndim == 3:
+                    metadata["seq_length"] = int(X_seq.shape[1])
+                    metadata["seq_channels"] = int(X_seq.shape[2])
+                    if "sequence_group_names" not in metadata:
+                        metadata["sequence_group_names"] = pipeline_state.get(
+                            "sequence_group_names", [f"ch_{i}" for i in range(int(X_seq.shape[2]))]
+                        )
             if X_tabular is not None:
                 metadata["tabular_shape"] = list(X_tabular.shape)
 
@@ -3741,10 +3789,6 @@ class DataManager:
         elif data is not None and data.ndim >= 2:
             seq_len = int(data.shape[1])
 
-        raw_channels = 1
-        if X_seq is not None and X_seq.ndim == 3:
-            raw_channels = int(X_seq.shape[2])
-
         tabular_dim = 0
         if X_tabular is not None and X_tabular.ndim >= 2:
             tabular_dim = int(X_tabular.shape[1])
@@ -3777,6 +3821,15 @@ class DataManager:
             except Exception:
                 pipeline_state = {}
 
+        raw_channels = 1
+        if X_seq is not None and X_seq.ndim == 3:
+            raw_channels = int(X_seq.shape[2])
+        elif data is not None and data.ndim == 3:
+            raw_channels = int(data.shape[2])
+        else:
+            raw_channels = int(pipeline_state.get("seq_channels") or metadata.get("seq_channels") or 1)
+        raw_channels = max(1, raw_channels)
+
         seq_groups_raw = pipeline_state.get("sequence_groups") or metadata.get("sequence_groups")
         if not seq_groups_raw and metadata.get("schema_config"):
             seq_groups_raw = metadata["schema_config"].get("sequence_groups", [])
@@ -3794,10 +3847,23 @@ class DataManager:
                     "count": sg.get("count", len(sg.get("columns", [])))
                 })
 
+        if sequence_groups and any(sg.get("channel_name") for sg in sequence_groups):
+            channel_names = [str(sg["channel_name"]) for sg in sequence_groups if sg.get("channel_name")]
+        elif pipeline_state.get("sequence_group_names"):
+            channel_names = [str(n) for n in pipeline_state["sequence_group_names"]]
+        elif metadata.get("sequence_group_names"):
+            channel_names = [str(n) for n in metadata["sequence_group_names"]]
+        elif raw_channels > 1:
+            channel_names = [f"ch_{i}" for i in range(raw_channels)]
+        else:
+            channel_names = ["raw"]
+
+        recommended_channels = ["raw_all"] if raw_channels > 1 else ["raw"]
+
         columns = metadata.get("columns", [f"col_{i}" for i in range(seq_len or tabular_dim or 1)])
         tabular_columns = metadata.get("tabular_columns", [f"tab_{i}" for i in range(tabular_dim)]) if tabular_dim > 0 else []
 
-        available_signal_channels = [
+        standard_derived_channels = [
             {"id": "raw", "label": "Raw Signal x(t)", "description": "Original 1D waveform"},
             {"id": "derivative_1", "label": "1st Derivative (dx/dt)", "description": "Central finite difference first derivative"},
             {"id": "derivative_2", "label": "2nd Derivative (d²x/dt²)", "description": "Second derivative (curvature / inflection)"},
@@ -3807,17 +3873,44 @@ class DataManager:
             {"id": "fft_magnitude", "label": "FFT Spectrum", "description": "Frequency domain magnitude profile"}
         ]
 
-        # Add multi-channel group channels (e.g. group:s, group:a, group:dvdt)
-        for sg in sequence_groups:
-            c_name = sg.get("channel_name")
-            if c_name:
-                ch_id = f"group:{c_name}"
-                if not any(c.get("id") == ch_id for c in available_signal_channels):
+        # Preserve exact 7-entry schema for 1-channel datasets with at most 1 sequence group
+        if raw_channels == 1 and len(sequence_groups) <= 1:
+            available_signal_channels = standard_derived_channels
+        else:
+            available_signal_channels = [
+                {
+                    "id": "raw_all",
+                    "label": f"All Dataset Channels ({raw_channels} ch)",
+                    "description": f"All {raw_channels} dataset channels stacked together",
+                    "kind": "dataset_all",
+                    "channel_count": raw_channels,
+                }
+            ]
+            for i in range(raw_channels):
+                sg = sequence_groups[i] if i < len(sequence_groups) else None
+                if sg and sg.get("channel_name"):
+                    c_name = str(sg["channel_name"])
+                    pattern_suffix = f" ({sg.get('pattern', '')})" if sg.get("pattern") else ""
                     available_signal_channels.append({
-                        "id": ch_id,
-                        "label": f"Channel Group: {c_name} ({sg.get('pattern', '')})",
-                        "description": f"Pre-grouped channel '{c_name}' from dataset"
+                        "id": f"group:{c_name}",
+                        "label": f"Channel {i}: {c_name}{pattern_suffix}",
+                        "description": f"Pre-grouped channel '{c_name}' from dataset",
+                        "kind": "dataset",
+                        "channel_index": i,
+                        "channel_name": c_name,
                     })
+                else:
+                    c_name = channel_names[i] if i < len(channel_names) else f"ch_{i}"
+                    available_signal_channels.append({
+                        "id": f"ch:{i}",
+                        "label": f"Channel {i}: {c_name}",
+                        "description": f"Dataset channel index {i}",
+                        "kind": "dataset",
+                        "channel_index": i,
+                        "channel_name": c_name,
+                    })
+            for ch in standard_derived_channels:
+                available_signal_channels.append({**ch, "kind": "derived"})
 
         available_target_sources = [
             {"id": "reconstruction", "label": "Signal Reconstruction (Autoencoder)", "default_loss": "mse", "default_activation": "linear"},
@@ -3835,6 +3928,8 @@ class DataManager:
             "total_rows": n_samples,
             "seq_len": seq_len,
             "raw_channels": raw_channels,
+            "channel_names": channel_names,
+            "recommended_channels": recommended_channels,
             "sequence_groups": sequence_groups,
             "tabular_dim": tabular_dim,
             "has_labels": has_labels,

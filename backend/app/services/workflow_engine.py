@@ -71,6 +71,10 @@ def _unwrap_signal_input(val: Any, meta: Dict[str, Any], sanitize: bool = True) 
             "labels": val.get("labels") if val.get("labels") is not None else meta.get("labels"),
             "sample_ids": val.get("sample_ids") if val.get("sample_ids") is not None else meta.get("sample_ids"),
         }
+        if val.get("X_seq") is not None:
+            merged["X_seq"] = val["X_seq"]
+        if val.get("channel_names") is not None:
+            merged["channel_names"] = val["channel_names"]
         return _coerce_arr(val["data"]), merged
     if isinstance(val, str) and val.strip():
         feats, labs, rec = FeatureExtractor.load_feature_matrix(val.strip())
@@ -189,20 +193,53 @@ class WorkflowEngine:
                         raise ValueError("Data Source node requires a dataset selection.")
 
                     data, labels, record = DataManager.load_dataset_arrays(ds_id)
+                    X_seq_3d = None
+                    channel_names = None
+                    try:
+                        from app.core.config import resolve_storage_path
+                        fp = resolve_storage_path(record.get("file_path"))
+                        if fp and fp.exists() and str(fp).lower().endswith(".npz"):
+                            with np.load(str(fp), allow_pickle=False) as npz:
+                                if "X_seq" in npz and npz["X_seq"].ndim == 3:
+                                    X_seq_3d = npz["X_seq"].astype(np.float32)
+                    except Exception:
+                        X_seq_3d = None
+                    rec_meta = record.get("metadata") or {}
+                    if isinstance(rec_meta, str):
+                        try:
+                            rec_meta = json.loads(rec_meta)
+                        except Exception:
+                            rec_meta = {}
+                    if isinstance(rec_meta, dict):
+                        pstate = rec_meta.get("pipeline_state") or {}
+                        if isinstance(pstate, dict) and pstate.get("sequence_group_names"):
+                            channel_names = [str(c) for c in pstate["sequence_group_names"]]
+                        elif rec_meta.get("sequence_group_names"):
+                            channel_names = [str(c) for c in rec_meta["sequence_group_names"]]
+                    if X_seq_3d is not None and channel_names is None:
+                        channel_names = [f"ch_{i}" for i in range(int(X_seq_3d.shape[2]))]
                     try:
                         sample_ids = DataManager.load_sample_ids(ds_id, expected_count=len(data))
                     except Exception:
                         sample_ids = [str(i) for i in range(len(data))]
-                    runtime_outputs[nid][0] = {"data": data, "labels": labels, "dataset_id": ds_id, "name": record["name"]}
+                    ds_out_payload = {"data": data, "labels": labels, "dataset_id": ds_id, "name": record["name"]}
+                    if X_seq_3d is not None:
+                        ds_out_payload["X_seq"] = X_seq_3d
+                    if channel_names is not None:
+                        ds_out_payload["channel_names"] = channel_names
+                    runtime_outputs[nid][0] = ds_out_payload
                     runtime_meta[nid] = {
                         "source_dataset_id": ds_id,
                         "dataset_id": ds_id,
                         "labels": labels,
                         "sample_ids": sample_ids,
+                        "X_seq": X_seq_3d,
+                        "channel_names": channel_names,
                     }
-                    dim_str = f"{data.shape[1]} dims" if data.ndim >= 2 else "1D"
+                    n_ch = int(X_seq_3d.shape[2]) if (X_seq_3d is not None and X_seq_3d.ndim == 3) else 1
+                    dim_str = f"{data.shape[1]}x{n_ch}" if n_ch > 1 and data.ndim >= 2 else (f"{data.shape[1]} dims" if data.ndim >= 2 else "1D")
                     status_entry["preview"] = f"Loaded '{record['name']}': {len(data)} samples ({dim_str})"
-                    status_entry["metrics"] = {"dataset_id": ds_id, "samples": int(len(data)), "dims": int(data.shape[1]) if data.ndim >= 2 else 1}
+                    status_entry["metrics"] = {"dataset_id": ds_id, "samples": int(len(data)), "dims": int(data.shape[1]) if data.ndim >= 2 else 1, "channels": n_ch}
 
                 # 2. CSV Parser Node
                 elif ntype in ("csv_parser", "CSVParser"):
@@ -1231,25 +1268,35 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Save Processed Dataset requires input signals.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    x_seq_meta = src_meta.get("X_seq")
+                    save_arr = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
                     labels = get_input(1)
                     if labels is None:
                         labels = src_meta.get("labels")
                     ds_name = str(props.get("dataset_name") or "").strip() or f"Workflow Dataset {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+                    extra_meta = {"workflow_node": nid, "purpose": "save_dataset"}
+                    if src_meta.get("channel_names"):
+                        extra_meta["sequence_group_names"] = src_meta["channel_names"]
                     ds_info = model_ops.persist_signal_dataset(
                         project_id=project_id,
-                        data=signals,
+                        data=save_arr,
                         name=ds_name,
                         labels=labels,
                         sample_ids=src_meta.get("sample_ids"),
                         parent_dataset_id=src_meta.get("source_dataset_id"),
-                        extra_metadata={"workflow_node": nid, "purpose": "save_dataset"},
+                        extra_metadata=extra_meta,
                     )
-                    runtime_outputs[nid][0] = {
-                        "data": signals,
-                        "labels": model_ops.coerce_labels(labels, expected=len(signals)),
+                    out_payload = {
+                        "data": save_arr[:, :, 0] if getattr(save_arr, "ndim", 0) == 3 else signals,
+                        "labels": model_ops.coerce_labels(labels, expected=len(save_arr)),
                         "dataset_id": ds_info["dataset_id"],
                         "name": ds_info["name"],
                     }
+                    if getattr(save_arr, "ndim", 0) == 3:
+                        out_payload["X_seq"] = save_arr
+                    if src_meta.get("channel_names"):
+                        out_payload["channel_names"] = src_meta["channel_names"]
+                    runtime_outputs[nid][0] = out_payload
                     runtime_meta[nid] = {
                         **src_meta,
                         "source_dataset_id": ds_info["dataset_id"],
@@ -1279,17 +1326,20 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Train Model requires input signals on slot 0.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    x_seq_meta = src_meta.get("X_seq")
+                    model_sig = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
                     labels = get_input(1)
                     model_in = get_input(2)
                     ref, metrics = model_ops.train_model(
                         project_id=project_id,
-                        signals=signals,
+                        signals=model_sig,
                         props=props,
                         labels=labels,
                         model_input=model_in,
                         source_dataset_id=src_meta.get("source_dataset_id"),
                         sample_ids=src_meta.get("sample_ids"),
                         node_id=nid,
+                        channel_names=src_meta.get("channel_names"),
                     )
                     runtime_outputs[nid][0] = ref
                     runtime_outputs[nid][1] = metrics
@@ -1312,7 +1362,9 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Model Predict requires input signals on slot 1.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
-                    preds, info = model_ops.predict(model_in, signals, props)
+                    x_seq_meta = src_meta.get("X_seq")
+                    model_sig = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
+                    preds, info = model_ops.predict(model_in, model_sig, props, channel_names=src_meta.get("channel_names"))
                     runtime_outputs[nid][0] = preds
                     runtime_meta[nid] = propagate_signal_meta(src_meta)
                     status_entry["metrics"] = sanitize_for_json(info)
@@ -1324,8 +1376,10 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Model Evaluate requires input signals on slot 1.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
+                    x_seq_meta = src_meta.get("X_seq")
+                    model_sig = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
                     labels = get_input(2)
-                    metrics, preds = model_ops.evaluate(model_in, signals, labels, props)
+                    metrics, preds = model_ops.evaluate(model_in, model_sig, labels, props, channel_names=src_meta.get("channel_names"))
                     runtime_outputs[nid][0] = metrics
                     runtime_outputs[nid][1] = preds
                     runtime_meta[nid] = propagate_signal_meta(src_meta)
@@ -1347,15 +1401,18 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Feature Extractor requires input signals on slot 1.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
+                    x_seq_meta = src_meta.get("X_seq")
+                    model_sig = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
                     feats, info = model_ops.extract_features(
                         project_id=project_id,
                         model_input=model_in,
-                        signals=signals,
+                        signals=model_sig,
                         props=props,
                         source_dataset_id=src_meta.get("source_dataset_id"),
                         labels=src_meta.get("labels"),
                         sample_ids=src_meta.get("sample_ids"),
                         node_id=nid,
+                        channel_names=src_meta.get("channel_names"),
                     )
                     runtime_outputs[nid][0] = feats
                     runtime_meta[nid] = {
