@@ -127,6 +127,8 @@ def get_entity_experiment_record(
     entity_type: str,
     entity_id: str,
     lang: str = Query(default="en"),
+    include_model_artifact: bool = Query(default=True),
+    include_dim_reduction: bool = Query(default=True),
 ):
     """Returns the detailed 11-section academic ML Experiment Record (JSON + Markdown)."""
     try:
@@ -134,6 +136,8 @@ def get_entity_experiment_record(
             entity_type=entity_type,
             entity_id=entity_id,
             lang=_normalize_lang(lang),
+            include_model_artifact=include_model_artifact,
+            include_dim_reduction=include_dim_reduction,
         )
     except Exception as exc:
         raise _to_http_exception(exc) from exc
@@ -145,6 +149,8 @@ def get_entity_experiment_record_report(
     entity_id: str,
     format: str = Query(default="pdf"),
     lang: str = Query(default="en"),
+    include_model_artifact: bool = Query(default=True),
+    include_dim_reduction: bool = Query(default=True),
 ):
     """Downloads the 11-section academic ML Experiment Record as PDF, Markdown, or JSON."""
     fmt = str(format or "pdf").strip().lower()
@@ -159,6 +165,8 @@ def get_entity_experiment_record_report(
             entity_type=entity_type,
             entity_id=entity_id,
             lang=norm_lang,
+            include_model_artifact=include_model_artifact,
+            include_dim_reduction=include_dim_reduction,
         )
     except Exception as exc:
         raise _to_http_exception(exc) from exc
@@ -186,7 +194,13 @@ def get_entity_experiment_record_report(
 
     try:
         lineage = LineageService.get_entity_lineage(entity_type, entity_id, lang=norm_lang)
-        pdf_bytes = render_experiment_record_pdf(record, lineage, lang=norm_lang)
+        pdf_bytes = render_experiment_record_pdf(
+            record,
+            lineage,
+            lang=norm_lang,
+            include_model_artifact=include_model_artifact,
+            include_dim_reduction=include_dim_reduction,
+        )
     except Exception as exc:
         raise _to_http_exception(exc) from exc
     return Response(

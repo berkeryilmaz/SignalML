@@ -528,3 +528,121 @@ def test_academic_style_methods_and_experiment_record_en_tr(tmp_path):
     assert ds0_sha_prefix in epdf_tr_txt
 
 
+def test_cluster_count_clean_shapes_optional_sections_and_signal_profiles(tmp_path):
+    """
+    Verify:
+      1. DBSCAN clustering resolves exact integer n_clusters (never '?') in Methods narrative, MD, and PDF.
+      2. Neither Methods narrative nor Experiment Record abstract claims PCA/projection was used for clustering.
+      3. Model architecture shapes strip leading Keras batch placeholder 'None'.
+      4. include_model_artifact=false & include_dim_reduction=false omit Sections 6 & 8 and renumber 1..9 cleanly.
+      5. Section 9 includes cluster_signal_profiles (Mean ± SD stats + mean waveforms) in JSON, MD, and PDF.
+    """
+    ctx = _build_full_multistage_pipeline(tmp_path)
+    sub_id = ctx["sub_id"]
+    client = TestClient(app)
+
+    # 1. Methods narrative & step summaries: no PCA projection claim, no '?' cluster count, no '(None,' in layer table
+    r_lin_tr = client.get(f"/api/lineage/entity/clustering/{sub_id}?lang=tr")
+    assert r_lin_tr.status_code == 200
+    lin_tr = r_lin_tr.json()
+    assert "? küme" not in lin_tr["methods_narrative"]
+    assert "izdüşüm" not in lin_tr["methods_narrative"].lower()
+    assert "boyut indirgeme" not in lin_tr["methods_narrative"].lower()
+    assert "(None," not in lin_tr["methods_markdown"]
+
+    r_lin_en = client.get(f"/api/lineage/entity/clustering/{sub_id}?lang=en")
+    assert r_lin_en.status_code == 200
+    lin_en = r_lin_en.json()
+    assert "k = ?" not in lin_en["methods_narrative"]
+    assert "projection" not in lin_en["methods_narrative"].lower()
+    assert "(None," not in lin_en["methods_markdown"]
+
+    # 2. Experiment Record with optional sections 6 & 8 disabled -> clean 9-section renumbering
+    r_rec9 = client.get(
+        f"/api/lineage/entity/clustering/{sub_id}/experiment-record?lang=tr&include_model_artifact=false&include_dim_reduction=false"
+    )
+    assert r_rec9.status_code == 200
+    rec9 = r_rec9.json()
+    # Full 11 keys remain in JSON for backward compatibility
+    assert set(rec9["sections"].keys()) == set(SECTION_KEYS)
+    assert len(rec9["visible_section_keys"]) == 9
+    assert "model_artifact" not in rec9["visible_section_keys"]
+    assert "dimensionality_reduction" not in rec9["visible_section_keys"]
+    # Clean per-sample shapes (no None) & no projection claim in abstract
+    assert "(None," not in rec9["markdown"]
+    assert "izdüşümü" not in rec9["abstract"].lower()
+    # Renumbered headings 1..9 in Markdown
+    assert "## 6. Özellik Çıkarımı" in rec9["markdown"]
+    assert "## 7. Kümeleme Yapılandırması" in rec9["markdown"]
+    assert "## 9. Çalışma Ortamı" in rec9["markdown"]
+    assert "Model Artefaktı" not in rec9["markdown"]
+    assert "Boyut İndirgeme" not in rec9["markdown"]
+
+    # 3. Cluster Signal Profiles populated in Section 9 (JSON, MD, PDF)
+    cl_last = rec9["sections"]["clustering_configuration"]["clusterings"][-1]
+    csp = cl_last.get("cluster_signal_profiles")
+    assert isinstance(csp, dict) and csp.get("available") is True
+    assert len(csp["profiles"]) >= 1
+    p0 = csp["profiles"][0]
+    assert p0["sample_count"] > 0
+    assert isinstance(p0["mean_waveform"], list) and len(p0["mean_waveform"]) == len(csp["x_axis_indices"])
+    assert "RMS" in rec9["markdown"]
+
+    # 4. 9-Section PDF verification (omits 6 & 8, renumbers 1..9, includes cluster signal profiles & waveform figure)
+    r_pdf9 = client.get(
+        f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report?format=pdf&lang=tr&include_model_artifact=false&include_dim_reduction=false"
+    )
+    assert r_pdf9.status_code == 200
+    pdf9_txt = _extract_pdf_text(r_pdf9.content)
+    assert "9 BÖLÜM" in pdf9_txt
+    assert "Model Artefaktı" not in pdf9_txt
+    assert "Boyut İndirgeme" not in pdf9_txt
+    assert "(None," not in pdf9_txt
+    assert "6. Özellik Çıkarımı" in pdf9_txt
+    assert "7. Kümeleme Yapılandırması" in pdf9_txt
+    assert "9. Çalışma Ortamı" in pdf9_txt
+    assert "RMS" in pdf9_txt
+    assert "Şekil 2." in pdf9_txt or "Şekil 3." in pdf9_txt
+
+    # 5. Density-based DBSCAN clustering resolves exact integer n_clusters (no '?') in Academic Methods
+    proj_id = f"proj-dbscan-ncl-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (proj_id, "DBSCANCountTest", "test", now, now),
+        )
+        conn.commit()
+    csv_path = tmp_path / "dbscan_count.csv"
+    sig_cols = [f"s{i}" for i in range(6)]
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["id"] + sig_cols)
+        for i in range(10):
+            w.writerow([f"A_{i}"] + [f"{1.0 + 0.01 * i:.4f}" for _ in sig_cols])
+        for i in range(10):
+            w.writerow([f"B_{i}"] + [f"{12.0 + 0.01 * i:.4f}" for _ in sig_cols])
+    ds = DataManager.register_dataset(
+        proj_id,
+        "DBSCANSignals",
+        csv_path,
+        has_header=True,
+        schema_config={
+            "columns": {"id": {"role": "id", "type": "categorical"}, **{c: {"role": "input", "type": "sequence"} for c in sig_cols}},
+            "sequence_groups": [{"name": "ch0", "columns": sig_cols, "normalization": "none"}],
+            "sequence_normalization": "none",
+        },
+    )
+    res = ClusteringService.run_clustering(
+        project_id=proj_id, source_type="dataset", source_id=ds["id"],
+        algorithm="dbscan", eps=0.5, min_samples=3, standardize=True, reduction_method="pca",
+    )
+    r_db_lin = client.get(f"/api/lineage/entity/clustering/{res['clustering_id']}?lang=tr")
+    assert r_db_lin.status_code == 200
+    db_lin = r_db_lin.json()
+    assert "? küme" not in db_lin["methods_narrative"]
+    assert "2 küme" in db_lin["methods_narrative"]
+    assert "küme sayısı=2" in db_lin["methods_markdown"]
+
+
+

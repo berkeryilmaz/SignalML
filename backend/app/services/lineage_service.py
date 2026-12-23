@@ -108,12 +108,79 @@ def _raw_file_node_id(filename: str) -> str:
     return f"raw_file:{digest}"
 
 
+_NON_FIXED_CLUSTER_ALGOS = frozenset(
+    {"dbscan", "hdbscan", "optics", "meanshift", "affinity_propagation"}
+)
+
+
 def _format_shape(rows: Optional[int], cols: Optional[int]) -> Optional[str]:
     if rows is None:
         return None
     if cols is not None and cols > 0:
         return f"{int(rows)} × {int(cols)}"
     return f"{int(rows)}"
+
+
+def _resolve_clustering_counts(
+    c_row: Dict[str, Any],
+    params: Dict[str, Any],
+    metrics: Dict[str, Any],
+) -> Tuple[Optional[int], Optional[int], int]:
+    """Resolves `(n_clusters, n_samples, noise_count)` from metrics/params or result NPZ labels."""
+
+    def _to_nonneg_int(val: Any) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            iv = int(val)
+            return iv if iv >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    n_clusters: Optional[int] = None
+    for cand in (
+        metrics.get("n_clusters"),
+        metrics.get("num_clusters"),
+        params.get("n_clusters"),
+        params.get("n_components"),
+    ):
+        parsed = _to_nonneg_int(cand)
+        if parsed is not None:
+            n_clusters = parsed
+            break
+
+    n_samples: Optional[int] = None
+    for cand in (
+        metrics.get("n_samples"),
+        metrics.get("num_samples"),
+    ):
+        parsed = _to_nonneg_int(cand)
+        if parsed is not None:
+            n_samples = parsed
+            break
+
+    noise_count = _to_nonneg_int(metrics.get("noise_count")) or 0
+    algo = str(c_row.get("algorithm") or "").strip().lower()
+    run_kind = str(c_row.get("run_kind") or "standard").strip().lower()
+
+    if (
+        n_clusters is None
+        or algo in _NON_FIXED_CLUSTER_ALGOS
+        or run_kind != "standard"
+    ):
+        rpath = resolve_storage_path(c_row.get("result_path"))
+        if rpath and rpath.exists():
+            try:
+                with np.load(str(rpath), allow_pickle=False) as npz:
+                    if "cluster_labels" in npz.files:
+                        labels = np.asarray(npz["cluster_labels"], dtype=np.int64).reshape(-1)
+                        n_samples = int(len(labels))
+                        n_clusters = len([int(u) for u in np.unique(labels) if int(u) >= 0])
+                        noise_count = int(np.sum(labels == -1))
+            except Exception:
+                pass
+
+    return n_clusters, n_samples, noise_count
 
 
 def _resolve_dataset_npz_path(record: Dict[str, Any]) -> Optional[Path]:
@@ -232,20 +299,57 @@ class LineageService:
                 cleaned[str(k)] = v
             return cleaned
 
+        def _strip_batch_dim(shp: Any) -> Any:
+            if isinstance(shp, (list, tuple)):
+                if not shp:
+                    return shp
+                if all(isinstance(x, (list, tuple)) for x in shp):
+                    return [_strip_batch_dim(sub) for sub in shp]
+                items = list(shp)
+                if len(items) >= 2 and items[0] in (None, -1, "None", "none", "?"):
+                    return items[1:]
+                return items
+            return shp
+
+        def _format_single_shape(sub: Any) -> str:
+            cleaned = _strip_batch_dim(sub)
+            if not isinstance(cleaned, (list, tuple)):
+                return str(cleaned)
+            dims = ["None" if d in (None, -1, "None") else str(d) for d in cleaned]
+            if len(dims) == 1:
+                return f"({dims[0]},)"
+            return "(" + ", ".join(dims) + ")"
+
         def _format_shape_val(shp: Any) -> Optional[str]:
             if shp is None:
                 return None
             if isinstance(shp, str):
-                return shp.strip() or None
+                s = shp.strip()
+                if not s:
+                    return None
+
+                def _clean_match(m: re.Match) -> str:
+                    inner = m.group(1)
+                    parts = [p.strip() for p in inner.split(",") if p.strip() != ""]
+                    if len(parts) >= 2 and parts[0] in ("None", "none", "-1", "?"):
+                        parts = parts[1:]
+                    if not parts:
+                        return "()"
+                    if len(parts) == 1:
+                        return f"({parts[0]},)"
+                    return "(" + ", ".join(parts) + ")"
+
+                if s.startswith("[") and s.endswith("]") and ("[" in s[1:-1] or "(" in s[1:-1]):
+                    inner_matches = list(re.finditer(r"[\(\[]([^\(\)\[\]]+)[\)\]]", s[1:-1]))
+                    if inner_matches:
+                        return ", ".join(_clean_match(m) for m in inner_matches)
+                return re.sub(r"[\(\[]([^\(\)\[\]]+)[\)\]]", _clean_match, s)
             if isinstance(shp, (list, tuple)):
                 if not shp:
                     return None
                 if all(isinstance(x, (list, tuple)) for x in shp):
-                    return ", ".join(
-                        "(" + ", ".join("None" if d in (None, -1) else str(d) for d in sub) + ")"
-                        for sub in shp
-                    )
-                return "(" + ", ".join("None" if d in (None, -1) else str(d) for d in shp) + ")"
+                    return ", ".join(_format_single_shape(sub) for sub in shp)
+                return _format_single_shape(shp)
             return str(shp)
 
         # First pass: collect output shapes & names by node_id
@@ -338,12 +442,15 @@ class LineageService:
         non_trainable_params = int(model_row.get("non_trainable_params") or summary.get("non_trainable_params") or 0)
         total_params = int(summary.get("total_params") or (trainable_params + non_trainable_params))
 
-        input_shapes = summary.get("input_shapes")
-        if input_shapes is None and summary.get("input_shape") is not None:
-            input_shapes = [summary.get("input_shape")]
-        output_shapes = summary.get("output_shapes")
-        if output_shapes is None and summary.get("output_shape") is not None:
-            output_shapes = [summary.get("output_shape")]
+        raw_input_shapes = summary.get("input_shapes")
+        if raw_input_shapes is None and summary.get("input_shape") is not None:
+            raw_input_shapes = [summary.get("input_shape")]
+        raw_output_shapes = summary.get("output_shapes")
+        if raw_output_shapes is None and summary.get("output_shape") is not None:
+            raw_output_shapes = [summary.get("output_shape")]
+
+        input_shapes = [_strip_batch_dim(s) for s in raw_input_shapes] if isinstance(raw_input_shapes, (list, tuple)) else []
+        output_shapes = [_strip_batch_dim(s) for s in raw_output_shapes] if isinstance(raw_output_shapes, (list, tuple)) else []
 
         return {
             "layer_count": len(architecture_layers),
@@ -734,13 +841,18 @@ class LineageService:
                 node_kind = "clustering"
                 stage = 6
 
-            n_clusters = metrics.get("n_clusters") or params.get("n_clusters")
+            n_clusters, n_samples, noise_count = _resolve_clustering_counts(c, params, metrics)
             sil = metrics.get("silhouette_score")
-            red_method = params.get("reduction_method") or "pca"
             custom_name = params.get("name")
-            label = str(custom_name).strip() if custom_name else f"{algo.upper()} ({n_clusters} cl)" if n_clusters else algo.upper()
+            label = (
+                str(custom_name).strip()
+                if custom_name
+                else (f"{algo.upper()} ({n_clusters} cl)" if n_clusters is not None else algo.upper())
+            )
 
-            sub_parts = [algo.upper(), str(red_method).upper()]
+            sub_parts = [algo.upper()]
+            if n_clusters is not None:
+                sub_parts.append(f"{n_clusters} cl")
             if isinstance(sil, (int, float)):
                 sub_parts.append(f"sil={sil:.3f}")
 
@@ -749,6 +861,35 @@ class LineageService:
                 badges.append(run_kind)
             if h_depth > 0:
                 badges.append(f"depth {h_depth}")
+
+            node_params = {
+                **params,
+                "algorithm": algo,
+                "source_type": c.get("source_type"),
+                "source_id": c.get("source_id"),
+                "run_kind": run_kind,
+                "hierarchy_depth": h_depth,
+                "parent_clusters": parent_clusters,
+            }
+            if n_clusters is not None:
+                node_params["n_clusters"] = n_clusters
+
+            node_metrics = dict(metrics)
+            if n_clusters is not None and node_metrics.get("n_clusters") is None:
+                node_metrics["n_clusters"] = n_clusters
+            if n_samples is not None and node_metrics.get("n_samples") is None:
+                node_metrics["n_samples"] = n_samples
+            if noise_count > 0 and node_metrics.get("noise_count") is None:
+                node_metrics["noise_count"] = noise_count
+
+            if n_samples is not None and n_clusters is not None:
+                shape_str = f"{n_samples} × {n_clusters} cl"
+            elif n_samples is not None:
+                shape_str = f"{n_samples} samples"
+            elif n_clusters is not None:
+                shape_str = f"{n_clusters} cl"
+            else:
+                shape_str = None
 
             c_node = {
                 "id": f"clustering:{cid}",
@@ -759,18 +900,10 @@ class LineageService:
                 "subtitle": " · ".join(sub_parts),
                 "stage": stage,
                 "created_at": c.get("created_at"),
-                "params": {
-                    **params,
-                    "algorithm": algo,
-                    "source_type": c.get("source_type"),
-                    "source_id": c.get("source_id"),
-                    "run_kind": run_kind,
-                    "hierarchy_depth": h_depth,
-                    "parent_clusters": parent_clusters,
-                },
-                "metrics": metrics,
+                "params": node_params,
+                "metrics": node_metrics,
                 "badges": badges,
-                "shape": f"{metrics.get('n_samples', '?')} × {n_clusters or '?'} cl" if metrics.get("n_samples") else None,
+                "shape": shape_str,
             }
             _add_node(c_node)
 
@@ -1008,17 +1141,30 @@ class LineageService:
             )
         if nk in ("clustering", "subclustering", "merged_clustering"):
             algo = str(params.get("algorithm", "clustering")).upper()
-            red = str(params.get("reduction_method", "pca")).upper()
-            n_cl = metrics.get("n_clusters", params.get("n_clusters", "?"))
+            n_cl = metrics.get("n_clusters")
+            if n_cl is None:
+                n_cl = metrics.get("num_clusters")
+            if n_cl is None:
+                n_cl = params.get("n_clusters")
+            if n_cl is None:
+                n_cl = params.get("n_components")
             sil = metrics.get("silhouette_score")
-            sil_txt = f", Silhouette={sil:.4f}" if isinstance(sil, (int, float)) else ""
             if is_tr:
                 kind_tr = {"clustering": "kümeleme", "subclustering": "alt kümeleme", "merged_clustering": "birleştirilmiş kümeleme"}.get(nk, nk)
-                return f"{algo} algoritması ile {kind_tr} gerçekleştirildi (küme sayısı={n_cl}, izdüşüm={red}{sil_txt})."
-            return (
-                f"Performed {nk} via {algo} "
-                f"(n_clusters={n_cl}, projection={red}{sil_txt})."
-            )
+                detail_parts: List[str] = []
+                if n_cl is not None:
+                    detail_parts.append(f"küme sayısı={n_cl}")
+                if isinstance(sil, (int, float)):
+                    detail_parts.append(f"Silhouette={sil:.4f}")
+                detail_txt = f" ({', '.join(detail_parts)})" if detail_parts else ""
+                return f"{algo} algoritması ile doğrudan öznitelik/sinyal uzayında {kind_tr} gerçekleştirildi{detail_txt}."
+            detail_parts = []
+            if n_cl is not None:
+                detail_parts.append(f"n_clusters={n_cl}")
+            if isinstance(sil, (int, float)):
+                detail_parts.append(f"Silhouette={sil:.4f}")
+            detail_txt = f" ({', '.join(detail_parts)})" if detail_parts else ""
+            return f"Performed {nk} via {algo} directly on the feature/signal space{detail_txt}."
         return str(node.get("subtitle") or label or "")
 
     @staticmethod
@@ -1138,8 +1284,13 @@ class LineageService:
                     feat_desc = f"Latent feature embeddings ({fshape}) were extracted from intermediate layer `{ly}`."
             elif nk in ("clustering", "subclustering", "merged_clustering"):
                 algo = str(params.get("algorithm") or "clustering").upper()
-                red = str(params.get("reduction_method") or "pca").upper()
-                n_cl = metrics.get("n_clusters", params.get("n_clusters", "?"))
+                n_cl = metrics.get("n_clusters")
+                if n_cl is None:
+                    n_cl = metrics.get("num_clusters")
+                if n_cl is None:
+                    n_cl = params.get("n_clusters")
+                if n_cl is None:
+                    n_cl = params.get("n_components")
                 sil = metrics.get("silhouette_score")
                 sil_part = (
                     (f" ve ortalama Silhouette katsayısı {sil:.4f} olarak hesaplanmıştır" if is_tr else f", achieving a mean Silhouette coefficient of {sil:.4f}")
@@ -1147,14 +1298,20 @@ class LineageService:
                     else ""
                 )
                 if is_tr:
-                    clust_desc = (
-                        f"Son aşamada {red} boyut indirgeme eşliğinde {algo} kümeleme uygulanarak "
-                        f"{n_cl} küme belirlenmiştir{sil_part}."
-                    )
+                    if n_cl is not None:
+                        clust_desc = (
+                            f"Son aşamada doğrudan öznitelik/sinyal uzayında {algo} kümeleme uygulanarak "
+                            f"{n_cl} küme belirlenmiştir{sil_part}."
+                        )
+                    else:
+                        clust_desc = (
+                            f"Son aşamada doğrudan öznitelik/sinyal uzayında {algo} kümeleme uygulanmıştır{sil_part}."
+                        )
                 else:
+                    k_part = f" (k = {n_cl})" if n_cl is not None else ""
                     clust_desc = (
-                        f"Finally, unsupervised partitioning was executed with {algo} (k = {n_cl}) paired with "
-                        f"{red} projection{sil_part}."
+                        f"Finally, unsupervised partitioning was executed with {algo}{k_part} "
+                        f"directly on the feature/signal space{sil_part}."
                     )
 
         if preproc_ops:

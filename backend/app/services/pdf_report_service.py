@@ -396,6 +396,89 @@ def _humanize_key(key: str) -> str:
     return str(key or "").replace("_", " ").strip().title()
 
 
+def _is_batch_placeholder(dim: Any) -> bool:
+    """Return True if a leading tensor dimension is a batch placeholder."""
+    if dim is None:
+        return True
+    if isinstance(dim, bool):
+        return False
+    if isinstance(dim, int):
+        return dim == -1
+    if isinstance(dim, float):
+        return dim == -1.0
+    s = str(dim).strip().strip("'\"").lower()
+    return s in ("none", "null", "-1", "?")
+
+
+def _format_single_shape_dims(dims: Sequence[Any]) -> str:
+    cleaned = list(dims)
+    if len(cleaned) >= 2 and _is_batch_placeholder(cleaned[0]):
+        cleaned = cleaned[1:]
+    elif len(cleaned) == 1 and _is_batch_placeholder(cleaned[0]):
+        return "()"
+    parts: List[str] = []
+    for d in cleaned:
+        if d is None:
+            parts.append("None")
+        elif isinstance(d, bool):
+            parts.append(str(d))
+        elif isinstance(d, int):
+            parts.append(str(d))
+        elif isinstance(d, float) and d.is_integer():
+            parts.append(str(int(d)))
+        else:
+            parts.append(str(d).strip().strip("'\""))
+    if not parts:
+        return "—"
+    if len(parts) == 1:
+        return f"({parts[0]},)"
+    return f"({', '.join(parts)})"
+
+
+_TENSOR_SHAPE_STR_RE = re.compile(r"[\(\[]\s*([^\(\)\[\]]+)\s*[\)\]]")
+
+
+def _format_tensor_shapes(val: Any) -> str:
+    """Format Keras/model tensor shapes as clean per-sample tuples (leading batch dim stripped)."""
+    if val is None:
+        return "—"
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return "—"
+        if any(isinstance(x, (list, tuple)) for x in val):
+            formatted = [
+                _format_tensor_shapes(x)
+                for x in val
+                if x not in (None, "", [], ())
+            ]
+            formatted = [f for f in formatted if f and f != "—"]
+            return ", ".join(formatted) if formatted else "—"
+        return _format_single_shape_dims(val)
+    if isinstance(val, dict):
+        if not val:
+            return "—"
+        parts = []
+        for k, v in val.items():
+            fv = _format_tensor_shapes(v)
+            if fv != "—":
+                parts.append(f"{k}: {fv}")
+        return ", ".join(parts) if parts else "—"
+    s = str(val).strip()
+    if not s or s.lower() in ("—", "-", "none", "null", "n/a"):
+        return "—"
+    matches = _TENSOR_SHAPE_STR_RE.findall(s)
+    if matches:
+        formatted = []
+        for grp in matches:
+            toks = [t.strip() for t in grp.split(",") if t.strip() != ""]
+            if not toks:
+                continue
+            formatted.append(_format_single_shape_dims(toks))
+        if formatted:
+            return ", ".join(formatted)
+    return s
+
+
 def _utc_now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
@@ -1577,6 +1660,271 @@ def _build_training_history_chart(
 
 
 # ---------------------------------------------------------------------------
+# Vector Figure 3: Publication-Grade Cluster Mean Waveforms Chart
+# ---------------------------------------------------------------------------
+
+_CLUSTER_WAVEFORM_COLORS: Tuple[str, ...] = (
+    "#1e40af",
+    "#b91c1c",
+    "#15803d",
+    "#b45309",
+    "#6d28d9",
+    "#0f766e",
+    "#be185d",
+    "#374151",
+    "#0369a1",
+    "#4d7c0f",
+)
+
+_CLUSTER_WAVEFORM_DASHES: Tuple[Optional[List[float]], ...] = (
+    None,
+    None,
+    None,
+    None,
+    None,
+    [5, 2],
+    [2, 2],
+    [6, 2, 1.5, 2],
+    [4, 2],
+    [3, 1.5],
+)
+
+
+def _fmt_profile_stat(val: Any) -> str:
+    fv = _to_finite_float(val)
+    if fv is None:
+        return "—"
+    if fv == 0.0:
+        return "0"
+    if abs(fv) < 1e-3 or abs(fv) >= 1e5:
+        return f"{fv:.2e}"
+    return f"{fv:.4g}"
+
+
+def _build_cluster_mean_waveforms_chart(
+    profiles_info: Dict[str, Any],
+    max_width: float = CONTENT_WIDTH,
+    lang: str = "en",
+) -> Optional[Drawing]:
+    """
+    Build a publication-grade ReportLab vector chart showing mean signal waveforms
+    per cluster (up to 10 clusters, colorblind-safe palette + dash patterns for
+    clusters 5+ for grayscale print readability).
+    """
+    _register_unicode_fonts()
+    if not isinstance(profiles_info, dict) or not profiles_info.get("available"):
+        return None
+    raw_profiles = profiles_info.get("profiles")
+    if not isinstance(raw_profiles, list) or not raw_profiles:
+        return None
+
+    raw_x = profiles_info.get("x_axis_indices")
+    sig_len_val = _to_finite_float(profiles_info.get("signal_length"))
+    sig_len = int(sig_len_val) if (sig_len_val is not None and sig_len_val > 1) else None
+
+    series: List[Tuple[str, List[Tuple[float, float]]]] = []
+    for p in raw_profiles:
+        if len(series) >= 10:
+            break
+        if not isinstance(p, dict):
+            continue
+        wf = p.get("mean_waveform")
+        if not isinstance(wf, list) or not wf:
+            continue
+
+        pts: List[Tuple[float, float]] = []
+        use_raw_x = isinstance(raw_x, list) and len(raw_x) == len(wf)
+        for i, y_raw in enumerate(wf):
+            yv = _to_finite_float(y_raw)
+            if yv is None:
+                continue
+            if use_raw_x:
+                xv = _to_finite_float(raw_x[i])
+                if xv is None:
+                    xv = float(i)
+            elif sig_len is not None and len(wf) > 1 and len(wf) != sig_len:
+                xv = i * (float(sig_len - 1) / float(len(wf) - 1))
+            else:
+                xv = float(i)
+            pts.append((xv, yv))
+
+        if not pts:
+            continue
+        lbl = str(p.get("label") or f"Cluster {p.get('cluster_id', len(series))}").strip()
+        series.append((lbl, pts))
+
+    if not series:
+        return None
+
+    draw_w = float(max_width)
+    draw_h = 188.0
+    pad_l = 52.0
+    pad_r = 16.0
+    pad_b = 30.0
+    plot_w = max(80.0, draw_w - pad_l - pad_r)
+
+    # Pre-wrap legend items above the plot area (max 4 per row so curves never get obscured)
+    leg_fs = 6.0
+    swatch_w = 13.0
+    swatch_gap = 3.0
+    item_gap = 9.0
+    max_lbl_w = 88.0
+    leg_rows: List[List[Tuple[str, int, float]]] = []
+    curr_row: List[Tuple[str, int, float]] = []
+    curr_row_w = 0.0
+    leg_inner_max_w = max(120.0, plot_w - 10.0)
+
+    for s_idx, (lbl, _) in enumerate(series):
+        fit_lbl = _fit_text_to_width(lbl, FONT_SANS, leg_fs, max_lbl_w)
+        item_w = swatch_w + swatch_gap + _measure_text(fit_lbl, FONT_SANS, leg_fs)
+        needed = item_w if not curr_row else (item_gap + item_w)
+        if curr_row and (len(curr_row) >= 4 or curr_row_w + needed > leg_inner_max_w):
+            leg_rows.append(curr_row)
+            curr_row = [(fit_lbl, s_idx, item_w)]
+            curr_row_w = item_w
+        else:
+            curr_row.append((fit_lbl, s_idx, item_w))
+            curr_row_w += needed
+    if curr_row:
+        leg_rows.append(curr_row)
+
+    leg_row_h = 10.0
+    leg_box_h = len(leg_rows) * leg_row_h + 4.5
+    top_margin = 6.0
+    y_lbl_h = 11.5
+    pad_t = top_margin + leg_box_h + 3.5 + y_lbl_h + 2.5
+    plot_h = max(60.0, draw_h - pad_t - pad_b)
+
+    all_x = [x for _, pts in series for x, _ in pts]
+    all_y = [y for _, pts in series for _, y in pts]
+
+    x_min_raw, x_max_raw = min(all_x), max(all_x)
+    if abs(x_max_raw - x_min_raw) < 1e-12:
+        x_min, x_max = x_min_raw - 0.5, x_max_raw + 0.5
+    else:
+        x_min, x_max = x_min_raw, x_max_raw
+    x_span = max(1e-12, x_max - x_min)
+
+    y_min_raw, y_max_raw = min(all_y), max(all_y)
+    if abs(y_max_raw - y_min_raw) < 1e-12:
+        pad_val = max(abs(y_min_raw) * 0.15, 0.05)
+        y_min, y_max = y_min_raw - pad_val, y_max_raw + pad_val
+    else:
+        margin_y = (y_max_raw - y_min_raw) * 0.08
+        y_min, y_max = y_min_raw - margin_y, y_max_raw + margin_y
+    y_span = max(1e-12, y_max - y_min)
+
+    def _map_x(xv: float) -> float:
+        return pad_l + ((xv - x_min) / x_span) * plot_w
+
+    def _map_y(yv: float) -> float:
+        return pad_b + ((yv - y_min) / y_span) * plot_h
+
+    d = Drawing(draw_w, draw_h)
+    d.add(Rect(0, 0, draw_w, draw_h, rx=2, ry=2, fillColor=COLOR_WHITE, strokeColor=COLOR_RULE_LIGHT, strokeWidth=0.65))
+
+    is_tr = _normalize_lang(lang) == "tr"
+    y_axis_lbl = "Genlik" if is_tr else "Amplitude"
+    x_axis_lbl = "Sinyal İndeksi" if is_tr else "Signal Index"
+
+    # Legend box cleanly above the Y-axis label and plot area
+    leg_box_y = draw_h - top_margin - leg_box_h
+    d.add(
+        Rect(
+            pad_l,
+            leg_box_y,
+            plot_w,
+            leg_box_h,
+            rx=1.5,
+            ry=1.5,
+            fillColor=COLOR_ABSTRACT_BG,
+            strokeColor=COLOR_RULE_LIGHT,
+            strokeWidth=0.55,
+        )
+    )
+    for r_idx, row_items in enumerate(leg_rows):
+        row_total_w = sum(w for _, _, w in row_items) + item_gap * max(0, len(row_items) - 1)
+        cx = pad_l + max(5.0, (plot_w - row_total_w) / 2.0)
+        ry_mid = leg_box_y + leg_box_h - 2.25 - (r_idx + 0.5) * leg_row_h
+        for fit_lbl, s_idx, item_w in row_items:
+            col = colors.HexColor(_CLUSTER_WAVEFORM_COLORS[s_idx % len(_CLUSTER_WAVEFORM_COLORS)])
+            dash = _CLUSTER_WAVEFORM_DASHES[s_idx % len(_CLUSTER_WAVEFORM_DASHES)]
+            line_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.35}
+            if dash:
+                line_kwargs["strokeDashArray"] = dash
+            d.add(Line(cx, ry_mid, cx + swatch_w, ry_mid, **line_kwargs))
+            d.add(
+                String(
+                    cx + swatch_w + swatch_gap,
+                    ry_mid - 2.0,
+                    fit_lbl,
+                    fontName=FONT_SANS,
+                    fontSize=leg_fs,
+                    fillColor=COLOR_CHARCOAL,
+                )
+            )
+            cx += item_w + item_gap
+
+    # Y-axis label placed cleanly between legend and plot area
+    d.add(String(pad_l, pad_b + plot_h + 3.8, y_axis_lbl, fontName=FONT_SERIF_BOLD, fontSize=7.2, fillColor=COLOR_INK))
+
+    # Dashed horizontal gridlines & 5 Y ticks
+    n_y_ticks = 5
+    for i in range(n_y_ticks):
+        frac = i / float(n_y_ticks - 1)
+        yv = y_min + frac * y_span
+        py = pad_b + frac * plot_h
+        if i > 0:
+            d.add(Line(pad_l, py, pad_l + plot_w, py, strokeColor=COLOR_RULE_LIGHT, strokeWidth=0.5, strokeDashArray=[2, 2]))
+        d.add(Line(pad_l - 3.0, py, pad_l, py, strokeColor=COLOR_INK, strokeWidth=0.6))
+        lbl = f"{yv:.2e}" if (abs(yv) > 0 and (abs(yv) < 1e-3 or abs(yv) >= 1e4)) else f"{yv:.4g}"
+        d.add(String(pad_l - 5.5, py - 2.2, lbl, fontName=FONT_MONO, fontSize=6.1, fillColor=COLOR_CHARCOAL, textAnchor="end"))
+
+    # 5-6 X ticks
+    if abs(x_max_raw - x_min_raw) < 1e-12:
+        x_tick_vals = [x_min_raw]
+    else:
+        n_x_ticks = 6
+        x_tick_vals = [x_min_raw + (i / float(n_x_ticks - 1)) * (x_max_raw - x_min_raw) for i in range(n_x_ticks)]
+
+    seen_x_labels: set = set()
+    for xt in x_tick_vals:
+        if abs(xt - round(xt)) < 1e-6 or (x_max_raw - x_min_raw) >= 10:
+            xt_lbl = str(int(round(xt)))
+        else:
+            xt_lbl = f"{xt:.3g}"
+        if xt_lbl in seen_x_labels:
+            continue
+        seen_x_labels.add(xt_lbl)
+        px = _map_x(xt)
+        d.add(Line(px, pad_b - 3.0, px, pad_b, strokeColor=COLOR_INK, strokeWidth=0.6))
+        d.add(String(px, pad_b - 11.5, xt_lbl, fontName=FONT_MONO, fontSize=6.1, fillColor=COLOR_CHARCOAL, textAnchor="middle"))
+
+    # Left & bottom publication spines
+    d.add(Line(pad_l, pad_b, pad_l + plot_w, pad_b, strokeColor=COLOR_INK, strokeWidth=0.85))
+    d.add(Line(pad_l, pad_b, pad_l, pad_b + plot_h, strokeColor=COLOR_INK, strokeWidth=0.85))
+    d.add(String(pad_l + plot_w / 2.0, 6.5, x_axis_lbl, fontName=FONT_SERIF_BOLD, fontSize=7.2, fillColor=COLOR_INK, textAnchor="middle"))
+
+    # Plot cluster mean waveforms
+    for s_idx, (_, pts) in enumerate(series):
+        col = colors.HexColor(_CLUSTER_WAVEFORM_COLORS[s_idx % len(_CLUSTER_WAVEFORM_COLORS)])
+        dash = _CLUSTER_WAVEFORM_DASHES[s_idx % len(_CLUSTER_WAVEFORM_DASHES)]
+        if len(pts) >= 2:
+            flat_pts: List[float] = []
+            for xv, yv in pts:
+                flat_pts.extend([_map_x(xv), _map_y(yv)])
+            pl_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.25}
+            if dash:
+                pl_kwargs["strokeDashArray"] = dash
+            d.add(PolyLine(flat_pts, **pl_kwargs))
+        else:
+            xv, yv = pts[0]
+            d.add(Circle(_map_x(xv), _map_y(yv), 2.0, fillColor=col, strokeColor=COLOR_WHITE, strokeWidth=0.4))
+
+    return d
+
+
+# ---------------------------------------------------------------------------
 # Specialized Academic Booktabs Table Renderers
 # ---------------------------------------------------------------------------
 
@@ -1604,8 +1952,8 @@ def _render_architecture_layers_table(
             str(layer.get("index", idx)),
             str(layer.get("name") or f"layer_{idx}"),
             str(layer.get("layer_type") or layer.get("type") or "Layer"),
-            str(layer.get("input_shape") or "—"),
-            str(layer.get("output_shape") or "—"),
+            _format_tensor_shapes(layer.get("input_shape")),
+            _format_tensor_shapes(layer.get("output_shape")),
             str(layer.get("activation") or "—"),
             f"{params_val:,}",
             tr_txt,
@@ -2085,9 +2433,9 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
 
             if isinstance(arch_layers, list) and arch_layers:
                 cap = (
-                    f"{st_title} katman bazlı model mimarisi."
+                    f"{st_title} katman bazlı model mimarisi (yığın boyutu hariç örnek bazlı tensör şekilleri)."
                     if is_tr
-                    else f"Layer-by-layer neural architecture of {st_title}."
+                    else f"Layer-by-layer neural architecture of {st_title} (per-sample tensor shapes excluding batch dimension)."
                 )
                 story.append(_make_table_caption(counters, cap, styles=styles, lang=norm_lang))
                 story.append(_render_architecture_layers_table(arch_layers, styles=styles, lang=norm_lang))
@@ -2172,9 +2520,12 @@ def _render_experiment_section_body(
     styles: Dict[str, ParagraphStyle],
     counters: Dict[str, int],
     lang: str = "en",
+    section_num: Optional[int] = None,
 ) -> List[Any]:
-    """Dedicated academic booktabs renderers for all 11 ML Experiment Record sections."""
+    """Dedicated academic booktabs renderers for all ML Experiment Record sections."""
     is_tr = _normalize_lang(lang) == "tr"
+    default_sec_nums = {k: i for i, (k, _, _) in enumerate(_EXPERIMENT_SECTIONS, 1)}
+    sec_n = section_num if section_num is not None else default_sec_nums.get(sec_key, 0)
     is_empty, reason = _is_section_empty(sec_data)
     if is_empty:
         return [_make_na_callout(styles, lang=lang, reason=reason)]
@@ -2283,7 +2634,7 @@ def _render_experiment_section_body(
             order_no = st.get("order", idx)
             st_label = str(st.get("stage_label") or _stage_label(str(st.get("node_kind") or ""), lang))
             st_name = str(st.get("name") or st.get("dataset_name") or st.get("output_dataset_id") or f"Stage {order_no}")
-            flowables.append(Paragraph(_esc(f"2.{order_no}  {st_label}: {st_name}"), styles["h2"]))
+            flowables.append(Paragraph(_esc(f"{sec_n}.{order_no}  {st_label}: {st_name}"), styles["h2"]))
 
             meta_bits = [
                 f"{'Giriş -> Çıkış' if is_tr else 'Input -> Output'}: {st.get('input_dataset_id') or 'root'} -> {st.get('output_dataset_id') or '—'}"
@@ -2327,7 +2678,7 @@ def _render_experiment_section_body(
 
         for idx, mdl in enumerate(models, 1):
             m_name = str(mdl.get("name") or mdl.get("model_id") or f"Model {idx}")
-            flowables.append(Paragraph(_esc(f"3.{idx}  {m_name}"), styles["h2"]))
+            flowables.append(Paragraph(_esc(f"{sec_n}.{idx}  {m_name}"), styles["h2"]))
 
             summary_items = [
                 ("Model ID", mdl.get("model_id") or "—"),
@@ -2336,7 +2687,10 @@ def _render_experiment_section_body(
                 ("Toplam Parametre" if is_tr else "Total Parameters", mdl.get("total_params") or 0),
                 ("Eğitilebilir Parametre" if is_tr else "Trainable Parameters", mdl.get("trainable_params") or 0),
                 ("Eğitilemez Parametre" if is_tr else "Non-Trainable Parameters", mdl.get("non_trainable_params") or 0),
-                ("Giriş / Çıkış Şekli" if is_tr else "Input / Output Shapes", f"{_format_value(mdl.get('input_shapes'), 60)} -> {_format_value(mdl.get('output_shapes'), 60)}"),
+                (
+                    "Giriş / Çıkış Şekli" if is_tr else "Input / Output Shapes",
+                    f"{_format_tensor_shapes(mdl.get('input_shapes'))} -> {_format_tensor_shapes(mdl.get('output_shapes'))}",
+                ),
             ]
             cap_s = f"{m_name} mimari özeti." if is_tr else f"Architectural summary of {m_name}."
             flowables.append(_make_table_caption(counters, cap_s, styles=styles, lang=lang))
@@ -2345,7 +2699,11 @@ def _render_experiment_section_body(
 
             layers = mdl.get("layers") or mdl.get("architecture_layers") or []
             if isinstance(layers, list) and layers:
-                cap_l = f"{m_name} katman bazlı mimari tablosu." if is_tr else f"Layer-by-layer specification of {m_name}."
+                cap_l = (
+                    f"{m_name} katman bazlı mimari tablosu (yığın boyutu hariç örnek bazlı tensör şekilleri)."
+                    if is_tr
+                    else f"Layer-by-layer specification of {m_name} (per-sample tensor shapes excluding batch dimension)."
+                )
                 flowables.append(_make_table_caption(counters, cap_l, styles=styles, lang=lang))
                 flowables.append(_render_architecture_layers_table(layers, styles=styles, lang=lang))
                 flowables.append(Spacer(1, 5))
@@ -2361,7 +2719,7 @@ def _render_experiment_section_body(
 
         for idx, run in enumerate(runs, 1):
             rid = str(run.get("training_run_id") or f"run_{idx}")
-            flowables.append(Paragraph(_esc(f"4.{idx}  {'Eğitim Koşusu' if is_tr else 'Training Run'}: {rid}"), styles["h2"]))
+            flowables.append(Paragraph(_esc(f"{sec_n}.{idx}  {'Eğitim Koşusu' if is_tr else 'Training Run'}: {rid}"), styles["h2"]))
 
             sp = run.get("split_configuration") if isinstance(run.get("split_configuration"), dict) else {}
             sp_info = sp.get("split_info") if isinstance(sp.get("split_info"), dict) else {}
@@ -2423,7 +2781,7 @@ def _render_experiment_section_body(
         for idx, entry in enumerate(entries, 1):
             rid = str(entry.get("training_run_id") or entry.get("model_name") or f"Run {idx}")
             if len(entries) > 1:
-                flowables.append(Paragraph(_esc(f"5.{idx}  {'Eğitim Koşusu' if is_tr else 'Training Run'}: {rid}"), styles["h2"]))
+                flowables.append(Paragraph(_esc(f"{sec_n}.{idx}  {'Eğitim Koşusu' if is_tr else 'Training Run'}: {rid}"), styles["h2"]))
 
             best_ep = entry.get("best_epoch")
             best_ep_int: Optional[int] = None
@@ -2566,6 +2924,14 @@ def _render_experiment_section_body(
         if not reds:
             return [_make_na_callout(styles, lang=lang)]
 
+        note_txt = (
+            "Not: 2B/3B boyut indirgeme yalnızca arayüzde görsel önizleme amacıyla hesaplanmıştır; kümeleme girdisi olarak kullanılmamıştır."
+            if is_tr
+            else "Note: 2D/3D projection is computed solely for visual preview in the UI and is not used as an input to clustering."
+        )
+        flowables.append(Paragraph(f"<i>{_esc(note_txt)}</i>", styles["muted"]))
+        flowables.append(Spacer(1, 2))
+
         cap = (
             "Boyut indirgeme, özellik ölçekleme ve açıklanan varyans oranları."
             if is_tr
@@ -2624,7 +2990,7 @@ def _render_experiment_section_body(
 
         for idx, cl in enumerate(clusts, 1):
             cname = str(cl.get("name") or cl.get("clustering_id") or f"Clustering {idx}")
-            flowables.append(Paragraph(_esc(f"9.{idx}  {cname}"), styles["h2"]))
+            flowables.append(Paragraph(_esc(f"{sec_n}.{idx}  {cname}"), styles["h2"]))
 
             inp = cl.get("input_data_ref") or {}
             nr = cl.get("noise_records") or {}
@@ -2667,6 +3033,76 @@ def _render_experiment_section_body(
                     )
                 )
                 flowables.append(Spacer(1, 5))
+
+            profiles_info = cl.get("cluster_signal_profiles")
+            if isinstance(profiles_info, dict) and profiles_info.get("available"):
+                profiles = [p for p in (profiles_info.get("profiles") or []) if isinstance(p, dict)]
+                if profiles:
+                    src_name = str(profiles_info.get("signal_source_name") or ("Ham Sinyal" if is_tr else "Signal Source"))
+                    is_raw = bool(profiles_info.get("is_root_raw"))
+                    if is_tr:
+                        src_kind = f"ham kaynak: {src_name}" if is_raw else f"aktif sinyal kaynağı: {src_name}"
+                        prof_cap = f"Küme sinyal profilleri (Ort. ± SS; {cname}; {src_kind})."
+                        p_hdr = ["Küme", "N", "Ort. ± SS", "RMS ± SS", "Tepe |x| ± SS", "Min / Maks", "Tepe İnd."]
+                    else:
+                        src_kind = f"raw source: {src_name}" if is_raw else f"active signal source: {src_name}"
+                        prof_cap = f"Cluster signal profiles (Mean ± SD; {cname}; {src_kind})."
+                        p_hdr = ["Cluster", "N", "Mean ± SD", "RMS ± SD", "Peak |x| ± SD", "Min / Max", "Peak Idx"]
+
+                    def _fmt_mean_sd(mean_v: Any, sd_v: Any) -> str:
+                        mv = _to_finite_float(mean_v)
+                        sv = _to_finite_float(sd_v)
+                        if mv is None:
+                            return "—"
+                        m_s = _fmt_profile_stat(mv)
+                        if sv is None:
+                            return m_s
+                        return f"{m_s} ± {_fmt_profile_stat(sv)}"
+
+                    p_rows: List[List[str]] = []
+                    for prof in profiles:
+                        sc_v = prof.get("sample_count")
+                        sc_str = f"{int(sc_v):,}" if sc_v is not None else "—"
+                        min_s = _fmt_profile_stat(prof.get("min_val"))
+                        max_s = _fmt_profile_stat(prof.get("max_val"))
+                        minmax_str = "—" if (min_s == "—" and max_s == "—") else f"{min_s} / {max_s}"
+                        pi_v = prof.get("peak_index")
+                        pi_str = f"{int(pi_v):,}" if pi_v is not None else "—"
+                        p_rows.append([
+                            str(prof.get("label") or f"Cluster {prof.get('cluster_id', '')}"),
+                            sc_str,
+                            _fmt_mean_sd(prof.get("mean_val"), prof.get("mean_val_std")),
+                            _fmt_mean_sd(prof.get("rms_mean"), prof.get("rms_std")),
+                            _fmt_mean_sd(prof.get("peak_abs_mean"), prof.get("peak_abs_std")),
+                            minmax_str,
+                            pi_str,
+                        ])
+
+                    flowables.append(_make_table_caption(counters, prof_cap, styles=styles, lang=lang))
+                    flowables.append(
+                        _make_table(
+                            p_hdr,
+                            p_rows,
+                            [70, 35, 81, 81, 82, 96, CONTENT_WIDTH - 445],
+                            styles=styles,
+                            right_align_cols=[1, 2, 3, 4, 5, 6],
+                            bold_first_col=True,
+                        )
+                    )
+                    flowables.append(Spacer(1, 6))
+
+                    wf_chart = _build_cluster_mean_waveforms_chart(profiles_info, max_width=CONTENT_WIDTH, lang=lang)
+                    if wf_chart is not None:
+                        trunc_note = ""
+                        if len(profiles) > 10:
+                            trunc_note = "; ilk 10 küme gösterilmiştir" if is_tr else "; first 10 clusters shown"
+                        fig_cap = (
+                            f"Küme bazlı ortalama sinyal dalga formları ({cname}; {src_kind}{trunc_note})."
+                            if is_tr
+                            else f"Mean cluster signal waveforms ({cname}; {src_kind}{trunc_note})."
+                        )
+                        flowables.append(_make_figure_block(counters, fig_cap, wf_chart, styles=styles, lang=lang))
+                        flowables.append(Spacer(1, 5))
         return flowables
 
     # ------------------------------------------------------------------
@@ -2887,9 +3323,12 @@ def render_experiment_record_pdf(
     record: Dict[str, Any],
     lineage: Dict[str, Any],
     lang: str = "en",
+    include_model_artifact: Optional[bool] = None,
+    include_dim_reduction: Optional[bool] = None,
 ) -> bytes:
     """
-    Render the 11-section academic Experiment Record PDF from
+    Render the academic Experiment Record PDF (up to 11 sections with dynamic
+    sequential renumbering when optional sections are excluded) from
     `ExperimentRecordService.build_experiment_record(...)` and `lineage`.
     Returns raw PDF bytes.
     """
@@ -2897,6 +3336,15 @@ def render_experiment_record_pdf(
     is_tr = norm_lang == "tr"
     record = record if isinstance(record, dict) else {}
     lineage = lineage if isinstance(lineage, dict) else {}
+    opts = record.get("options") if isinstance(record.get("options"), dict) else {}
+    inc_art = opts.get("include_model_artifact", True) if include_model_artifact is None else bool(include_model_artifact)
+    inc_dr = opts.get("include_dim_reduction", True) if include_dim_reduction is None else bool(include_dim_reduction)
+    visible_sections = [
+        sec
+        for sec in _EXPERIMENT_SECTIONS
+        if (sec[0] != "model_artifact" or inc_art)
+        and (sec[0] != "dimensionality_reduction" or inc_dr)
+    ]
     target_node = lineage.get("target_node") if isinstance(lineage.get("target_node"), dict) else {}
     entity_label = str(
         record.get("entity_name")
@@ -2940,10 +3388,11 @@ def render_experiment_record_pdf(
     story: List[Any] = []
 
     # 1. Centered Academic Manuscript Title Block + Abstract + Summary Strip
+    n_vis = len(visible_sections)
     kicker = (
-        "SIGNALML TEKRARLANABİLİR ML DENEY KAYDI (11 BÖLÜM)"
+        f"SIGNALML TEKRARLANABİLİR ML DENEY KAYDI ({n_vis} BÖLÜM)"
         if is_tr
-        else "SIGNALML REPRODUCIBLE ML EXPERIMENT RECORD (11-SECTION)"
+        else f"SIGNALML REPRODUCIBLE ML EXPERIMENT RECORD ({n_vis}-SECTION)"
     )
     header_meta = [
         ("Proje" if is_tr else "Project", project_name),
@@ -2981,14 +3430,21 @@ def render_experiment_record_pdf(
         story.append(_make_na_callout(styles, lang=norm_lang))
     story.append(Spacer(1, 6))
 
-    # 3. All 11 Numbered Academic Sections in Exact Order
+    # 3. Visible Numbered Academic Sections with Dynamic Sequential Renumbering
     # Note: Do NOT wrap multi-row tables in KeepTogether; rely on keepWithNext=True on headings/captions + repeatRows=1.
-    for sec_key, title_en, title_tr in _EXPERIMENT_SECTIONS:
-        sec_title = title_tr if is_tr else title_en
+    for vis_idx, (sec_key, title_en, title_tr) in enumerate(visible_sections, 1):
+        raw_title = title_tr if is_tr else title_en
+        clean_title = re.sub(r"^\d+\.\s*", "", raw_title)
+        sec_title = f"{vis_idx}. {clean_title}"
         sec_data = sections.get(sec_key)
         header_flowables = _make_section_header(sec_title, styles)
         body_flowables = _render_experiment_section_body(
-            sec_key, sec_data, styles=styles, counters=counters, lang=norm_lang
+            sec_key,
+            sec_data,
+            styles=styles,
+            counters=counters,
+            lang=norm_lang,
+            section_num=vis_idx,
         )
         story.extend(header_flowables)
         story.extend(body_flowables)

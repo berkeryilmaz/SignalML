@@ -51,6 +51,8 @@
         methodsViewMode: "paper", // "paper" | "markdown"
         recordViewMode: "structured", // "structured" | "markdown"
         paperPrintMode: false,
+        includeModelArtifact: false,
+        includeDimReduction: false,
         // SVG layout & viewport state
         layout: {
             width: 900,
@@ -82,6 +84,19 @@
     /* ------------------------------------------------------------------------
      * Helpers
      * ------------------------------------------------------------------------ */
+
+    function buildRecordQueryParams(extraParams = {}) {
+        const params = [];
+        Object.entries(extraParams || {}).forEach(([k, v]) => {
+            if (v !== undefined && v !== null) {
+                params.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+            }
+        });
+        params.push(`lang=${encodeURIComponent(state.reportLang || "en")}`);
+        params.push(`include_model_artifact=${state.includeModelArtifact ? "true" : "false"}`);
+        params.push(`include_dim_reduction=${state.includeDimReduction ? "true" : "false"}`);
+        return params.join("&");
+    }
 
     function esc(val) {
         if (typeof SignalML !== "undefined" && typeof SignalML.escapeHtml === "function") {
@@ -405,12 +420,13 @@
         setDropdownValue(entityType, entityId);
 
         const langQ = encodeURIComponent(state.reportLang || "en");
+        const recQ = buildRecordQueryParams();
         const etEnc = encodeURIComponent(entityType);
         const eidEnc = encodeURIComponent(entityId);
 
         const [lineageRes, recordRes] = await Promise.allSettled([
             SignalML.api(`/api/lineage/entity/${etEnc}/${eidEnc}?lang=${langQ}`),
-            SignalML.api(`/api/lineage/entity/${etEnc}/${eidEnc}/experiment-record?lang=${langQ}`),
+            SignalML.api(`/api/lineage/entity/${etEnc}/${eidEnc}/experiment-record?${recQ}`),
         ]);
 
         if (state.activeEntityType !== entityType || state.activeEntityId !== entityId) return;
@@ -463,12 +479,13 @@
         const et = state.activeEntityType;
         const eid = state.activeEntityId;
         const langQ = encodeURIComponent(norm);
+        const recQ = buildRecordQueryParams();
         const etEnc = encodeURIComponent(et);
         const eidEnc = encodeURIComponent(eid);
 
         const [lineageRes, recordRes] = await Promise.allSettled([
             SignalML.api(`/api/lineage/entity/${etEnc}/${eidEnc}?lang=${langQ}`),
-            SignalML.api(`/api/lineage/entity/${etEnc}/${eidEnc}/experiment-record?lang=${langQ}`),
+            SignalML.api(`/api/lineage/entity/${etEnc}/${eidEnc}/experiment-record?${recQ}`),
         ]);
 
         if (state.activeEntityType !== et || state.activeEntityId !== eid || state.reportLang !== norm) return;
@@ -482,6 +499,28 @@
 
         renderRecipeTab();
         renderMethodsTab();
+        renderExperimentRecordTab();
+    }
+
+    async function reloadExperimentRecord() {
+        if (!state.activeEntityType || !state.activeEntityId) {
+            renderExperimentRecordTab();
+            return;
+        }
+        const et = state.activeEntityType;
+        const eid = state.activeEntityId;
+        const etEnc = encodeURIComponent(et);
+        const eidEnc = encodeURIComponent(eid);
+        try {
+            const rec = await SignalML.api(
+                `/api/lineage/entity/${etEnc}/${eidEnc}/experiment-record?${buildRecordQueryParams()}`
+            );
+            if (state.activeEntityType !== et || state.activeEntityId !== eid) return;
+            state.activeExperimentRecord = rec;
+        } catch (err) {
+            if (state.activeEntityType !== et || state.activeEntityId !== eid) return;
+            toast(`Failed to reload experiment record: ${err.message || "Unknown error"}`, "error");
+        }
         renderExperimentRecordTab();
     }
 
@@ -743,6 +782,7 @@
     function buildDagSvgContents(svgEl, layout, options = {}) {
         const pal = getPalette(options.forceTheme);
         const isExport = Boolean(options.isExport);
+        const isOrthogonal = state.mode === "isolated";
         const bgColor = options.backgroundColor || pal.surface1;
         const highlight = isExport ? null : computeConnectedPathSet(state.selectedNodeId, layout.edges);
 
@@ -874,7 +914,7 @@
         });
         viewport.appendChild(colsGroup);
 
-        // 2. Edges (obstacle-aware cubic Bézier & clean vertical connectors)
+        // 2. Edges (rectangular orthogonal in Isolated mode; obstacle-aware cubic Bézier in Overview mode)
         const edgesGroup = createSvgEl("g", { class: "rf-edges-layer" });
         let skipLaneIdx = 0;
         layout.edges.forEach((e) => {
@@ -906,10 +946,17 @@
                     const y1 = e.src.y + e.src.h / 2;
                     const x2 = e.tgt.x + e.tgt.w;
                     const y2 = e.tgt.y + e.tgt.h / 2;
-                    const loopX = x1 + 32;
-                    pathD = `M ${x1} ${y1} C ${loopX} ${y1}, ${loopX} ${y2}, ${x2} ${y2}`;
-                    midX = loopX - 4;
-                    midY = (y1 + y2) / 2;
+                    if (isOrthogonal) {
+                        const ox = x1 + 28;
+                        pathD = `M ${x1} ${y1} L ${ox} ${y1} L ${ox} ${y2} L ${x2} ${y2}`;
+                        midX = ox;
+                        midY = (y1 + y2) / 2;
+                    } else {
+                        const loopX = x1 + 32;
+                        pathD = `M ${x1} ${y1} C ${loopX} ${y1}, ${loopX} ${y2}, ${x2} ${y2}`;
+                        midX = loopX - 4;
+                        midY = (y1 + y2) / 2;
+                    }
                 }
             } else {
                 const forward = e.tgt.x >= e.src.x;
@@ -940,11 +987,21 @@
                     const sy = e.src.y + e.src.h;
                     const tx = e.tgt.x + e.tgt.w / 2;
                     const ty = e.tgt.y + e.tgt.h + 2;
-                    const c1y = laneY;
-                    const c2y = laneY;
-                    pathD = `M ${sx} ${sy} C ${sx} ${c1y}, ${tx} ${c2y}, ${tx} ${ty}`;
-                    midX = (sx + tx) / 2;
-                    midY = laneY - 6;
+                    if (isOrthogonal) {
+                        pathD = `M ${sx} ${sy} L ${sx} ${laneY} L ${tx} ${laneY} L ${tx} ${ty}`;
+                        midX = (sx + tx) / 2;
+                        midY = laneY - 8;
+                    } else {
+                        const c1y = laneY;
+                        const c2y = laneY;
+                        pathD = `M ${sx} ${sy} C ${sx} ${c1y}, ${tx} ${c2y}, ${tx} ${ty}`;
+                        midX = (sx + tx) / 2;
+                        midY = laneY - 6;
+                    }
+                } else if (isOrthogonal) {
+                    midX = (x1 + x2) / 2;
+                    midY = (y1 + y2) / 2;
+                    pathD = `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}`;
                 } else {
                     const dx = Math.max(40, Math.abs(x2 - x1) * 0.48);
                     const c1x = forward ? x1 + dx : x1 - dx;
@@ -1028,7 +1085,7 @@
                         y: n.y - 3,
                         width: n.w + 6,
                         height: n.h + 6,
-                        rx: 10,
+                        rx: isOrthogonal ? 5 : 10,
                         fill: "none",
                         stroke: pal.accent,
                         "stroke-width": "2.2",
@@ -1044,7 +1101,7 @@
                     y: n.y,
                     width: n.w,
                     height: n.h,
-                    rx: 8,
+                    rx: isOrthogonal ? 3 : 8,
                     fill: pal.surface2,
                     stroke: isSelected ? pal.accent : pal.borderDefault,
                     "stroke-width": isSelected ? "1.6" : "1.1",
@@ -1058,7 +1115,7 @@
                     y: n.y,
                     width: 5,
                     height: n.h,
-                    rx: 2,
+                    rx: isOrthogonal ? 1 : 2,
                     fill: accent,
                 })
             );
@@ -1668,6 +1725,67 @@
         return truncateText(String(val), maxLen);
     }
 
+    function formatTensorShape(val) {
+        if (val === null || val === undefined || val === "") return "—";
+        const isBatchDim = (d) => {
+            if (d === null || d === undefined || d === -1) return true;
+            const s = String(d).trim().toLowerCase();
+            return s === "none" || s === "null" || s === "-1" || s === "?";
+        };
+        const formatDimArr = (arr) => {
+            if (!Array.isArray(arr) || arr.length === 0) return "—";
+            const cleaned = arr.length > 1 && isBatchDim(arr[0]) ? arr.slice(1) : arr.slice();
+            if (cleaned.length === 0) return "—";
+            const strs = cleaned.map((d) => (d === null || d === undefined ? "?" : String(d).trim()));
+            return strs.length === 1 ? `(${strs[0]},)` : `(${strs.join(", ")})`;
+        };
+
+        if (Array.isArray(val)) {
+            if (val.length === 0) return "—";
+            if (val.every((x) => Array.isArray(x))) {
+                return val.map(formatDimArr).join(", ");
+            }
+            if (val.every((x) => typeof x === "string" && /[\(\[]/.test(x))) {
+                return val.map(formatTensorShape).join(", ");
+            }
+            return formatDimArr(val);
+        }
+
+        if (typeof val === "string") {
+            let s = val.trim();
+            if (!s || s === "—" || s === "N/A") return "—";
+            if (s.startsWith("[")) {
+                try {
+                    const parsed = JSON.parse(s);
+                    if (Array.isArray(parsed)) return formatTensorShape(parsed);
+                } catch (_err) {
+                    // Fallback to regex tuple parsing below
+                }
+            }
+            if (s.startsWith("[") && s.endsWith("]") && s.includes("(")) {
+                s = s.slice(1, -1).trim();
+            }
+            const groupMatches = [];
+            const re = /[\(\[]\s*([^\(\)\[\]]*?)\s*[\)\]]/g;
+            let m;
+            while ((m = re.exec(s)) !== null) {
+                const parts = m[1]
+                    .split(",")
+                    .map((p) => p.trim())
+                    .filter((p) => p.length > 0);
+                if (parts.length > 0) {
+                    groupMatches.push(formatDimArr(parts));
+                }
+            }
+            if (groupMatches.length > 0) {
+                return groupMatches.join(", ");
+            }
+            return s;
+        }
+
+        return formatAcademicVal(val, 60);
+    }
+
     function renderBooktabsTable(headers, rows, opts = {}) {
         const rightCols = new Set(opts.rightCols || []);
         const monoCols = new Set(opts.monoCols || []);
@@ -1731,8 +1849,8 @@
                 ly.index !== undefined && ly.index !== null ? String(ly.index) : String(idx + 1),
                 ly.name || ly.id || `layer_${idx + 1}`,
                 ly.layer_type || ly.type || "—",
-                ly.input_shape ? formatAcademicVal(ly.input_shape, 40) : "—",
-                ly.output_shape ? formatAcademicVal(ly.output_shape, 40) : "—",
+                ly.input_shape ? formatTensorShape(ly.input_shape) : "—",
+                ly.output_shape ? formatTensorShape(ly.output_shape) : "—",
                 ly.activation || "—",
                 Number.isFinite(paramsNum) ? paramsNum.toLocaleString("en-US") : "0",
                 trainable,
@@ -1874,6 +1992,152 @@
                     <text x="${padL}" y="16" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${isTr ? "Kayıp (Loss)" : "Loss"}</text>
                     <text x="${padL + plotW / 2}" y="${H - 6}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${isTr ? "Epok (Epoch)" : "Epoch"}</text>
                     ${legSvg}
+                </svg>
+                <div class="rf-figure-caption"><strong>${figLbl} ${figNum}.</strong> ${esc(capTxt)}</div>
+            </div>
+        `;
+    }
+
+    function buildClusterWaveformsSvgHtml(profilesInfo, isTr, figNum, clName) {
+        const profiles = Array.isArray(profilesInfo && profilesInfo.profiles) ? profilesInfo.profiles : [];
+        const plottable = profiles.filter((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0);
+        if (plottable.length === 0) return "";
+
+        const COLORS = ["#1e40af", "#b91c1c", "#15803d", "#b45309", "#6d28d9", "#0f766e", "#be185d", "#374151"];
+        const W = 680;
+        const padL = 66;
+        const padR = 24;
+        const colsPerRow = 4;
+        const legendRows = Math.max(1, Math.ceil(plottable.length / colsPerRow));
+        const padT = 18 + legendRows * 16 + 10;
+        const plotH = 190;
+        const padB = 40;
+        const H = padT + plotH + padB;
+        const plotW = W - padL - padR;
+
+        const xIndices = Array.isArray(profilesInfo.x_axis_indices) ? profilesInfo.x_axis_indices : null;
+        const seriesList = plottable.map((p, idx) => {
+            const wf = p.mean_waveform;
+            const useCustomX = xIndices && xIndices.length === wf.length;
+            const pts = [];
+            wf.forEach((yv, i) => {
+                const numY = Number(yv);
+                if (!Number.isFinite(numY)) return;
+                const xv = useCustomX && Number.isFinite(Number(xIndices[i])) ? Number(xIndices[i]) : i;
+                pts.push([xv, numY]);
+            });
+            return {
+                profile: p,
+                color: COLORS[idx % COLORS.length],
+                pts,
+            };
+        }).filter((s) => s.pts.length > 0);
+
+        if (seriesList.length === 0) return "";
+
+        let xMin = Infinity;
+        let xMax = -Infinity;
+        let yMin = Infinity;
+        let yMax = -Infinity;
+        seriesList.forEach((s) => {
+            s.pts.forEach(([x, y]) => {
+                if (x < xMin) xMin = x;
+                if (x > xMax) xMax = x;
+                if (y < yMin) yMin = y;
+                if (y > yMax) yMax = y;
+            });
+        });
+
+        if (xMax === xMin) {
+            xMin -= 0.5;
+            xMax += 0.5;
+        }
+        if (Math.abs(yMax - yMin) < 1e-12) {
+            const pad = Math.max(Math.abs(yMin) * 0.15, 0.05);
+            yMin -= pad;
+            yMax += pad;
+        } else {
+            const m = (yMax - yMin) * 0.08;
+            yMin -= m;
+            yMax += m;
+        }
+
+        const mapX = (x) => padL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * plotW;
+        const mapY = (y) => padT + plotH - ((y - yMin) / Math.max(1e-12, yMax - yMin)) * plotH;
+
+        let gridSvg = "";
+        for (let i = 0; i < 5; i++) {
+            const frac = i / 4;
+            const yv = yMin + frac * (yMax - yMin);
+            const py = mapY(yv);
+            if (i > 0) {
+                gridSvg += `<line x1="${padL}" y1="${py.toFixed(1)}" x2="${padL + plotW}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="3 3" stroke-width="1"/>`;
+            }
+            const lbl = Math.abs(yv) > 0 && (Math.abs(yv) < 1e-3 || Math.abs(yv) >= 1e4)
+                ? yv.toExponential(2)
+                : Number(yv.toFixed(3)).toString();
+            gridSvg += `<line x1="${padL - 4}" y1="${py.toFixed(1)}" x2="${padL}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
+            gridSvg += `<text x="${padL - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(lbl)}</text>`;
+        }
+
+        let xAxisSvg = "";
+        const tickCount = 6;
+        for (let i = 0; i <= tickCount; i++) {
+            const frac = i / tickCount;
+            const xv = Math.round(xMin + frac * (xMax - xMin));
+            const px = mapX(xv);
+            xAxisSvg += `<line x1="${px.toFixed(1)}" y1="${padT + plotH}" x2="${px.toFixed(1)}" y2="${padT + plotH + 4}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
+            xAxisSvg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="middle" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
+        }
+
+        let curvesSvg = "";
+        let legendSvg = "";
+        const colW = Math.floor(plotW / colsPerRow);
+        seriesList.forEach((s, idx) => {
+            if (s.pts.length >= 2) {
+                const pStr = s.pts.map(([x, y]) => `${mapX(x).toFixed(1)},${mapY(y).toFixed(1)}`).join(" ");
+                curvesSvg += `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
+            } else if (s.pts.length === 1) {
+                const [x, y] = s.pts[0];
+                curvesSvg += `<circle cx="${mapX(x).toFixed(1)}" cy="${mapY(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
+            }
+
+            const row = Math.floor(idx / colsPerRow);
+            const col = idx % colsPerRow;
+            const lx = padL + col * colW;
+            const ly = 15 + row * 16;
+            const p = s.profile;
+            const baseLbl = p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`);
+            const legTxt = truncateText(`${baseLbl} (n=${Number(p.sample_count || 0)})`, 22);
+            legendSvg += `<line x1="${lx}" y1="${ly - 3.5}" x2="${lx + 16}" y2="${ly - 3.5}" stroke="${s.color}" stroke-width="2.2"/>`;
+            legendSvg += `<text x="${lx + 21}" y="${ly}" font-size="10.2" font-family="Inter, sans-serif" fill="currentColor">${esc(legTxt)}</text>`;
+        });
+
+        const figLbl = isTr ? "Şekil" : "Figure";
+        const srcLabel = profilesInfo.signal_source_name || clName || "";
+        const rawNote = profilesInfo.is_root_raw
+            ? (isTr ? "; kök ham sinyal" : "; root raw signal")
+            : "";
+        const capTxt = isTr
+            ? `Kümelere göre ortalama sinyal dalga formları (${srcLabel}${rawNote}).`
+            : `Mean signal waveforms by cluster (${srcLabel}${rawNote}).`;
+        const yTitle = isTr ? "Genlik" : "Amplitude";
+        const yMid = padT + plotH / 2;
+        const xTitle = profilesInfo.signal_length
+            ? (isTr ? `Örnek İndeksi (uzunluk = ${profilesInfo.signal_length})` : `Sample Index (length = ${profilesInfo.signal_length})`)
+            : (isTr ? "Örnek İndeksi" : "Sample Index");
+
+        return `
+            <div class="rf-figure-box">
+                <svg xmlns="${SVG_NS}" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(capTxt)}">
+                    ${legendSvg}
+                    ${gridSvg}
+                    <line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="currentColor" stroke-width="1.2"/>
+                    <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="currentColor" stroke-width="1.2"/>
+                    ${xAxisSvg}
+                    ${curvesSvg}
+                    <text transform="rotate(-90 15 ${yMid.toFixed(1)})" x="15" y="${yMid.toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${esc(yTitle)}</text>
+                    <text x="${padL + plotW / 2}" y="${H - 7}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${esc(xTitle)}</text>
                 </svg>
                 <div class="rf-figure-caption"><strong>${figLbl} ${figNum}.</strong> ${esc(capTxt)}</div>
             </div>
@@ -2189,43 +2453,63 @@
             return `<div class="rf-table-caption"><strong>${tblLbl} ${tblNum}.</strong> ${esc(txt)}</div>`;
         };
 
+        const allSectionSpecs = [
+            { key: "dataset_provenance", toc: isTr ? "Köken" : "Provenance", defaultTitle: "Dataset Provenance", optional: false },
+            { key: "preprocessing_configuration", toc: isTr ? "Ön İşleme" : "Preproc", defaultTitle: "Preprocessing Configuration", optional: false },
+            { key: "model_architecture", toc: isTr ? "Mimari" : "Architecture", defaultTitle: "Model Architecture", optional: false },
+            { key: "training_configuration", toc: isTr ? "Eğitim Ayar." : "Train Config", defaultTitle: "Training Configuration", optional: false },
+            { key: "training_history", toc: isTr ? "Geçmiş" : "History", defaultTitle: "Training History", optional: false },
+            { key: "model_artifact", toc: isTr ? "Artefakt" : "Artifact", defaultTitle: "Model Artifact", optional: "artifact" },
+            { key: "feature_extraction", toc: isTr ? "Özellikler" : "Features", defaultTitle: "Feature Extraction", optional: false },
+            { key: "dimensionality_reduction", toc: isTr ? "Boyut İnd." : "Dim. Red.", defaultTitle: "Dimensionality Reduction", optional: "dimred" },
+            { key: "clustering_configuration", toc: isTr ? "Kümeleme" : "Clustering", defaultTitle: "Clustering Configuration", optional: false },
+            { key: "evaluation", toc: isTr ? "Değerlend." : "Evaluation", defaultTitle: "Evaluation", optional: false },
+            { key: "execution_environment", toc: isTr ? "Ortam" : "Runtime", defaultTitle: "Execution Environment", optional: false },
+        ];
+        const visibleSpecs = allSectionSpecs.filter((s) => {
+            if (s.optional === "artifact" && !state.includeModelArtifact) return false;
+            if (s.optional === "dimred" && !state.includeDimReduction) return false;
+            return true;
+        });
+        const visibleCount = visibleSpecs.length;
+        const visNumByKey = {};
+        visibleSpecs.forEach((s, idx) => {
+            visNumByKey[s.key] = idx + 1;
+        });
+
+        if (viewStructBtn) {
+            viewStructBtn.textContent = isTr
+                ? `Akademik Rapor (${visibleCount} Bölüm)`
+                : `Academic Report (${visibleCount} Sections)`;
+        }
+
         if (subEl) {
             subEl.textContent = isTr
-                ? `${record.entity_type} "${record.target_label || record.entity_id}" için 11 bölümlük ML Deney Kaydı (${(record.lang || "tr").toUpperCase()} · ${formatTimestamp(record.generated_at_utc)})`
-                : `11-Section ML Experiment Record for ${record.entity_type} "${record.target_label || record.entity_id}" (${(record.lang || "en").toUpperCase()} · ${formatTimestamp(record.generated_at_utc)})`;
+                ? `${record.entity_type} "${record.target_label || record.entity_id}" için ${visibleCount} bölümlük ML Deney Kaydı (${(record.lang || "tr").toUpperCase()} · ${formatTimestamp(record.generated_at_utc)})`
+                : `${visibleCount}-Section ML Experiment Record for ${record.entity_type} "${record.target_label || record.entity_id}" (${(record.lang || "en").toUpperCase()} · ${formatTimestamp(record.generated_at_utc)})`;
         }
         if (mdEl) {
             mdEl.textContent = record.markdown || "";
         }
         if (!structuredEl) return;
 
-        const tocOrder = [
-            ["dataset_provenance", isTr ? "1. Köken" : "1. Provenance"],
-            ["preprocessing_configuration", isTr ? "2. Ön İşleme" : "2. Preproc"],
-            ["model_architecture", isTr ? "3. Mimari" : "3. Architecture"],
-            ["training_configuration", isTr ? "4. Eğitim Ayar." : "4. Train Config"],
-            ["training_history", isTr ? "5. Geçmiş" : "5. History"],
-            ["model_artifact", isTr ? "6. Artefakt" : "6. Artifact"],
-            ["feature_extraction", isTr ? "7. Özellikler" : "7. Features"],
-            ["dimensionality_reduction", isTr ? "8. Boyut İnd." : "8. Dim. Red."],
-            ["clustering_configuration", isTr ? "9. Kümeleme" : "9. Clustering"],
-            ["evaluation", isTr ? "10. Değerlend." : "10. Evaluation"],
-            ["execution_environment", isTr ? "11. Ortam" : "11. Runtime"],
-        ];
-
         const tocHtml = `
             <nav class="rf-paper-toc" aria-label="${isTr ? "Bölüm dizini" : "Section index"}">
-                ${tocOrder
-                    .map(([key, shortLabel]) => {
-                        const app = Boolean(secs[key] && secs[key].applicable);
-                        return `<a href="#rf-rec-sec-${esc(key)}" class="rf-paper-toc-link${app ? "" : " is-na"}" data-rf-toc-target="rf-rec-sec-${esc(key)}">${esc(shortLabel)}</a>`;
+                ${visibleSpecs
+                    .map((spec, idx) => {
+                        const visIdx = idx + 1;
+                        const app = Boolean(secs[spec.key] && secs[spec.key].applicable);
+                        const cleanToc = spec.toc.replace(/^\d+\.\s*/, "");
+                        return `<a href="#rf-rec-sec-${esc(spec.key)}" class="rf-paper-toc-link${app ? "" : " is-na"}" data-rf-toc-target="rf-rec-sec-${esc(spec.key)}">${visIdx}. ${esc(cleanToc)}</a>`;
                     })
                     .join("")}
             </nav>
         `;
 
-        const wrapSection = (key, defaultTitle, sectionObj, bodyHtml) => {
-            const title = titles[key] || defaultTitle;
+        const wrapSection = (key, defaultTitle, visIdx, sectionObj, bodyHtml) => {
+            const rawTitle = String(titles[key] || defaultTitle || "");
+            const cleanTitle = rawTitle.replace(/^\d+\.\s*/, "");
+            const title = `${visIdx}. ${cleanTitle}`;
             const applicable = Boolean(sectionObj && sectionObj.applicable);
             return `
                 <section id="rf-rec-sec-${esc(key)}" class="rf-paper-section" data-record-section="${esc(key)}">
@@ -2307,7 +2591,7 @@
                 }
                 return `
                     <div style="margin-bottom: 14px;">
-                        <h3 class="rf-paper-h3">2.${esc(st.order)} ${esc(st.stage_label || st.node_kind)}: ${esc(st.name || st.output_dataset_id)}</h3>
+                        <h3 class="rf-paper-h3">${visNumByKey.preprocessing_configuration}.${esc(st.order)} ${esc(st.stage_label || st.node_kind)}: ${esc(st.name || st.output_dataset_id)}</h3>
                         <div class="rf-paper-meta-sub">
                             <strong>${isTr ? "Giriş → Çıkış" : "Input → Output"}:</strong> <code>${esc(st.input_dataset_id || "root")} → ${esc(st.output_dataset_id || "—")}</code>
                             ${st.output_checksum ? ` · <strong>SHA-256:</strong> ${renderDigestChipHtml(st.output_checksum)}` : ""}
@@ -2329,11 +2613,11 @@
                     [isTr ? "Toplam Parametre" : "Total Parameters", Number(mdl.total_params || 0)],
                     [isTr ? "Eğitilebilir Parametre" : "Trainable Parameters", Number(mdl.trainable_params || 0)],
                     [isTr ? "Eğitilemez Parametre" : "Non-Trainable Parameters", Number(mdl.non_trainable_params || 0)],
-                    [isTr ? "Giriş / Çıkış Şekli" : "Input / Output Shapes", `${formatAcademicVal(mdl.input_shapes, 60)} → ${formatAcademicVal(mdl.output_shapes, 60)}`],
+                    [isTr ? "Giriş / Çıkış Şekli" : "Input / Output Shapes", `${formatTensorShape(mdl.input_shapes)} → ${formatTensorShape(mdl.output_shapes)}`],
                 ];
                 return `
                     <div style="margin-bottom: 16px;">
-                        <h3 class="rf-paper-h3">3.${idx + 1} ${esc(mdl.name || mdl.model_id)}</h3>
+                        <h3 class="rf-paper-h3">${visNumByKey.model_architecture}.${idx + 1} ${esc(mdl.name || mdl.model_id)}</h3>
                         ${capHtml(isTr ? `${mdl.name || ""} mimari özeti.` : `Architectural summary of ${mdl.name || ""}.`)}
                         ${renderBooktabsKvTable(sumPairs, isTr, isTr ? ["Özellik", "Değer"] : ["Property", "Value"])}
                         ${capHtml(isTr ? `${mdl.name || ""} katman bazlı sinir ağı mimarisi.` : `Layer-by-layer neural specification of ${mdl.name || ""}.`)}
@@ -2381,7 +2665,7 @@
                 ];
                 return `
                     <div style="margin-bottom: 14px;">
-                        <h3 class="rf-paper-h3">4.${idx + 1} ${isTr ? "Eğitim Koşusu" : "Training Run"}: <code>${esc(run.training_run_id)}</code></h3>
+                        <h3 class="rf-paper-h3">${visNumByKey.training_configuration}.${idx + 1} ${isTr ? "Eğitim Koşusu" : "Training Run"}: <code>${esc(run.training_run_id)}</code></h3>
                         ${capHtml(isTr ? `Eğitim hiperparametreleri (${run.training_run_id}).` : `Training hyperparameters and split configuration (${run.training_run_id}).`)}
                         ${renderBooktabsKvTable(cfgPairs, isTr, isTr ? ["Hiperparametre", "Değer"] : ["Hyperparameter", "Value"])}
                     </div>
@@ -2430,7 +2714,7 @@
 
                 return `
                     <div style="margin-bottom: 16px;">
-                        <h3 class="rf-paper-h3">5.${idx + 1} ${isTr ? "Eğitim Geçmişi" : "Training Trajectory"}: <code>${esc(run.training_run_id)}</code></h3>
+                        <h3 class="rf-paper-h3">${visNumByKey.training_history}.${idx + 1} ${isTr ? "Eğitim Geçmişi" : "Training Trajectory"}: <code>${esc(run.training_run_id)}</code></h3>
                         ${capHtml(isTr ? `Eğitim yakınsama özeti (${run.training_run_id}).` : `Training convergence summary (${run.training_run_id}).`)}
                         ${renderBooktabsKvTable(sumPairs, isTr)}
                         ${chartHtml}
@@ -2440,11 +2724,11 @@
             })
             .join("");
 
-        // 6. Model Artifact
+        // 6. Model Artifact (optional)
         const artSec = secs.model_artifact || {};
         const artList = Array.isArray(artSec.artifacts) ? artSec.artifacts : [];
         let artBody = "";
-        if (artList.length > 0) {
+        if (state.includeModelArtifact && artList.length > 0) {
             const artHdr = isTr
                 ? ["Model / Sürüm", "Ağırlık Dosyası", "Boyut", "Ağırlık SHA-256", "Mimari SHA-256"]
                 : ["Model / Version", "Weights Path", "Size", "Weights SHA-256", "Architecture SHA-256"];
@@ -2480,11 +2764,11 @@
                 renderBooktabsTable(fHdr, fRows, { rightCols: [2, 3], monoCols: [1], keyCol: true });
         }
 
-        // 8. Dimensionality Reduction
+        // 8. Dimensionality Reduction (optional, UI preview only)
         const drSec = secs.dimensionality_reduction || {};
         const drList = Array.isArray(drSec.reductions) ? drSec.reductions : [];
         let drBody = "";
-        if (drList.length > 0) {
+        if (state.includeDimReduction && drList.length > 0) {
             const drHdr = isTr
                 ? ["Yöntem", "Ölçekleyici", "Giriş → Bileşen", "2D Açıklanan Varyans", "3D Açıklanan Varyans"]
                 : ["Method", "Scaler", "Input → Comp.", "Explained Var. (2D)", "Explained Var. (3D)"];
@@ -2505,13 +2789,35 @@
                     ev3Text,
                 ];
             });
+            const drNote = `<div class="rf-na-note" style="margin-bottom: 10px;">${esc(
+                isTr
+                    ? "Not: Boyut indirgeme (PCA / t-SNE / UMAP) yalnızca kullanıcı arayüzünde 2D/3D görselleştirme önizlemesi amacıyla uygulanmıştır; kümeleme algoritmasının girdi öznitelik uzayında kullanılmamıştır."
+                    : "Note: Dimensionality reduction (PCA / t-SNE / UMAP) is applied strictly for 2D/3D UI visualization preview and was not used as input to the clustering algorithm."
+            )}</div>`;
             drBody =
+                drNote +
                 capHtml(isTr ? "Boyut indirgeme, ölçekleme ve açıklanan varyans oranları." : "Dimensionality reduction, feature scaling, and explained variance ratios.") +
                 renderBooktabsTable(drHdr, drRows, { keyCol: true });
         }
 
         // 9. Clustering Configuration
         const clSec = secs.clustering_configuration || {};
+        const fmtProfNum = (v) => {
+            if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+            const n = Number(v);
+            if (n === 0) return "0";
+            const abs = Math.abs(n);
+            if (abs < 1e-3) return n.toExponential(2);
+            if (abs < 1) return Number(n.toFixed(4)).toString();
+            if (abs < 100) return Number(n.toFixed(3)).toString();
+            return Number(n.toFixed(2)).toString();
+        };
+        const fmtPm = (m, s) => {
+            if (m === null || m === undefined || !Number.isFinite(Number(m))) return "—";
+            const ms = fmtProfNum(m);
+            if (s === null || s === undefined || !Number.isFinite(Number(s))) return ms;
+            return `${ms} ± ${fmtProfNum(s)}`;
+        };
         const clBody = (clSec.clusterings || [])
             .map((cl, idx) => {
                 const inp = cl.input_data_ref || {};
@@ -2542,12 +2848,45 @@
                         renderBooktabsTable(dHdr, dRows, { rightCols: [1, 2], keyCol: true });
                 }
 
+                let profilesHtml = "";
+                let waveformsFigHtml = "";
+                const spInfo = cl.cluster_signal_profiles;
+                if (spInfo && spInfo.available && Array.isArray(spInfo.profiles) && spInfo.profiles.length > 0) {
+                    const pHdr = isTr
+                        ? ["Küme", "N", "Ort. ± SS", "RMS ± SS", "Tepe |x| ± SS", "Min / Maks", "Tepe İnd."]
+                        : ["Cluster", "N", "Mean ± SD", "RMS ± SD", "Peak |x| ± SD", "Min / Max", "Peak Idx"];
+                    const pRows = spInfo.profiles.map((p) => [
+                        p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`),
+                        Number(p.sample_count || 0).toLocaleString("en-US"),
+                        fmtPm(p.mean_val, p.mean_val_std),
+                        fmtPm(p.rms_mean, p.rms_std),
+                        fmtPm(p.peak_abs_mean, p.peak_abs_std),
+                        `${fmtProfNum(p.min_val)} / ${fmtProfNum(p.max_val)}`,
+                        p.peak_index !== null && p.peak_index !== undefined ? String(p.peak_index) : "—",
+                    ]);
+                    const srcTxt = spInfo.signal_source_name ? ` — ${spInfo.signal_source_name}` : "";
+                    const rawTag = spInfo.is_root_raw ? (isTr ? " (kök ham sinyal)" : " (root raw signal)") : "";
+                    profilesHtml =
+                        capHtml(
+                            isTr
+                                ? `Küme sinyal profilleri (Ort. ± SS)${srcTxt}${rawTag} (${cl.name || ""}).`
+                                : `Cluster signal profiles (Mean ± SD)${srcTxt}${rawTag} (${cl.name || ""}).`
+                        ) + renderBooktabsTable(pHdr, pRows, { rightCols: [1, 2, 3, 4, 5, 6], keyCol: true });
+
+                    if (spInfo.profiles.some((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0)) {
+                        figNum += 1;
+                        waveformsFigHtml = buildClusterWaveformsSvgHtml(spInfo, isTr, figNum, cl.name || cl.clustering_id);
+                    }
+                }
+
                 return `
                     <div style="margin-bottom: 16px;">
-                        <h3 class="rf-paper-h3">9.${idx + 1} ${esc(cl.name || cl.clustering_id)}</h3>
+                        <h3 class="rf-paper-h3">${visNumByKey.clustering_configuration}.${idx + 1} ${esc(cl.name || cl.clustering_id)}</h3>
                         ${capHtml(isTr ? `Kümeleme yapılandırması ve gürültü özeti (${cl.name || ""}).` : `Clustering configuration and noise summary (${cl.name || ""}).`)}
                         ${renderBooktabsKvTable(clPairs, isTr)}
                         ${distHtml}
+                        ${profilesHtml}
+                        ${waveformsFigHtml}
                     </div>
                 `;
             })
@@ -2620,10 +2959,29 @@
             renderBooktabsKvTable(envPairs, isTr, isTr ? ["Bileşen", "Özellik"] : ["Component", "Specification"]) +
             libTableHtml;
 
+        const sectionBodies = {
+            dataset_provenance: dsBody,
+            preprocessing_configuration: ppBody,
+            model_architecture: maBody,
+            training_configuration: tcBody,
+            training_history: thBody,
+            model_artifact: artBody,
+            feature_extraction: featBody,
+            dimensionality_reduction: drBody,
+            clustering_configuration: clBody,
+            evaluation: evBody,
+            execution_environment: envBody,
+        };
+        const sectionsHtml = visibleSpecs
+            .map((spec, idx) =>
+                wrapSection(spec.key, spec.defaultTitle, idx + 1, secs[spec.key] || {}, sectionBodies[spec.key] || "")
+            )
+            .join("");
+
         structuredEl.innerHTML = `
             <article class="rf-paper-sheet${state.paperPrintMode ? " is-print-paper" : ""}">
                 <header class="rf-paper-header">
-                    <div class="rf-paper-kicker">${isTr ? "SIGNALML TEKRARLANABİLİR ML DENEY KAYDI (11 BÖLÜM)" : "SIGNALML REPRODUCIBLE ML EXPERIMENT RECORD (11-SECTION)"}</div>
+                    <div class="rf-paper-kicker">${isTr ? `SIGNALML TEKRARLANABİLİR ML DENEY KAYDI (${visibleCount} BÖLÜM)` : `SIGNALML REPRODUCIBLE ML EXPERIMENT RECORD (${visibleCount}-SECTION)`}</div>
                     <h1 class="rf-paper-title">${isTr ? "ML Deney Kaydı (Experiment Record)" : "ML Experiment Record"}</h1>
                     <div class="rf-paper-subtitle">${esc(record.target_label || record.entity_id || "")}</div>
                     <div class="rf-paper-double-rule"></div>
@@ -2650,24 +3008,14 @@
 
                 ${tocHtml}
 
-                ${wrapSection("dataset_provenance", "1. Dataset Provenance", dsSec, dsBody)}
-                ${wrapSection("preprocessing_configuration", "2. Preprocessing Configuration", ppSec, ppBody)}
-                ${wrapSection("model_architecture", "3. Model Architecture", maSec, maBody)}
-                ${wrapSection("training_configuration", "4. Training Configuration", tcSec, tcBody)}
-                ${wrapSection("training_history", "5. Training History", thSec, thBody)}
-                ${wrapSection("model_artifact", "6. Model Artifact", artSec, artBody)}
-                ${wrapSection("feature_extraction", "7. Feature Extraction", featSec, featBody)}
-                ${wrapSection("dimensionality_reduction", "8. Dimensionality Reduction", drSec, drBody)}
-                ${wrapSection("clustering_configuration", "9. Clustering Configuration", clSec, clBody)}
-                ${wrapSection("evaluation", "10. Evaluation", evSec, evBody)}
-                ${wrapSection("execution_environment", "11. Execution Environment", envSec, envBody)}
+                ${sectionsHtml}
 
                 <footer class="rf-paper-footer">
                     <strong>${isTr ? "Tekrarlanabilirlik Doğrulaması." : "Reproducibility Verification."}</strong>
                     ${
                         isTr
-                            ? "Bu 11 bölümlük deney kaydı; kriptografik SHA-256 veri/model özetleri, tam katman mimarisi, optimizasyon yörüngesi ve çalışma ortamı sürümleriyle birlikte SignalML tarafından otomatik olarak üretilmiştir."
-                            : "This 11-section experiment record was automatically compiled by SignalML with SHA-256 cryptographic artifact checksums, complete neural layer specifications, optimization trajectories, and runtime environment metadata."
+                            ? `Bu ${visibleCount} bölümlük deney kaydı; kriptografik SHA-256 veri/model özetleri, tam katman mimarisi, optimizasyon yörüngesi ve çalışma ortamı sürümleriyle birlikte SignalML tarafından otomatik olarak üretilmiştir.`
+                            : `This ${visibleCount}-section experiment record was automatically compiled by SignalML with SHA-256 cryptographic artifact checksums, complete neural layer specifications, optimization trajectories, and runtime environment metadata.`
                     }
                 </footer>
             </article>
@@ -3187,21 +3535,33 @@
             }
         });
 
+        document.getElementById("rf-record-opt-artifact")?.addEventListener("change", (e) => {
+            state.includeModelArtifact = Boolean(e.target.checked);
+            renderExperimentRecordTab();
+            reloadExperimentRecord();
+        });
+
+        document.getElementById("rf-record-opt-dimred")?.addEventListener("change", (e) => {
+            state.includeDimReduction = Boolean(e.target.checked);
+            renderExperimentRecordTab();
+            reloadExperimentRecord();
+        });
+
         document.getElementById("rf-record-download-md-btn")?.addEventListener("click", () => {
             if (!state.activeEntityType || !state.activeEntityId) return;
-            const url = `/api/lineage/entity/${encodeURIComponent(state.activeEntityType)}/${encodeURIComponent(state.activeEntityId)}/experiment-record/report?format=markdown&lang=${encodeURIComponent(state.reportLang)}`;
+            const url = `/api/lineage/entity/${encodeURIComponent(state.activeEntityType)}/${encodeURIComponent(state.activeEntityId)}/experiment-record/report?${buildRecordQueryParams({ format: "markdown" })}`;
             window.location.href = url;
         });
 
         document.getElementById("rf-record-download-json-btn")?.addEventListener("click", () => {
             if (!state.activeEntityType || !state.activeEntityId) return;
-            const url = `/api/lineage/entity/${encodeURIComponent(state.activeEntityType)}/${encodeURIComponent(state.activeEntityId)}/experiment-record/report?format=json&lang=${encodeURIComponent(state.reportLang)}`;
+            const url = `/api/lineage/entity/${encodeURIComponent(state.activeEntityType)}/${encodeURIComponent(state.activeEntityId)}/experiment-record/report?${buildRecordQueryParams({ format: "json" })}`;
             window.location.href = url;
         });
 
         document.getElementById("rf-record-download-pdf-btn")?.addEventListener("click", () => {
             if (!state.activeEntityType || !state.activeEntityId) return;
-            const url = `/api/lineage/entity/${encodeURIComponent(state.activeEntityType)}/${encodeURIComponent(state.activeEntityId)}/experiment-record/report?format=pdf&lang=${encodeURIComponent(state.reportLang)}`;
+            const url = `/api/lineage/entity/${encodeURIComponent(state.activeEntityType)}/${encodeURIComponent(state.activeEntityId)}/experiment-record/report?${buildRecordQueryParams({ format: "pdf" })}`;
             window.location.href = url;
         });
 
