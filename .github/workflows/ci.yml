@@ -29,6 +29,13 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt pytest
 
+      - name: Ensure DejaVu fonts for Unicode PDF tests
+        run: |
+          if [ ! -f /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          fi
+
       - name: Run Python test suite
         working-directory: backend
         run: pytest -q
