@@ -71,6 +71,10 @@ def _unwrap_signal_input(val: Any, meta: Dict[str, Any], sanitize: bool = True) 
             "labels": val.get("labels") if val.get("labels") is not None else meta.get("labels"),
             "sample_ids": val.get("sample_ids") if val.get("sample_ids") is not None else meta.get("sample_ids"),
         }
+        if val.get("X_seq") is not None:
+            merged["X_seq"] = val["X_seq"]
+        if val.get("channel_names") is not None:
+            merged["channel_names"] = val["channel_names"]
         return _coerce_arr(val["data"]), merged
     if isinstance(val, str) and val.strip():
         feats, labs, rec = FeatureExtractor.load_feature_matrix(val.strip())
@@ -189,20 +193,53 @@ class WorkflowEngine:
                         raise ValueError("Data Source node requires a dataset selection.")
 
                     data, labels, record = DataManager.load_dataset_arrays(ds_id)
+                    X_seq_3d = None
+                    channel_names = None
+                    try:
+                        from app.core.config import resolve_storage_path
+                        fp = resolve_storage_path(record.get("file_path"))
+                        if fp and fp.exists() and str(fp).lower().endswith(".npz"):
+                            with np.load(str(fp), allow_pickle=False) as npz:
+                                if "X_seq" in npz and npz["X_seq"].ndim == 3:
+                                    X_seq_3d = npz["X_seq"].astype(np.float32)
+                    except Exception:
+                        X_seq_3d = None
+                    rec_meta = record.get("metadata") or {}
+                    if isinstance(rec_meta, str):
+                        try:
+                            rec_meta = json.loads(rec_meta)
+                        except Exception:
+                            rec_meta = {}
+                    if isinstance(rec_meta, dict):
+                        pstate = rec_meta.get("pipeline_state") or {}
+                        if isinstance(pstate, dict) and pstate.get("sequence_group_names"):
+                            channel_names = [str(c) for c in pstate["sequence_group_names"]]
+                        elif rec_meta.get("sequence_group_names"):
+                            channel_names = [str(c) for c in rec_meta["sequence_group_names"]]
+                    if X_seq_3d is not None and channel_names is None:
+                        channel_names = [f"ch_{i}" for i in range(int(X_seq_3d.shape[2]))]
                     try:
                         sample_ids = DataManager.load_sample_ids(ds_id, expected_count=len(data))
                     except Exception:
                         sample_ids = [str(i) for i in range(len(data))]
-                    runtime_outputs[nid][0] = {"data": data, "labels": labels, "dataset_id": ds_id, "name": record["name"]}
+                    ds_out_payload = {"data": data, "labels": labels, "dataset_id": ds_id, "name": record["name"]}
+                    if X_seq_3d is not None:
+                        ds_out_payload["X_seq"] = X_seq_3d
+                    if channel_names is not None:
+                        ds_out_payload["channel_names"] = channel_names
+                    runtime_outputs[nid][0] = ds_out_payload
                     runtime_meta[nid] = {
                         "source_dataset_id": ds_id,
                         "dataset_id": ds_id,
                         "labels": labels,
                         "sample_ids": sample_ids,
+                        "X_seq": X_seq_3d,
+                        "channel_names": channel_names,
                     }
-                    dim_str = f"{data.shape[1]} dims" if data.ndim >= 2 else "1D"
+                    n_ch = int(X_seq_3d.shape[2]) if (X_seq_3d is not None and X_seq_3d.ndim == 3) else 1
+                    dim_str = f"{data.shape[1]}x{n_ch}" if n_ch > 1 and data.ndim >= 2 else (f"{data.shape[1]} dims" if data.ndim >= 2 else "1D")
                     status_entry["preview"] = f"Loaded '{record['name']}': {len(data)} samples ({dim_str})"
-                    status_entry["metrics"] = {"dataset_id": ds_id, "samples": int(len(data)), "dims": int(data.shape[1]) if data.ndim >= 2 else 1}
+                    status_entry["metrics"] = {"dataset_id": ds_id, "samples": int(len(data)), "dims": int(data.shape[1]) if data.ndim >= 2 else 1, "channels": n_ch}
 
                 # 2. CSV Parser Node
                 elif ntype in ("csv_parser", "CSVParser"):
@@ -600,6 +637,178 @@ class WorkflowEngine:
                     status_entry["preview"] = (
                         f"Balanced {bal_res['n_before']} -> {bal_res['n_after']} samples "
                         f"({bal_res['strategy']}, target={bal_res['target_count']})"
+                    )
+
+                # 2d. Shuffle Dataset Node
+                elif ntype in ("shuffle_dataset", "ShuffleDataset"):
+                    raw_sig = get_input(0)
+                    if raw_sig is None:
+                        raise ValueError("Shuffle Dataset node requires input signals on slot 0.")
+                    signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0), sanitize=False)
+                    if signals.ndim == 1:
+                        signals = signals.reshape(-1, 1)
+                    n_total = int(signals.shape[0])
+
+                    raw_labels = get_input(1)
+                    if raw_labels is None:
+                        raw_labels = src_meta.get("labels")
+                    labels_arr = model_ops.coerce_labels(raw_labels, expected=n_total)
+
+                    from app.services.shuffle_utils import (
+                        compute_shuffle_permutation,
+                        apply_permutation_to_array,
+                    )
+
+                    n_shuffles_val = model_ops.to_int(props.get("n_shuffles"), 1)
+                    raw_seed = props.get("seed", props.get("random_state", 42))
+                    seed_val = None if (raw_seed is None or raw_seed == "") else model_ops.to_int(raw_seed, 42)
+                    mode_val = str(props.get("mode", "full") or "full").strip().lower()
+                    block_size_val = model_ops.to_int(props.get("block_size"), 10)
+                    shuffle_within_blocks_val = model_ops.to_bool(props.get("shuffle_within_blocks"), False)
+                    shuffle_group_order_val = model_ops.to_bool(props.get("shuffle_group_order"), False)
+                    preserve_head_val = model_ops.to_int(props.get("preserve_head"), 0)
+                    preserve_tail_val = model_ops.to_int(props.get("preserve_tail"), 0)
+                    avoid_identity_val = model_ops.to_bool(props.get("avoid_identity"), False)
+                    group_by_val = str(props.get("group_by") or "").strip()
+
+                    src_sids = src_meta.get("sample_ids")
+                    src_extra = src_meta.get("extra_columns") if isinstance(src_meta.get("extra_columns"), dict) else None
+                    aligned_extra: Dict[str, List[Any]] = {}
+                    if src_extra:
+                        for col_name, col_vals in src_extra.items():
+                            if isinstance(col_vals, list) and len(col_vals) == n_total:
+                                aligned_extra[col_name] = col_vals
+                    elif src_meta.get("source_dataset_id"):
+                        src_ds_id = src_meta.get("source_dataset_id")
+                        try:
+                            ds_extra = DataManager.load_extra_columns(src_ds_id)
+                        except Exception:
+                            ds_extra = {}
+                        if ds_extra:
+                            sid_to_idx: Optional[Dict[str, int]] = None
+                            if isinstance(src_sids, list) and len(src_sids) == n_total:
+                                ds_len = len(next(iter(ds_extra.values())))
+                                try:
+                                    ds_sids = DataManager.load_sample_ids(src_ds_id, expected_count=ds_len)
+                                except Exception:
+                                    ds_sids = [str(i) for i in range(ds_len)]
+                                tmp_map: Dict[str, int] = {}
+                                for idx_i, sid_val in enumerate(ds_sids):
+                                    tmp_map.setdefault(str(sid_val), idx_i)
+                                if all(str(s) in tmp_map for s in src_sids):
+                                    sid_to_idx = tmp_map
+                            for col_name, col_vals in ds_extra.items():
+                                if sid_to_idx is not None and all(sid_to_idx[str(s)] < len(col_vals) for s in src_sids):
+                                    aligned_extra[col_name] = [col_vals[sid_to_idx[str(s)]] for s in src_sids]
+                                elif len(col_vals) == n_total:
+                                    aligned_extra[col_name] = list(col_vals)
+
+                    group_keys: Optional[List[Any]] = None
+                    resolved_group_by: Optional[str] = None
+                    if mode_val == "within_groups":
+                        if group_by_val.lower() in ("", "label", "labels"):
+                            if labels_arr is None:
+                                raise ValueError(
+                                    "Shuffle Dataset mode='within_groups' requires connected labels on slot 1 (or specify group_by from extra columns)."
+                                )
+                            if labels_arr.ndim == 2 and labels_arr.shape[1] == 1:
+                                group_keys = labels_arr.reshape(-1).tolist()
+                            elif labels_arr.ndim == 1:
+                                group_keys = labels_arr.tolist()
+                            else:
+                                raise ValueError(
+                                    f"Shuffle Dataset labels shape {tuple(labels_arr.shape)} cannot be used as group keys."
+                                )
+                            resolved_group_by = "label"
+                        else:
+                            if group_by_val not in aligned_extra:
+                                raise ValueError(
+                                    f"Shuffle Dataset group_by column '{group_by_val}' not found in extra columns."
+                                )
+                            group_keys = aligned_extra[group_by_val]
+                            resolved_group_by = group_by_val
+
+                    shuf_res = compute_shuffle_permutation(
+                        n_samples=n_total,
+                        n_shuffles=n_shuffles_val,
+                        seed=seed_val,
+                        mode=mode_val,
+                        group_keys=group_keys,
+                        shuffle_group_order=shuffle_group_order_val,
+                        block_size=block_size_val,
+                        shuffle_within_blocks=shuffle_within_blocks_val,
+                        preserve_head=preserve_head_val,
+                        preserve_tail=preserve_tail_val,
+                        avoid_identity=avoid_identity_val,
+                    )
+                    perm = shuf_res["permutation"]
+
+                    shuf_signals = apply_permutation_to_array(signals, perm)
+                    shuf_labels = apply_permutation_to_array(labels_arr, perm) if labels_arr is not None else None
+
+                    if isinstance(src_sids, list) and len(src_sids) >= n_total:
+                        shuf_sids = [str(src_sids[int(i)]) for i in perm]
+                    else:
+                        shuf_sids = [str(int(i)) for i in perm]
+
+                    shuf_extra = {
+                        col_name: [col_vals[int(i)] for i in perm]
+                        for col_name, col_vals in aligned_extra.items()
+                    }
+
+                    prev_sri = src_meta.get("source_row_indices")
+                    if prev_sri is not None:
+                        prev_sri_arr = np.asarray(prev_sri, dtype=np.int64).reshape(-1)
+                        if len(prev_sri_arr) == n_total:
+                            composed_sri = prev_sri_arr[perm]
+                        else:
+                            composed_sri = perm.astype(np.int64)
+                    else:
+                        composed_sri = perm.astype(np.int64)
+
+                    shuffle_info = {
+                        "n_shuffles": shuf_res["n_shuffles"],
+                        "seed": shuf_res["seed"],
+                        "mode": shuf_res["mode"],
+                        "group_by": resolved_group_by,
+                        "shuffle_group_order": bool(shuffle_group_order_val) if mode_val == "within_groups" else False,
+                        "block_size": shuf_res["block_size"],
+                        "shuffle_within_blocks": bool(shuffle_within_blocks_val) if mode_val == "block" else False,
+                        "preserve_head": shuf_res["preserve_head"],
+                        "preserve_tail": shuf_res["preserve_tail"],
+                        "avoid_identity": bool(avoid_identity_val),
+                        "group_count": shuf_res["group_count"],
+                        "n_samples": shuf_res["n_samples"],
+                        "moved_count": shuf_res["moved_count"],
+                        "fixed_points": shuf_res["fixed_points"],
+                        "displacement_mean": shuf_res["displacement_mean"],
+                        "is_identity": shuf_res["is_identity"],
+                    }
+
+                    runtime_outputs[nid][0] = shuf_signals
+                    runtime_outputs[nid][1] = shuf_labels
+
+                    shuf_meta = {
+                        "source_dataset_id": src_meta.get("source_dataset_id"),
+                        "labels": shuf_labels,
+                        "sample_ids": shuf_sids,
+                        "extra_columns": shuf_extra,
+                        "source_row_indices": composed_sri,
+                        "shuffle_info": shuffle_info,
+                    }
+                    if src_meta.get("channel_names") is not None:
+                        shuf_meta["channel_names"] = list(src_meta["channel_names"])
+                    runtime_meta[nid] = shuf_meta
+                    runtime_slot_meta[(nid, 0)] = shuf_meta
+                    runtime_slot_meta[(nid, 1)] = shuf_meta
+
+                    status_entry["metrics"] = sanitize_for_json({
+                        **shuffle_info,
+                        "output_shape": list(shuf_signals.shape),
+                    })
+                    status_entry["preview"] = (
+                        f"Shuffled {n_total} samples {shuf_res['n_shuffles']}x "
+                        f"({shuf_res['mode']}, seed={shuf_res['seed']}, moved={shuf_res['moved_count']})"
                     )
 
                 # 3. Fixed Length / Signal Pad / Truncate / Preprocessing
@@ -1061,25 +1270,35 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Save Processed Dataset requires input signals.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    x_seq_meta = src_meta.get("X_seq")
+                    save_arr = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
                     labels = get_input(1)
                     if labels is None:
                         labels = src_meta.get("labels")
                     ds_name = str(props.get("dataset_name") or "").strip() or f"Workflow Dataset {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+                    extra_meta = {"workflow_node": nid, "purpose": "save_dataset"}
+                    if src_meta.get("channel_names"):
+                        extra_meta["sequence_group_names"] = src_meta["channel_names"]
                     ds_info = model_ops.persist_signal_dataset(
                         project_id=project_id,
-                        data=signals,
+                        data=save_arr,
                         name=ds_name,
                         labels=labels,
                         sample_ids=src_meta.get("sample_ids"),
                         parent_dataset_id=src_meta.get("source_dataset_id"),
-                        extra_metadata={"workflow_node": nid, "purpose": "save_dataset"},
+                        extra_metadata=extra_meta,
                     )
-                    runtime_outputs[nid][0] = {
-                        "data": signals,
-                        "labels": model_ops.coerce_labels(labels, expected=len(signals)),
+                    out_payload = {
+                        "data": save_arr[:, :, 0] if getattr(save_arr, "ndim", 0) == 3 else signals,
+                        "labels": model_ops.coerce_labels(labels, expected=len(save_arr)),
                         "dataset_id": ds_info["dataset_id"],
                         "name": ds_info["name"],
                     }
+                    if getattr(save_arr, "ndim", 0) == 3:
+                        out_payload["X_seq"] = save_arr
+                    if src_meta.get("channel_names"):
+                        out_payload["channel_names"] = src_meta["channel_names"]
+                    runtime_outputs[nid][0] = out_payload
                     runtime_meta[nid] = {
                         **src_meta,
                         "source_dataset_id": ds_info["dataset_id"],
@@ -1109,17 +1328,20 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Train Model requires input signals on slot 0.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(0))
+                    x_seq_meta = src_meta.get("X_seq")
+                    model_sig = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
                     labels = get_input(1)
                     model_in = get_input(2)
                     ref, metrics = model_ops.train_model(
                         project_id=project_id,
-                        signals=signals,
+                        signals=model_sig,
                         props=props,
                         labels=labels,
                         model_input=model_in,
                         source_dataset_id=src_meta.get("source_dataset_id"),
                         sample_ids=src_meta.get("sample_ids"),
                         node_id=nid,
+                        channel_names=src_meta.get("channel_names"),
                     )
                     runtime_outputs[nid][0] = ref
                     runtime_outputs[nid][1] = metrics
@@ -1142,7 +1364,9 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Model Predict requires input signals on slot 1.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
-                    preds, info = model_ops.predict(model_in, signals, props)
+                    x_seq_meta = src_meta.get("X_seq")
+                    model_sig = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
+                    preds, info = model_ops.predict(model_in, model_sig, props, channel_names=src_meta.get("channel_names"))
                     runtime_outputs[nid][0] = preds
                     runtime_meta[nid] = propagate_signal_meta(src_meta)
                     status_entry["metrics"] = sanitize_for_json(info)
@@ -1154,8 +1378,10 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Model Evaluate requires input signals on slot 1.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
+                    x_seq_meta = src_meta.get("X_seq")
+                    model_sig = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
                     labels = get_input(2)
-                    metrics, preds = model_ops.evaluate(model_in, signals, labels, props)
+                    metrics, preds = model_ops.evaluate(model_in, model_sig, labels, props, channel_names=src_meta.get("channel_names"))
                     runtime_outputs[nid][0] = metrics
                     runtime_outputs[nid][1] = preds
                     runtime_meta[nid] = propagate_signal_meta(src_meta)
@@ -1177,15 +1403,18 @@ class WorkflowEngine:
                     if raw_sig is None:
                         raise ValueError("Feature Extractor requires input signals on slot 1.")
                     signals, src_meta = _unwrap_signal_input(raw_sig, get_input_meta(1))
+                    x_seq_meta = src_meta.get("X_seq")
+                    model_sig = x_seq_meta if (x_seq_meta is not None and getattr(x_seq_meta, "ndim", 0) == 3 and x_seq_meta.shape[2] > 1) else signals
                     feats, info = model_ops.extract_features(
                         project_id=project_id,
                         model_input=model_in,
-                        signals=signals,
+                        signals=model_sig,
                         props=props,
                         source_dataset_id=src_meta.get("source_dataset_id"),
                         labels=src_meta.get("labels"),
                         sample_ids=src_meta.get("sample_ids"),
                         node_id=nid,
+                        channel_names=src_meta.get("channel_names"),
                     )
                     runtime_outputs[nid][0] = feats
                     runtime_meta[nid] = {

@@ -451,6 +451,37 @@ def register_data_tools(mcp: FastMCP) -> None:
             name=name,
         )
 
+    async def shuffle_dataset(
+        dataset_id: str,
+        n_shuffles: int = 1,
+        seed: Optional[int] = 42,
+        mode: str = "full",
+        group_by: Optional[str] = None,
+        shuffle_group_order: bool = False,
+        block_size: int = 10,
+        shuffle_within_blocks: bool = False,
+        preserve_head: int = 0,
+        preserve_tail: int = 0,
+        avoid_identity: bool = False,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Deterministically shuffles a registered dataset's rows across n_shuffles sequential passes (full, within_groups, or block mode), keeping signals, labels, sample IDs, and extra columns aligned while recording source_row_indices in a new persistent dataset."""
+        return await run_sync(
+            DataManager.shuffle_dataset,
+            dataset_id=dataset_id,
+            n_shuffles=n_shuffles,
+            seed=seed,
+            mode=mode,
+            group_by=group_by,
+            shuffle_group_order=shuffle_group_order,
+            block_size=block_size,
+            shuffle_within_blocks=shuffle_within_blocks,
+            preserve_head=preserve_head,
+            preserve_tail=preserve_tail,
+            avoid_identity=avoid_identity,
+            name=name,
+        )
+
     register_tool(mcp, scan_data_mount, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, analyze_raw_file, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, preview_raw_file, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
@@ -467,5 +498,6 @@ def register_data_tools(mcp: FastMCP) -> None:
     register_tool(mcp, update_dataset_extra_column_role, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, split_dataset, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, balance_dataset, annotations=CREATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, shuffle_dataset, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, export_dataset_csv, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, delete_dataset, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)

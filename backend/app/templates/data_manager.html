@@ -515,6 +515,107 @@
     </div>
 </div>
 
+<!-- Shuffle Dataset Modal -->
+<div id="shuffle-dataset-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="shuffle-ds-modal-title">
+    <div class="modal modal-sm">
+        <div class="modal-header">
+            <h3 class="modal-title" id="shuffle-ds-modal-title">
+                {{ icon('shuffle') }}
+                <span>Shuffle dataset</span>
+            </h3>
+            <button type="button" class="btn btn-ghost btn-sm btn-icon modal-close" data-close-modal="shuffle-dataset-modal" aria-label="Close modal">
+                {{ icon('x') }}
+            </button>
+        </div>
+        <div class="modal-body stack">
+            <div class="text-xs text-secondary">
+                Source: <strong id="shuffle-ds-source-name" class="text-primary"></strong>
+                (<span id="shuffle-ds-source-rows" class="mono">0</span> samples)
+            </div>
+
+            <div class="form-row">
+                <div class="form-group m-0">
+                    <label class="form-label" for="shuffle-ds-count">Shuffle count (n)</label>
+                    <input type="number" id="shuffle-ds-count" class="form-control mono" value="1" min="1" max="10000" step="1">
+                    <div class="row gap-1 mt-1">
+                        <button type="button" class="btn btn-secondary btn-sm mono" data-shuffle-preset="1">1x</button>
+                        <button type="button" class="btn btn-secondary btn-sm mono" data-shuffle-preset="3">3x</button>
+                        <button type="button" class="btn btn-secondary btn-sm mono" data-shuffle-preset="5">5x</button>
+                        <button type="button" class="btn btn-secondary btn-sm mono" data-shuffle-preset="10">10x</button>
+                    </div>
+                </div>
+                <div class="form-group m-0">
+                    <label class="form-label" for="shuffle-ds-seed">Random seed</label>
+                    <div class="row gap-1">
+                        <input type="number" id="shuffle-ds-seed" class="form-control mono" value="42" min="0" step="1" placeholder="Random (empty)">
+                        <button type="button" id="shuffle-ds-seed-random-btn" class="btn btn-secondary btn-sm btn-icon" title="Generate random seed" aria-label="Generate random seed">{{ icon('dices', 'icon-xs') }}</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="form-group m-0">
+                <label class="form-label" for="shuffle-ds-mode">Shuffle mode</label>
+                <select id="shuffle-ds-mode" class="form-control">
+                    <option value="full" selected>Full permutation</option>
+                    <option value="within_groups">Within groups</option>
+                    <option value="block">Block shuffle</option>
+                </select>
+            </div>
+
+            <div id="shuffle-ds-group-options" class="tile p-2 stack" hidden>
+                <div class="form-group m-0">
+                    <label class="form-label" for="shuffle-ds-group-by">Group by column</label>
+                    <select id="shuffle-ds-group-by" class="form-control">
+                        <option value="label" selected>label</option>
+                    </select>
+                </div>
+                <label class="check m-0 text-xs">
+                    <input type="checkbox" id="shuffle-ds-group-order">
+                    <span>Shuffle group order</span>
+                </label>
+            </div>
+
+            <div id="shuffle-ds-block-options" class="tile p-2 stack" hidden>
+                <div class="form-group m-0">
+                    <label class="form-label" for="shuffle-ds-block-size">Block size</label>
+                    <input type="number" id="shuffle-ds-block-size" class="form-control mono" value="10" min="2" max="100000" step="1">
+                </div>
+                <label class="check m-0 text-xs">
+                    <input type="checkbox" id="shuffle-ds-within-blocks">
+                    <span>Shuffle within blocks</span>
+                </label>
+            </div>
+
+            <div class="form-row">
+                <div class="form-group m-0">
+                    <label class="form-label" for="shuffle-ds-preserve-head">Preserve head rows</label>
+                    <input type="number" id="shuffle-ds-preserve-head" class="form-control mono" value="0" min="0" step="1">
+                </div>
+                <div class="form-group m-0">
+                    <label class="form-label" for="shuffle-ds-preserve-tail">Preserve tail rows</label>
+                    <input type="number" id="shuffle-ds-preserve-tail" class="form-control mono" value="0" min="0" step="1">
+                </div>
+            </div>
+
+            <div class="row gap-4 text-xs">
+                <label class="check m-0">
+                    <input type="checkbox" id="shuffle-ds-avoid-identity">
+                    <span>Avoid identity permutation</span>
+                </label>
+            </div>
+
+            <div class="form-group m-0">
+                <label class="form-label" for="shuffle-ds-name">Output dataset name (optional)</label>
+                <input type="text" id="shuffle-ds-name" class="form-control" placeholder="Auto-generated if empty">
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn btn-secondary btn-sm" data-close-modal="shuffle-dataset-modal">Cancel</button>
+            <button type="button" id="confirm-shuffle-ds-btn" class="btn btn-primary btn-sm">Create shuffled dataset</button>
+        </div>
+    </div>
+</div>
+
 <!-- Rename Dataset Modal -->
 <div id="rename-dataset-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="rename-modal-title">
     <div class="modal modal-sm">
@@ -2777,7 +2878,7 @@
         btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
 
-    ["rename-dataset-modal", "delete-dataset-modal", "split-dataset-modal", "balance-dataset-modal"].forEach(modalId => {
+    ["rename-dataset-modal", "delete-dataset-modal", "split-dataset-modal", "balance-dataset-modal", "shuffle-dataset-modal"].forEach(modalId => {
         const modal = document.getElementById(modalId);
         if (modal) {
             modal.addEventListener("click", (e) => {
@@ -2792,6 +2893,7 @@
             closeModal("delete-dataset-modal");
             closeModal("split-dataset-modal");
             closeModal("balance-dataset-modal");
+            closeModal("shuffle-dataset-modal");
         }
     });
 
@@ -3334,6 +3436,184 @@
         }
     }
 
+    const shuffleState = {
+        datasetId: null,
+        datasetName: "",
+        rowCount: 0,
+        loadSeq: 0,
+        submitting: false,
+    };
+
+    function updateShuffleModeFields() {
+        const mode = document.getElementById("shuffle-ds-mode")?.value || "full";
+        const grpOpts = document.getElementById("shuffle-ds-group-options");
+        const blkOpts = document.getElementById("shuffle-ds-block-options");
+        if (grpOpts) grpOpts.hidden = mode !== "within_groups";
+        if (blkOpts) blkOpts.hidden = mode !== "block";
+    }
+
+    async function loadShuffleGroupColumns(datasetId) {
+        const sel = document.getElementById("shuffle-ds-group-by");
+        if (!sel || !datasetId) return;
+        const seq = ++shuffleState.loadSeq;
+        sel.innerHTML = `<option value="label" selected>label</option>`;
+        try {
+            const res = await fetch(`/api/data/${encodeURIComponent(datasetId)}/extra_columns`);
+            if (!res.ok || seq !== shuffleState.loadSeq) return;
+            const data = await SignalML.safeJson(res);
+            if (seq !== shuffleState.loadSeq) return;
+            const extras = Array.isArray(data?.extra_columns) ? data.extra_columns : [];
+            const seen = new Set(["label"]);
+            extras.forEach(col => {
+                const name = String(col || "").trim();
+                if (!name || seen.has(name)) return;
+                seen.add(name);
+                const opt = document.createElement("option");
+                opt.value = name;
+                opt.textContent = name;
+                sel.appendChild(opt);
+            });
+        } catch (err) {
+            console.warn("Failed to load extra columns for shuffle group selector:", err);
+        }
+    }
+
+    function openShuffleDatasetModal(datasetId, name, rowCount) {
+        shuffleState.datasetId = datasetId;
+        shuffleState.datasetName = name || "";
+        shuffleState.rowCount = Number(rowCount) || 0;
+        const nameEl = document.getElementById("shuffle-ds-source-name");
+        const rowsEl = document.getElementById("shuffle-ds-source-rows");
+        const countEl = document.getElementById("shuffle-ds-count");
+        const seedEl = document.getElementById("shuffle-ds-seed");
+        const modeEl = document.getElementById("shuffle-ds-mode");
+        const grpOrderEl = document.getElementById("shuffle-ds-group-order");
+        const blkSizeEl = document.getElementById("shuffle-ds-block-size");
+        const withinBlkEl = document.getElementById("shuffle-ds-within-blocks");
+        const headEl = document.getElementById("shuffle-ds-preserve-head");
+        const tailEl = document.getElementById("shuffle-ds-preserve-tail");
+        const avoidEl = document.getElementById("shuffle-ds-avoid-identity");
+        const outNameEl = document.getElementById("shuffle-ds-name");
+
+        if (nameEl) nameEl.textContent = shuffleState.datasetName;
+        if (rowsEl) rowsEl.textContent = String(shuffleState.rowCount);
+        if (countEl) countEl.value = "1";
+        if (seedEl) seedEl.value = "42";
+        if (modeEl) modeEl.value = "full";
+        if (grpOrderEl) grpOrderEl.checked = false;
+        if (blkSizeEl) blkSizeEl.value = "10";
+        if (withinBlkEl) withinBlkEl.checked = false;
+        if (headEl) headEl.value = "0";
+        if (tailEl) tailEl.value = "0";
+        if (avoidEl) avoidEl.checked = false;
+        if (outNameEl) outNameEl.value = "";
+
+        updateShuffleModeFields();
+        openModal("shuffle-dataset-modal");
+        loadShuffleGroupColumns(datasetId);
+    }
+
+    async function submitShuffleDatasetModal() {
+        const datasetId = shuffleState.datasetId;
+        if (!datasetId || shuffleState.submitting) return;
+
+        const nShuffles = parseInt(document.getElementById("shuffle-ds-count")?.value ?? "1", 10);
+        if (!Number.isFinite(nShuffles) || nShuffles < 1 || nShuffles > 10000) {
+            SignalML.toast("Shuffle count must be an integer between 1 and 10000.", "error");
+            return;
+        }
+        const rawSeed = (document.getElementById("shuffle-ds-seed")?.value ?? "").trim();
+        const seedVal = rawSeed === "" ? null : parseInt(rawSeed, 10);
+        if (rawSeed !== "" && (!Number.isFinite(seedVal) || seedVal < 0)) {
+            SignalML.toast("Random seed must be a non-negative integer (or empty for random).", "error");
+            return;
+        }
+        const mode = document.getElementById("shuffle-ds-mode")?.value || "full";
+        const groupBy = mode === "within_groups"
+            ? (document.getElementById("shuffle-ds-group-by")?.value || "label")
+            : null;
+        const shuffleGroupOrder = Boolean(document.getElementById("shuffle-ds-group-order")?.checked);
+        const blockSize = parseInt(document.getElementById("shuffle-ds-block-size")?.value ?? "10", 10);
+        if (mode === "block" && (!Number.isFinite(blockSize) || blockSize < 2)) {
+            SignalML.toast("Block size must be an integer >= 2.", "error");
+            return;
+        }
+        const shuffleWithinBlocks = Boolean(document.getElementById("shuffle-ds-within-blocks")?.checked);
+        const preserveHead = parseInt(document.getElementById("shuffle-ds-preserve-head")?.value ?? "0", 10);
+        const preserveTail = parseInt(document.getElementById("shuffle-ds-preserve-tail")?.value ?? "0", 10);
+        if (!Number.isFinite(preserveHead) || preserveHead < 0 || !Number.isFinite(preserveTail) || preserveTail < 0) {
+            SignalML.toast("Preserve head and tail row counts must be non-negative integers.", "error");
+            return;
+        }
+        if (preserveHead + preserveTail > shuffleState.rowCount) {
+            SignalML.toast("Preserve head + tail rows cannot exceed total dataset rows.", "error");
+            return;
+        }
+        const avoidIdentity = Boolean(document.getElementById("shuffle-ds-avoid-identity")?.checked);
+        const outputName = (document.getElementById("shuffle-ds-name")?.value || "").trim() || null;
+
+        const btn = document.getElementById("confirm-shuffle-ds-btn");
+        shuffleState.submitting = true;
+        if (btn) {
+            btn.disabled = true;
+            btn.setAttribute("aria-busy", "true");
+        }
+        try {
+            const res = await fetch(`/api/data/${encodeURIComponent(datasetId)}/shuffle`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    n_shuffles: nShuffles,
+                    seed: seedVal,
+                    mode: mode,
+                    group_by: groupBy,
+                    shuffle_group_order: shuffleGroupOrder,
+                    block_size: Number.isFinite(blockSize) && blockSize >= 2 ? blockSize : 10,
+                    shuffle_within_blocks: shuffleWithinBlocks,
+                    preserve_head: preserveHead,
+                    preserve_tail: preserveTail,
+                    avoid_identity: avoidIdentity,
+                    name: outputName
+                })
+            });
+            const data = await SignalML.safeJson(res);
+            if (res.ok) {
+                const createdName = data.name || "Shuffled dataset";
+                const moved = data.shuffle_info?.moved_count ?? 0;
+                const total = data.shuffle_info?.n_samples ?? data.row_count ?? 0;
+                SignalML.toast(
+                    `Created shuffled dataset "${SignalML.escapeHtml(createdName)}" (${nShuffles}x, ${moved}/${total} rows moved)`,
+                    "success"
+                );
+                closeModal("shuffle-dataset-modal");
+                loadProjectDatasets();
+            } else {
+                SignalML.toast(`Shuffle failed: ${SignalML.escapeHtml(data.detail || res.statusText)}`, "error");
+            }
+        } catch (e) {
+            SignalML.toast(`Error: ${SignalML.escapeHtml(e.message)}`, "error");
+        } finally {
+            shuffleState.submitting = false;
+            if (btn) {
+                btn.disabled = false;
+                btn.removeAttribute("aria-busy");
+            }
+        }
+    }
+
+    document.getElementById("shuffle-ds-mode")?.addEventListener("change", updateShuffleModeFields);
+    document.getElementById("shuffle-ds-seed-random-btn")?.addEventListener("click", () => {
+        const seedEl = document.getElementById("shuffle-ds-seed");
+        if (seedEl) seedEl.value = String(Math.floor(Math.random() * 100000));
+    });
+    document.getElementById("shuffle-dataset-modal")?.addEventListener("click", (e) => {
+        const presetBtn = e.target.closest("button[data-shuffle-preset]");
+        if (!presetBtn) return;
+        const countEl = document.getElementById("shuffle-ds-count");
+        if (countEl) countEl.value = presetBtn.dataset.shufflePreset || "1";
+    });
+    document.getElementById("confirm-shuffle-ds-btn")?.addEventListener("click", submitShuffleDatasetModal);
+
     document.getElementById("confirm-delete-btn").addEventListener("click", submitDeleteModal);
 
     async function loadProjectDatasets() {
@@ -3369,6 +3649,7 @@
                                 <button type="button" class="btn btn-secondary btn-sm" data-ds-action="inspect" data-id="${escId}">Inspect</button>
                                 <button type="button" class="btn btn-secondary btn-sm" data-ds-action="split" data-id="${escId}" data-name="${escName}" data-rows="${Number(d.row_count || 0)}" title="Split dataset into Train / Val / Test datasets with seed">${SignalML.icon('scissors', 'icon-xs')} <span>Split</span></button>
                                 <button type="button" class="btn btn-secondary btn-sm" data-ds-action="balance" data-id="${escId}" data-name="${escName}" data-rows="${Number(d.row_count || 0)}" title="Balance class or metadata group distribution">${SignalML.icon('scale', 'icon-xs')} <span>Balance</span></button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-ds-action="shuffle" data-id="${escId}" data-name="${escName}" data-rows="${Number(d.row_count || 0)}" title="Shuffle dataset rows N times deterministically">${SignalML.icon('shuffle', 'icon-xs')} <span>Shuffle</span></button>
                                 <a href="/api/data/${encodeURIComponent(d.id)}/export_csv" class="btn btn-secondary btn-sm" title="Download dataset as CSV (includes Export Only columns)">${SignalML.icon('download', 'icon-xs')} <span>CSV</span></a>
                                 <a href="/signal-tagger?dataset_id=${encodeURIComponent(d.id)}" class="btn btn-primary btn-sm">Waveform</a>
                                 <button type="button" class="btn btn-secondary btn-sm btn-icon" data-ds-action="rename" data-id="${escId}" data-name="${escName}" title="Rename dataset" aria-label="Rename dataset">${SignalML.icon('pencil', 'icon-xs')}</button>
@@ -3399,6 +3680,8 @@
             openSplitDatasetModal(id, name, btn.dataset.rows || 0);
         } else if (action === "balance") {
             openBalanceDatasetModal(id, name, btn.dataset.rows || 0);
+        } else if (action === "shuffle") {
+            openShuffleDatasetModal(id, name, btn.dataset.rows || 0);
         } else if (action === "rename") {
             renameDataset(id, name);
         } else if (action === "delete") {
@@ -3410,6 +3693,7 @@
     window.autoGroupAllChannelsForCNN = autoGroupAllChannelsForCNN;
     window.openBalanceDatasetModal = openBalanceDatasetModal;
     window.submitBalanceDataset = submitBalanceDataset;
+    window.openShuffleDatasetModal = openShuffleDatasetModal;
 
     document.addEventListener("DOMContentLoaded", async () => {
         await ensureProjectReady();

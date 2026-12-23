@@ -421,6 +421,46 @@ def reproject_clustering(clustering_id: str, payload: ClusteringReprojectRequest
         raise _to_clustering_http_exception(e, "Re-projection failed")
 
 
+@router.post("/{clustering_id}/recompute_metrics", response_class=SafeJSONResponse)
+def recompute_clustering_metrics(
+    clustering_id: str,
+    exclude_noise_silhouette: Optional[bool] = None,
+):
+    """
+    Recomputes density-based, partition, silhouette, and external quality metrics for an
+    existing saved clustering run and updates metrics_json without altering labels or projections.
+    """
+    try:
+        return ClusteringService.recompute_clustering_metrics(
+            clustering_id=clustering_id,
+            exclude_noise_silhouette=exclude_noise_silhouette,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _to_clustering_http_exception(e, "Recomputing clustering metrics failed")
+
+
+@router.post("/recompute_all/{project_id}", response_class=SafeJSONResponse)
+def recompute_project_clustering_metrics(
+    project_id: str,
+    only_missing: bool = True,
+):
+    """
+    Batch-recomputes quality metrics for saved clustering runs in a project.
+    When only_missing=true (default), skips runs that already include the new metric keys.
+    """
+    try:
+        return ClusteringService.recompute_project_clustering_metrics(
+            project_id=project_id,
+            only_missing=only_missing,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _to_clustering_http_exception(e, "Batch recomputing clustering metrics failed")
+
+
 @router.get("/detail/{clustering_id}", response_class=SafeJSONResponse)
 def get_clustering_detail(clustering_id: str):
     """Reloads a saved clustering run from DB and .npz."""
@@ -569,6 +609,7 @@ class ClusterWaveformQueryRequest(BaseModel):
     smooth_polyorder: int = Field(default=3, ge=1, le=7)
     signal_source: str = Field(default="active")
     target_dataset_id: Optional[str] = Field(default=None)
+    stat_types: Optional[List[str]] = Field(default=None)
 
 
 class ClusterWaveformExportRequest(BaseModel):
@@ -582,6 +623,7 @@ class ClusterWaveformExportRequest(BaseModel):
     smooth_polyorder: int = Field(default=3, ge=1, le=7)
     signal_source: str = Field(default="active")
     target_dataset_id: Optional[str] = Field(default=None)
+    stat_types: Optional[List[str]] = Field(default=None)
 
 
 @router.get("/group_waveforms/{clustering_id}/{cluster_label}", response_model=Dict[str, Any], response_class=SafeJSONResponse)
@@ -654,6 +696,7 @@ def export_cluster_group_waveforms_csv(clustering_id: str, payload: ClusterWavef
             smooth_polyorder=payload.smooth_polyorder,
             signal_source=payload.signal_source,
             target_dataset_id=payload.target_dataset_id,
+            stat_types=payload.stat_types,
         )
         mode_slug = "pooled" if str(payload.mode or "overlay").strip().lower() == "pooled" else "overlay"
         return Response(

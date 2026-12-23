@@ -317,19 +317,44 @@ def _single_input_shape(model: Any) -> Tuple[Optional[int], ...]:
     return _shape_tuple(model.input_shape)
 
 
-def prepare_model_input(model: Any, signals: Any) -> Tuple[np.ndarray, List[str]]:
+def prepare_model_input(
+    model: Any,
+    signals: Any,
+    record: Optional[Dict[str, Any]] = None,
+    channel_names: Optional[List[str]] = None,
+) -> Tuple[np.ndarray, List[str]]:
     """
     Reshapes a workflow signal matrix to the model's input tensor rank:
       (N, L)    -> (N, L, 1)  for Conv1D / RNN models expecting (L, C)
       (N, L, C) -> (N, L*C)   for Dense models expecting (D,)
-    Length mismatches are zero-padded / truncated (reported as notes).
+    Honors model input_configs (channels / normalize_channels / region_threshold) via
+    build_signal_channels when present. Length mismatches are zero-padded / truncated
+    (reported as notes).
     """
     notes: List[str] = []
+    if isinstance(signals, dict):
+        if channel_names is None and signals.get("channel_names"):
+            channel_names = [str(c) for c in signals["channel_names"]]
+        if signals.get("X_seq") is not None and getattr(signals["X_seq"], "ndim", 0) == 3:
+            signals = signals["X_seq"]
+        elif "data" in signals:
+            signals = signals["data"]
+
     X = sanitize_matrix(signals)
     if X.ndim == 1:
         X = X.reshape(1, -1)
     in_shape = _single_input_shape(model)
     feat_shape = in_shape[1:]
+
+    input_configs = getattr(model, "_input_configs", None)
+    if not input_configs and record:
+        try:
+            s_json = json.loads(record.get("summary_json") or "{}")
+            if isinstance(s_json.get("input_configs"), list):
+                input_configs = s_json["input_configs"]
+        except Exception:
+            pass
+    cfg = input_configs[0] if (isinstance(input_configs, list) and input_configs and isinstance(input_configs[0], dict)) else {}
 
     if len(feat_shape) == 1:
         target = feat_shape[0]
@@ -340,7 +365,42 @@ def prepare_model_input(model: Any, signals: Any) -> Tuple[np.ndarray, List[str]
             X = _fit_length(X, target, axis=1)
     elif len(feat_shape) == 2:
         target_len, target_ch = feat_shape
-        if X.ndim == 2:
+        raw_channels_cfg = cfg.get("channels")
+        if isinstance(raw_channels_cfg, str):
+            channels = [c.strip() for c in raw_channels_cfg.split(",") if c.strip()]
+        elif isinstance(raw_channels_cfg, list):
+            channels = [str(c).strip() for c in raw_channels_cfg if str(c).strip()]
+        else:
+            channels = []
+        normalize_channels = bool(cfg.get("normalize_channels", False))
+        region_threshold = float(cfg.get("region_threshold", 2.0))
+        input_source = str(cfg.get("input_source") or "auto")
+
+        base_channels = X.shape[2] if X.ndim == 3 else 1
+        use_builder = bool(
+            input_source == "region_mask"
+            or normalize_channels
+            or len(channels) > 1
+            or (
+                channels
+                and any(
+                    c.lower().replace("-", "_") != "raw" or ":" in c
+                    for c in channels
+                )
+            )
+        )
+        if use_builder:
+            from app.services.signal_processing import build_signal_channels
+            eff_ch = ["region_mask"] if input_source == "region_mask" else channels
+            X = build_signal_channels(
+                base_signal=X,
+                channels=eff_ch,
+                normalize_channels=normalize_channels,
+                region_threshold=region_threshold,
+                channel_names=channel_names,
+            )
+            notes.append(f"channels={','.join(eff_ch)}")
+        elif X.ndim == 2:
             if target_ch in (None, 1):
                 X = X[..., np.newaxis]
             elif target_len is not None and X.shape[1] == target_len * target_ch:
@@ -350,6 +410,9 @@ def prepare_model_input(model: Any, signals: Any) -> Tuple[np.ndarray, List[str]
                 notes.append(f"single channel replicated to {target_ch} channels")
         elif X.ndim > 3:
             X = X.reshape(X.shape[0], X.shape[1], -1)
+        elif X.ndim == 3 and base_channels > 1 and channels == ["raw"] and target_ch == 1:
+            X = X[:, :, :1]
+
         if target_ch is not None and X.shape[2] != target_ch:
             if X.shape[2] == 1:
                 X = np.repeat(X, target_ch, axis=2)
@@ -402,12 +465,19 @@ def is_reconstruction_model(model: Any, record: Optional[Dict[str, Any]] = None)
 # --------------------------------------------------------------------------------------
 # Architecture presets (NN-Builder compatible graphs so they open in the NN Builder)
 # --------------------------------------------------------------------------------------
-def build_preset_graph(preset: str, input_len: int, n_classes: int = 2, latent_dim: int = 16) -> Dict[str, Any]:
+def build_preset_graph(
+    preset: str,
+    input_len: int,
+    n_classes: int = 2,
+    latent_dim: int = 16,
+    input_channels: int = 1,
+) -> Dict[str, Any]:
     if preset not in ARCHITECTURE_PRESETS:
         raise WorkflowModelError(
             f"Unknown architecture preset '{preset}'. Choose one of: {', '.join(ARCHITECTURE_PRESETS)}"
         )
     L = int(input_len)
+    C = max(1, int(input_channels or 1))
     latent_dim = max(2, int(latent_dim))
     nodes: List[Dict[str, Any]] = []
     links: List[List[Any]] = []
@@ -422,8 +492,9 @@ def build_preset_graph(preset: str, input_len: int, n_classes: int = 2, latent_d
         nodes.append(node)
         return nid
 
+    ch_cfg = ["raw_all"] if C > 1 else ["raw"]
     if preset == "autoencoder_1d":
-        add("input", {"shape": f"{L}, 1", "input_source": "auto", "custom_name": "signal_input"})
+        add("input", {"shape": f"{L}, {C}", "channels": ch_cfg, "input_source": "auto", "custom_name": "signal_input"})
         add("conv1d", {"filters": 16, "kernel_size": 5, "padding": "same", "activation": "relu", "custom_name": "enc_conv1"})
         add("maxpooling1d", {"pool_size": 2, "padding": "same", "custom_name": "enc_pool1"})
         add("conv1d", {"filters": 32, "kernel_size": 5, "padding": "same", "activation": "relu", "custom_name": "enc_conv2"})
@@ -432,10 +503,10 @@ def build_preset_graph(preset: str, input_len: int, n_classes: int = 2, latent_d
         add("dense", {"units": max(latent_dim * 4, 32), "activation": "relu", "custom_name": "enc_dense"})
         add("dense", {"units": latent_dim, "activation": "linear", "custom_name": "latent_bottleneck"})
         add("dense", {"units": max(latent_dim * 4, 32), "activation": "relu", "custom_name": "dec_dense"})
-        add("dense", {"units": L, "activation": "linear", "custom_name": "dec_signal"})
-        add("reshape", {"target_shape": f"{L}, 1", "custom_name": "reconstruction"})
+        add("dense", {"units": L * C, "activation": "linear", "custom_name": "dec_signal"})
+        add("reshape", {"target_shape": f"{L}, {C}", "custom_name": "reconstruction"})
     elif preset == "cnn1d_classifier":
-        add("input", {"shape": f"{L}, 1", "input_source": "auto", "custom_name": "signal_input"})
+        add("input", {"shape": f"{L}, {C}", "channels": ch_cfg, "input_source": "auto", "custom_name": "signal_input"})
         add("conv1d", {"filters": 16, "kernel_size": 7, "padding": "same", "activation": "relu", "custom_name": "conv1"})
         add("maxpooling1d", {"pool_size": 2, "padding": "same", "custom_name": "pool1"})
         add("conv1d", {"filters": 32, "kernel_size": 5, "padding": "same", "activation": "relu", "custom_name": "conv2"})
@@ -444,7 +515,7 @@ def build_preset_graph(preset: str, input_len: int, n_classes: int = 2, latent_d
         add("dropout", {"rate": 0.2, "custom_name": "dropout"})
         add("dense", {"units": max(2, n_classes), "activation": "softmax", "custom_name": "class_output"})
     elif preset == "mlp_classifier":
-        add("input", {"shape": f"{L}", "input_source": "auto", "custom_name": "signal_input"})
+        add("input", {"shape": f"{L * C}" if C > 1 else f"{L}", "input_source": "auto", "custom_name": "signal_input"})
         add("dense", {"units": 128, "activation": "relu", "custom_name": "hidden1"})
         add("dropout", {"rate": 0.2, "custom_name": "dropout"})
         add("dense", {"units": latent_dim, "activation": "relu", "custom_name": "embedding"})
@@ -470,7 +541,13 @@ def persist_signal_dataset(
     arr = sanitize_matrix(data)
     if arr.ndim == 1:
         arr = arr.reshape(-1, 1)
-    flat = arr.reshape(arr.shape[0], -1) if arr.ndim > 2 else arr
+    is_3d = arr.ndim == 3
+    if is_3d:
+        seq_len_3d = int(arr.shape[1])
+        seq_ch_3d = int(arr.shape[2])
+        flat = arr[:, :, 0].astype(np.float32)
+    else:
+        flat = arr.reshape(arr.shape[0], -1) if arr.ndim > 2 else arr
     n = int(arr.shape[0])
     if n == 0:
         raise WorkflowModelError("Cannot save an empty matrix as a dataset.")
@@ -493,6 +570,8 @@ def persist_signal_dataset(
     dest_path = dest_dir / f"{dataset_id}.npz"
 
     save_dict: Dict[str, Any] = {"data": flat.astype(np.float32), "sample_ids": np.array(sids, dtype=str)}
+    if is_3d:
+        save_dict["X_seq"] = arr.astype(np.float32)
     lab = coerce_labels(labels, expected=n)
     has_labels = False
     if lab is not None:
@@ -514,6 +593,13 @@ def persist_signal_dataset(
         "shape": [n, int(flat.shape[1])],
         "has_labels": has_labels,
     }
+    if is_3d:
+        metadata["seq_length"] = seq_len_3d
+        metadata["seq_channels"] = seq_ch_3d
+        metadata["seq_shape"] = [n, seq_len_3d, seq_ch_3d]
+        metadata["has_sequence"] = True
+        if not (extra_metadata and "sequence_group_names" in extra_metadata):
+            metadata["sequence_group_names"] = [f"ch_{i}" for i in range(seq_ch_3d)]
     if parent_dataset_id:
         metadata["original_dataset_id"] = parent_dataset_id
         metadata["parent_dataset_id"] = parent_dataset_id
@@ -593,6 +679,7 @@ def train_model(
     source_dataset_id: Optional[str] = None,
     sample_ids: Optional[List[str]] = None,
     node_id: str = "",
+    channel_names: Optional[List[str]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Trains either a saved architecture (connected MODEL / `model_id`) or a built-in preset
@@ -678,7 +765,15 @@ def train_model(
             n_classes = len(class_labels)
             if n_classes < 2:
                 raise WorkflowModelError("Classification requires at least 2 distinct label values.")
-        graph_json = build_preset_graph(preset, flat_len, n_classes=n_classes, latent_dim=latent_dim)
+        seq_len_in = int(X_raw.shape[1]) if X_raw.ndim == 3 else flat_len
+        seq_ch_in = int(X_raw.shape[2]) if X_raw.ndim == 3 else 1
+        graph_json = build_preset_graph(
+            preset,
+            seq_len_in,
+            n_classes=n_classes,
+            latent_dim=latent_dim,
+            input_channels=seq_ch_in,
+        )
         try:
             model, _ = KerasModelBuilder.build_model(graph_json)
         except Exception as e:
@@ -686,7 +781,7 @@ def train_model(
         architecture_type = preset
         base_name = f"WF {ARCHITECTURE_PRESETS[preset]['display_name']}"
 
-    X, notes = prepare_model_input(model, X_raw)
+    X, notes = prepare_model_input(model, X_raw, record=source_record, channel_names=channel_names)
     out_shape = _shape_tuple(model.output_shape)[1:]
 
     if task_type in RECON_TASKS and (task_type != "regression" or labels_arr is None):
@@ -927,14 +1022,19 @@ def classification_metrics(y_true_idx: np.ndarray, y_pred: np.ndarray, class_lab
 # --------------------------------------------------------------------------------------
 # Predict / Evaluate
 # --------------------------------------------------------------------------------------
-def predict(model_input: Any, signals: Any, props: Dict[str, Any]) -> Tuple[np.ndarray, Dict[str, Any]]:
+def predict(
+    model_input: Any,
+    signals: Any,
+    props: Dict[str, Any],
+    channel_names: Optional[List[str]] = None,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
     model_id = resolve_model_id(model_input, props)
     if not model_id:
         raise WorkflowModelError("Model Predict requires a connected Model or a model_id selection.")
     if signals is None:
         raise WorkflowModelError("Model Predict requires input signals.")
     model, record = load_keras_model(model_id)
-    X, notes = prepare_model_input(model, signals)
+    X, notes = prepare_model_input(model, signals, record=record, channel_names=channel_names)
     preds = batched_predict(model, X, to_int(props.get("batch_size"), 64))
     out = preds.reshape(preds.shape[0], -1)
     info = {"model_id": model_id, "model_name": record.get("name"), "input_shape": list(X.shape),
@@ -944,14 +1044,20 @@ def predict(model_input: Any, signals: Any, props: Dict[str, Any]) -> Tuple[np.n
     return out, info
 
 
-def evaluate(model_input: Any, signals: Any, labels: Any, props: Dict[str, Any]) -> Tuple[Dict[str, Any], np.ndarray]:
+def evaluate(
+    model_input: Any,
+    signals: Any,
+    labels: Any,
+    props: Dict[str, Any],
+    channel_names: Optional[List[str]] = None,
+) -> Tuple[Dict[str, Any], np.ndarray]:
     model_id = resolve_model_id(model_input, props)
     if not model_id:
         raise WorkflowModelError("Model Evaluate requires a connected Model or a model_id selection.")
     if signals is None:
         raise WorkflowModelError("Model Evaluate requires input signals.")
     model, record = load_keras_model(model_id)
-    X, notes = prepare_model_input(model, signals)
+    X, notes = prepare_model_input(model, signals, record=record, channel_names=channel_names)
     preds = batched_predict(model, X, to_int(props.get("batch_size"), 64))
     n = X.shape[0]
     labels_arr = coerce_labels(labels, expected=n)
@@ -1059,6 +1165,7 @@ def extract_features(
     labels: Any = None,
     sample_ids: Optional[List[str]] = None,
     node_id: str = "",
+    channel_names: Optional[List[str]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Runs a sub-model up to `layer_name` (auto-selected if blank) and persists the features."""
     import keras
@@ -1068,10 +1175,14 @@ def extract_features(
         raise WorkflowModelError("Feature Extractor requires a connected Model (Load Saved Model / Train Model) or a model_id.")
     if signals is None:
         raise WorkflowModelError("Feature Extractor requires input signals.")
-    if isinstance(signals, dict) and "data" in signals:
+    if isinstance(signals, dict) and ("data" in signals or "X_seq" in signals):
         source_dataset_id = source_dataset_id or signals.get("dataset_id")
         labels = labels if labels is not None else signals.get("labels")
-        signals = signals["data"]
+        channel_names = channel_names or signals.get("channel_names")
+        if signals.get("X_seq") is not None and getattr(signals["X_seq"], "ndim", 0) == 3:
+            signals = signals["X_seq"]
+        else:
+            signals = signals["data"]
 
     model, record = load_keras_model(model_id)
     layer_name = str(props.get("layer_name") or "").strip()
@@ -1086,7 +1197,7 @@ def extract_features(
         raise WorkflowModelError(f"Layer '{layer_name}' not found. Available layers: {', '.join(valid)}")
 
     sub = keras.Model(inputs=model.inputs, outputs=target_layer.output)
-    X, notes = prepare_model_input(model, signals)
+    X, notes = prepare_model_input(model, signals, record=record, channel_names=channel_names)
     feats = batched_predict(sub, X, to_int(props.get("batch_size"), 32))
     n = feats.shape[0]
     flat = feats.reshape(n, -1) if feats.ndim > 1 else feats.reshape(-1, 1)
@@ -1154,30 +1265,25 @@ CLUSTER_NODE_ALGOS = {
 
 
 def internal_cluster_metrics(X: np.ndarray, labels: np.ndarray) -> Dict[str, Any]:
-    """Silhouette, Davies-Bouldin and Calinski-Harabasz computed on non-noise points."""
-    from sklearn.metrics import calinski_harabasz_score, davies_bouldin_score, silhouette_score
+    """Density-based and partition clustering quality metrics on non-noise/all points."""
+    from app.services.clustering_metrics import compute_clustering_quality_metrics
 
-    labels = np.asarray(labels)
-    mask = labels != -1
-    valid = labels[mask]
-    uniq = np.unique(valid)
-    out: Dict[str, Any] = {
+    labels_arr = np.asarray(labels)
+    mask = labels_arr != -1
+    uniq = np.unique(labels_arr[mask])
+    metrics = compute_clustering_quality_metrics(
+        eval_features=X,
+        cluster_labels=labels_arr,
+        ground_truth=None,
+        algo_lower="",
+        confidence=None,
+        exclude_noise_silhouette=True,
+    )
+    return {
         "n_clusters": int(len(uniq)),
         "n_noise": int((~mask).sum()),
-        "silhouette_score": None,
-        "davies_bouldin_index": None,
-        "calinski_harabasz_score": None,
+        **metrics,
     }
-    if 2 <= len(uniq) < int(mask.sum()):
-        Xv = X[mask]
-        for key, fn in (("silhouette_score", silhouette_score), ("davies_bouldin_index", davies_bouldin_score),
-                        ("calinski_harabasz_score", calinski_harabasz_score)):
-            try:
-                v = float(fn(Xv, valid))
-                out[key] = round(v, 4) if np.isfinite(v) else None
-            except Exception:
-                out[key] = None
-    return out
 
 
 def _cluster_kwargs(algo: str, props: Dict[str, Any]) -> Dict[str, Any]:
@@ -1309,9 +1415,29 @@ def run_clustering(
             "labels": labels,
             "num_clusters": int(len(set(labels.tolist()) - {-1})) if labels is not None else 0,
             "cluster_distribution": res.get("cluster_distribution"),
-            "metrics": {k: metrics.get(k) for k in ("silhouette_score", "davies_bouldin_index",
-                                                     "calinski_harabasz_score", "adjusted_rand_index",
-                                                     "normalized_mutual_info") if k in metrics},
+            "metrics": {
+                k: metrics.get(k)
+                for k in (
+                    "silhouette_score",
+                    "silhouette_score_excl_noise",
+                    "silhouette_score_incl_noise",
+                    "davies_bouldin_index",
+                    "calinski_harabasz_score",
+                    "adjusted_rand_index",
+                    "normalized_mutual_info",
+                    "dbcv_score",
+                    "cdbw_score",
+                    "s_dbw_score",
+                    "noise_ratio",
+                    "dunn_index",
+                    "xie_beni_index",
+                    "pbm_index",
+                    "inertia_wcss",
+                    "mean_intra_distance",
+                    "mean_cluster_confidence",
+                )
+                if k in metrics
+            },
             "clustering_id": res.get("clustering_id"),
             "source_type": source_type,
             "source_id": source_id,

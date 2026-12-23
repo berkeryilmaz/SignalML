@@ -99,6 +99,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 4. Choose a **Missing Value Strategy** (`zero`, `mean`, `ffill`, or `drop`) and click **Register Dataset** as `raw_sensor_waveforms`.
 5. **Train / Val / Test Split:** Click **Split** on `raw_sensor_waveforms`, set `test_size = 0.20`, `val_size = 0.15`, `seed = 42`, enable **Stratify** (preserves class proportions across splits), and apply to generate `raw_sensor_train`, `raw_sensor_val`, and `raw_sensor_test`.
 6. **Dataset Balancing:** Click **Balance** on `raw_sensor_train`, select `label` as the balance column, choose a strategy (e.g., **`signal_jitter`** with `noise_std = 0.02`, `seed = 42`), inspect the live before/after class count preview, and save as `raw_sensor_train_balanced`.
+7. **Deterministic N-Times Dataset Shuffling:** Click **Shuffle** on any registered dataset to run `n_shuffles` sequential permutation passes (`full`, `within_groups`, or `block` mode) with a configurable `seed`, optional `preserve_head`/`preserve_tail` rows, and `avoid_identity` retry protection. All row-aligned arrays (2D/3D signals, labels, sample IDs, and extra columns) are permuted together and `source_row_indices` is persisted for full lineage tracking.
 
 ### Key Parameters & Tips
 - **Raw Amplitude Preservation:** Data Manager intentionally never scales or one-hot encodes your raw waveforms—keep raw data untouched here and perform normalization/filtering in **Signal Processing** so you can always trace back to true physical amplitudes (`Root Raw`).
@@ -113,6 +114,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
   - `signal_jitter`: Synthesizes minority waveforms by adding controlled Gaussian noise (`noise_std`) + mild amplitude scaling.
   - `smote`: Pure NumPy/scikit-learn k-NN linear interpolation within each minority group (`k_neighbors`).
 - **Tip:** Always split into Train/Val/Test **before** balancing so synthetic rows never leak into validation or test sets.
+- **Multi-Channel 3D Datasets (`.npy` / `.npz`):** You can register 3D tensors shaped `(N, L, C)` directly (with or without `schema_config`). SignalML stores both `X_seq` `(N, L, C)` and a backward-compatible channel-0 slice `data` `(N, L)`, sets `seq_length = L`, `seq_channels = C`, and assigns default channel names `["ch_0", ..., "ch_{C-1}"]` if none are specified. For `.npz` files, `X_seq` is detected first ahead of `data`, `x`, and `signals`.
 
 ### Screenshots
 
@@ -153,7 +155,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
    1. **Baseline Removal:** `subtract_median` (removes per-waveform DC offset).
    2. **Smoothing / Filtering:** `savgol_filter` (`window_length = 7`, `polyorder = 2`) to suppress high-frequency sensor noise while preserving peak height and width.
    3. **Normalization:** `normalize_zscore` (`scope = "row"`) to standardize each waveform to zero mean and unit variance.
-3. Click **Preview Pipeline** to compare the raw (Before) and processed (After) waveforms interactively.
+3. Click **Preview pipeline** to compare the raw (Before) and processed (After) waveforms interactively. Use the **Sample Navigation** toolbar in the comparison card header (`Prev` / `Next`, the `1..N` sample index input, the random sample button, and the channel selector for multi-channel datasets) to inspect any waveform in the dataset along with its sample ID, label, and original vs. processed length and amplitude range.
 4. Enter `Transient Denoise & Z-Score` in the saved pipeline name box and click **Save Pipeline** (you can also export/import pipeline recipes as JSON).
 5. Click **Apply & Save as Dataset**, name it `processed_waveforms`, and confirm. SignalML automatically records the parent→child lineage link from `raw_sensor_waveforms` to `processed_waveforms` and carries over `id`, `label`, and `export_only` columns (`source`).
 
@@ -175,7 +177,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 
 ### What It Does
 - **Neural Network Builder (`/nn-builder`):** Visual drag-and-drop Keras Functional API studio with real-time tensor shape inference, parameter counting, 4-way layout orientation (`LR`, `RL`, `TB`, `BT`), grid snapping, **Custom Layer Studio** (Python `keras.layers.Layer` subclasses), **Architecture Wizard**, and one-click Python code export.
-- **Visual Workflow Builder (`/workflow-builder`):** General-purpose DAG pipeline editor connecting `data_source`, preprocessing steps, model training/inference, feature extraction, clustering, PCA, and exports into a single executable graph.
+- **Visual Workflow Builder (`/workflow-builder`):** General-purpose DAG pipeline editor connecting `data_source`, `shuffle_dataset`, preprocessing steps, model training/inference, feature extraction, clustering, PCA, and exports into a single executable graph.
 
 ### Step-by-Step Instructions
 
@@ -201,6 +203,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 
 ### Key Parameters & Tips
 - **Autoencoders & IDEC:** NN Builder also supports 1D Convolutional/LSTM Autoencoders and the IDEC `ClusteringLayer` for unsupervised joint reconstruction + clustering training.
+- **Multi-Channel Input Configuration:** Select a dataset context (or bind a dataset directly on the `Input` node) to expose **Dataset Channels** (`raw_all` for all `C` channels, plus individual `group:<name>` / `ch:<i>` entries) alongside **Derived Feature Channels** (`derivative_1`, `derivative_2`, `region_mask`, `envelope_rms`, `rolling_mean`, `rolling_std`, `fft_magnitude`). Per-channel derivations such as `group:a:derivative_1`, `ch:1:derivative_2`, and `raw_all:derivative_1` are supported across training, evaluation, feature extraction, workflows, and exported Python code. In the Architecture Wizard, choosing a multi-channel dataset automatically adds and selects `raw_all` and scales reconstruction output dimensions across all 1D templates (`conv_ae`, `dense_ae`, `cnn_classifier`, `bilstm`, `transformer_1d`, `idec_cnn`, `idec_dense`, `hybrid_cnn_tabular`, `lstm_ae`, `unet_1d`).
 - **Bottleneck Naming:** Give your latent `Dense` layer an explicit, readable name (like `latent_embed` or `Latent_Embed_16`) so it is immediately recognizable during **Feature Extraction**.
 
 ### Screenshots
@@ -231,7 +234,8 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 ### Key Parameters & Tips
 - **Reproducibility:** Set an explicit `seed` (e.g., `42`) and enable `stratify` for imbalanced datasets.
 - **Transfer Learning / Fine-Tuning:** Use **Resume Training** from checkpoints or freeze specific layers before fine-tuning on a new domain.
-- **IDEC Mode:** When training an autoencoder with a `ClusteringLayer`, toggle **IDEC Mode** to configure `n_clusters`, `pretrain_epochs`, KL-divergence weight `gamma`, and target distribution `update_interval`.
+- **IDEC Mode:** When training an autoencoder with a `ClusteringLayer`, toggle **IDEC Mode** to configure `n_clusters`, `pretrain_epochs`, KL-divergence weight `gamma`, and target distribution `update_interval`. Multi-channel `(N, L, C)` reconstruction targets are aligned automatically.
+- **Input Compatibility Strip:** Below the **Training dataset** selector, SignalML compares the selected model's expected `(seq_len, channels, channel_list)` against the dataset's `(seq_len, raw_channels, channel_names)` and warns if a multi-channel dataset is paired with a 1-channel model or if expanded channel counts conflict.
 
 ### Screenshots
 
@@ -272,7 +276,12 @@ Performs unsupervised clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, or d
 1. **Run Base Clustering:**
    - Open **Analysis → Clustering & Projection** (`/clustering`).
    - Set **Source Type** to `Feature Set`, select `Latent_Embed_16`, choose `K-Means` with `n_clusters = 3`, `standardize = true`, `reduction_method = PCA`, and click **Run Clustering**.
-   - Review the quality metrics (**Silhouette Score**, **Davies-Bouldin**, **Calinski-Harabasz**, and ground-truth **ARI / NMI**) and explore the interactive 3D/2D projection canvas.
+   - Review the **Clustering quality metrics** panel and explore the interactive 3D/2D projection canvas:
+     - **Primary:** **Silhouette Score** (with optional noise `-1` exclusion toggle).
+     - **Density-based** *(primary focus for `DBSCAN`, `HDBSCAN`, `OPTICS`)*: **DBCV** (`[-1, 1]`, higher is better; log-space core distance + MST density validity for high-D waveforms), **CDbw** (`[0, ∞)`, higher is better; multi-representative compactness × cohesion × separation), **S_Dbw** (`[0, ∞)`, lower is better; scattering + inter-cluster density), and **Noise ratio** (`[0, 1]`, lower is better).
+     - **Partition / K-Means** *(primary focus for `K-Means`, `IDEC`; computed universally on non-noise points for all algorithms)*: **Davies-Bouldin** (lower is better), **Calinski-Harabasz** (higher is better), **Dunn** (higher is better), **Xie-Beni** (lower is better), **PBM** (higher is better), and **Inertia / WCSS** with **mean intra-cluster distance** (`mean d`, lower is better).
+     - **External (ground truth, shown when labels are available):** **ARI** and **NMI**.
+     - For older saved runs created before these metrics were added, click **Recompute metrics** inside the metrics panel to refresh the loaded run, or **Backfill legacy metrics** in **Saved Clustering Runs** to populate missing metrics across the project without altering cluster assignments or projections.
 2. **Reproject (Optional):**
    - Use the **Reproject** controls to switch the same clustering between **PCA**, **t-SNE** (`perplexity`, `max_iter`), and **UMAP** (`n_neighbors`, `min_dist`) without altering cluster assignments.
 3. **Hierarchical Sub-Clustering & Merge:**
@@ -280,9 +289,10 @@ Performs unsupervised clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, or d
    - Click **Merge Sub-Clusters** to fold the child sub-clusters (`Cluster 0.0`, `Cluster 0.1`) back into the parent clustering (`Cluster 1`, `Cluster 2`), producing a unified 4-cluster solution with hierarchical path labels.
 4. **Cluster Waveform Inspector:**
    - Scroll to **Cluster Waveform Inspector (Group Overlay)** and click **Select All** to compare all clusters simultaneously.
-   - Toggle **Per-Cluster (Overlay)** vs. **Combined (Pooled Mean)**, and enable **Show ±1σ Std Dev Envelope** and **Show Faded Individual Signals**.
+   - Toggle **Per-Cluster (Overlay)** vs. **Combined (Pooled Mean)**, switch live **View: `Overlay` / `Grid`** (with configurable columns, **Shared Y-Axis**, and 1-click **Academic Grid Export**), choose any combination of **Pulse Shape** statistics (**Mean** solid, **Median** dashed, **Mode** dotted — point-wise histogram peak mode), and enable **Show ±1σ Std Dev Envelope** and **Show Faded Individual Signals**.
    - Switch the **Signal** dropdown from `Active Source` (`processed_waveforms`, Z-scored) to **`Root Raw: raw_sensor_waveforms`** to inspect true physical amplitudes and baseline offsets of each discovered cluster!
-   - Enable **Smooth: Savitzky-Golay** (`Win = 11`, `Order = 3`, optional **Raw Ghost**) for clean visual inspection, apply **Filters** on `source` or `label` if needed, or click **Export Raw + Labels** to download 1:1 aligned raw signals with cluster assignments.
+   - Enable **Smooth: Savitzky-Golay** (`Win = 11`, `Order = 3`, optional **Raw Ghost**) for clean visual inspection, apply **Filters** on `source` or `label` if needed, click **Export Pulse CSV** (exports the active Mean/Median/Mode curves), or click **Export Raw + Labels** to download 1:1 aligned raw signals with cluster assignments.
+   - Click **Academic Save** on the waveform chart to export publication-ready **300/600 DPI PNG, Vector SVG, or print-ready PDF** in either **Overlay (Single Plot)** or **Grid (Subplots)** layout (configurable columns `Auto / 1 / 2 / 3 / 4`, **Shared Y-Axis**, and **`(a), (b), ...` panel labels**).
 
 ### Key Parameters & Tips
 - **Overlay vs. Pooled Mean:** Use **Overlay** to compare morphologies across clusters; use **Pooled Mean** when combining multiple sub-clusters into one aggregate envelope.
@@ -334,19 +344,20 @@ Performs unsupervised clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, or d
 ## 11. Research Flow & Signal Lineage (`/research-flow`)
 
 ### What It Does
-**Research Flow & Signal Lineage** visualizes the entire project provenance as an interactive multi-stage SVG DAG (Stage 0 Raw File → Stage 1 Raw Dataset → Stage 2 Processing/Split/Balance → Stage 3 Model & Training → Stage 4 Feature Extraction → Stage 5 Clustering → Stage 6 Sub-Cluster/Merge), generates reproducible **Academic Methods (Markdown/JSON)** reports, and exports **1:1 Aligned Raw Signals + Cluster Labels (CSV/NPZ)**.
+**Research Flow & Signal Lineage** visualizes the entire project provenance as an interactive multi-stage SVG DAG (Stage 0 Raw File → Stage 1 Raw Dataset → Stage 2 Processing/Split/Balance/Shuffle → Stage 3 Model Architecture → Stage 4 Model Training → Stage 5 Feature Extraction → Stage 6 Clustering → Stage 7+ Sub-Cluster/Merge), displays full layer-by-layer **Model Architecture** tables, generates reproducible **Academic Methods (Markdown / PDF / JSON)** reports, builds a comprehensive **11-Section ML Experiment Record (UI / Markdown / JSON / PDF)** with selectable **EN / TR** language support, and exports **1:1 Aligned Raw Signals + Cluster Labels (CSV/NPZ)**.
 
 ### Step-by-Step Instructions
 1. Open **Analysis → Research Flow & Lineage** (`/research-flow`).
-2. Inspect the **Project Overview (Full DAG)** showing every dataset, model, feature set, and clustering run in `Acoustic Transient Study`.
-3. Select the merged clustering run from the entity dropdown (or click its node directly on the canvas) to highlight its exact upstream path and inspect step-by-step **Parameters & Metrics** in the right-hand panel.
+2. Inspect the **Project Overview (Full DAG)** showing every dataset, model architecture, training run, feature set, and clustering run in `Acoustic Transient Study`.
+3. Select the merged clustering run from the entity dropdown (or click its node directly on the canvas) to highlight its exact upstream path and inspect step-by-step **Parameters & Metrics** (including the layer-by-layer **Model Architecture** table) in the right-hand panel.
 4. Click **Isolated Experiment Lineage** to filter the DAG strictly to the selected experiment's ancestors, or click **Export SVG** / **Export PNG (2x)** to save the provenance diagram.
-5. Switch to the **Academic Methods (Markdown / JSON)** tab to preview, copy, or download a structured Methods & Provenance report detailing every preprocessing step, neural architecture, training seed, and clustering metric.
-6. Switch to **Raw Signal Traceability** to verify 1:1 alignment statistics (matched count, synthetic count, unmatched count) and export **Raw Signal + Cluster Labels** as **CSV** or compressed **NPZ**.
+5. Switch to the **Academic Methods (MD / PDF / JSON)** tab to choose **EN / TR**, preview, copy, or download a structured Methods & Provenance report (including vector Lineage DAG in `.pdf`) detailing every preprocessing step, neural architecture layer table, training seed, and clustering metric.
+6. Switch to the **ML Experiment Record (11-Section)** tab to inspect all 11 academic reproducibility sections (*1. Dataset Provenance, 2. Preprocessing Configuration, 3. Model Architecture, 4. Training Configuration, 5. Training History, 6. Model Artifact, 7. Feature Extraction, 8. Dimensionality Reduction, 9. Clustering Configuration, 10. Evaluation, 11. Execution Environment*) in structured or Markdown view, switch between **EN / TR**, and download `.pdf` (with embedded vector Lineage DAG and Training History loss curves), `.md`, or `.json`.
+7. Switch to **Raw Signal Trace & Export** to verify 1:1 alignment statistics (matched count, synthetic count, unmatched count) and export **Raw Signal + Cluster Labels** as **CSV** or compressed **NPZ**.
 
 ### Key Parameters & Tips
 - **Deep Links:** Both **Clustering** and **Pivot & Charts** include a **Research Flow** button that jumps directly to `/research-flow` with that specific clustering pre-selected.
-- **Manuscript Readiness:** The generated Markdown Methods report includes exact parameter values (window lengths, learning rates, seeds, Silhouette/ARI/NMI scores) ready to paste into a paper's *Methods* section or supplementary material.
+- **Manuscript Readiness:** Both the **Academic Methods** and **11-Section ML Experiment Record** exports include exact checksums (SHA-256), layer-by-layer model architecture tables, split indices summaries, epoch-by-epoch training history, PCA explained variance, clustering/noise counts, metric computation methods, and execution environment specs (Python, TensorFlow/Keras, scikit-learn, CUDA/GPU, hardware) ready for papers and lab notebooks.
 
 ### Screenshots
 

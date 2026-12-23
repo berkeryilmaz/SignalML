@@ -327,6 +327,168 @@
         font-size: 12px;
         margin-top: var(--space-3);
     }
+    .rf-arch-table-wrap {
+        width: 100%;
+        max-height: 280px;
+        overflow: auto;
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md, 6px);
+        background: var(--surface-1);
+        margin-top: 4px;
+    }
+    .rf-arch-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 11.5px;
+        white-space: nowrap;
+    }
+    .rf-arch-table thead th {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: var(--surface-3);
+        color: var(--text-secondary);
+        font-weight: 600;
+        text-align: left;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--border-default);
+        width: auto;
+    }
+    .rf-arch-table tbody td {
+        padding: 5px 8px;
+        border-bottom: 1px solid var(--border-subtle);
+        color: var(--text-primary);
+        vertical-align: top;
+        white-space: nowrap;
+    }
+    .rf-arch-table tbody tr:last-child td {
+        border-bottom: none;
+    }
+    .rf-arch-table tbody tr:hover td {
+        background: var(--surface-2);
+    }
+    .rf-arch-table .rf-mono-cell {
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+    }
+    .rf-arch-table .rf-num-cell {
+        text-align: right;
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+    }
+    .rf-arch-table .rf-wrap-cell {
+        white-space: normal;
+        min-width: 160px;
+        max-width: 320px;
+        word-break: break-word;
+    }
+    .rf-lang-toggle {
+        display: inline-flex;
+        padding: 2px;
+        border-radius: var(--radius-md, 6px);
+        background: var(--surface-3);
+        border: 1px solid var(--border-default);
+        gap: 2px;
+    }
+    .rf-lang-toggle .btn {
+        border: none;
+        box-shadow: none;
+        min-width: 36px;
+        padding-left: 8px;
+        padding-right: 8px;
+    }
+    .rf-record-sections {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-3);
+    }
+    .rf-record-section {
+        background: var(--surface-2);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md, 6px);
+        padding: var(--space-4);
+    }
+    .rf-record-section-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        flex-wrap: wrap;
+        padding-bottom: var(--space-2);
+        margin-bottom: var(--space-3);
+        border-bottom: 1px solid var(--border-subtle);
+    }
+    .rf-record-section-title {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+    .rf-na-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--surface-3);
+        border: 1px solid var(--border-default);
+        color: var(--text-muted);
+        font-size: 11px;
+        font-weight: 500;
+    }
+    .rf-checksum-code {
+        display: inline-block;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        color: var(--text-secondary);
+        word-break: break-all;
+    }
+    .rf-record-meta-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: var(--space-2) var(--space-4);
+        margin-bottom: var(--space-3);
+    }
+    .rf-record-meta-item {
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: 5px;
+        padding: 7px 10px;
+    }
+    .rf-record-meta-label {
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-bottom: 2px;
+    }
+    .rf-record-meta-value {
+        font-size: 12px;
+        color: var(--text-primary);
+        font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        word-break: break-word;
+    }
+    .rf-record-subcard {
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md, 6px);
+        padding: var(--space-3);
+        margin-bottom: var(--space-3);
+    }
+    .rf-record-subcard:last-child {
+        margin-bottom: 0;
+    }
+    .rf-record-subcard-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        flex-wrap: wrap;
+        margin-bottom: var(--space-2);
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-primary);
+    }
 </style>
 {% endblock %}
 
@@ -445,11 +607,15 @@
             </button>
             <button type="button" class="rf-tab-btn" data-rf-tab="methods" role="tab" aria-selected="false">
                 {{ icon('file-text', 'icon-sm') }}
-                <span>Academic Methods (Markdown / JSON)</span>
+                <span>Academic Methods (MD / PDF / JSON)</span>
             </button>
             <button type="button" class="rf-tab-btn" data-rf-tab="raw-trace" role="tab" aria-selected="false">
                 {{ icon('audio-waveform', 'icon-sm') }}
                 <span>Raw Signal Trace &amp; Export</span>
+            </button>
+            <button type="button" class="rf-tab-btn" data-rf-tab="experiment-record" role="tab" aria-selected="false">
+                {{ icon('file-text', 'icon-sm') }}
+                <span>ML Experiment Record (11-Section)</span>
             </button>
         </div>
 
@@ -466,7 +632,11 @@
                 <div class="text-sm text-secondary" id="rf-methods-subtitle">
                     Reproducible Methods &amp; Provenance summary ready for manuscripts and lab notebooks.
                 </div>
-                <div class="row gap-2 flex-wrap">
+                <div class="row gap-2 align-items-center flex-wrap">
+                    <div class="rf-lang-toggle" role="group" aria-label="Report language">
+                        <button type="button" id="rf-methods-lang-en" class="btn btn-primary btn-xs" data-rf-lang="en" aria-pressed="true">EN</button>
+                        <button type="button" id="rf-methods-lang-tr" class="btn btn-ghost btn-xs" data-rf-lang="tr" aria-pressed="false">TR</button>
+                    </div>
                     <button type="button" id="rf-copy-md-btn" class="btn btn-secondary btn-sm" disabled>
                         {{ icon('copy', 'icon-sm') }}
                         <span>Copy Markdown</span>
@@ -475,9 +645,13 @@
                         {{ icon('download', 'icon-sm') }}
                         <span>Download .md</span>
                     </button>
-                    <button type="button" id="rf-download-json-btn" class="btn btn-primary btn-sm" disabled>
+                    <button type="button" id="rf-download-json-btn" class="btn btn-secondary btn-sm" disabled>
                         {{ icon('file-code', 'icon-sm') }}
                         <span>Download .json</span>
+                    </button>
+                    <button type="button" id="rf-download-pdf-btn" class="btn btn-primary btn-sm" disabled>
+                        {{ icon('download', 'icon-sm') }}
+                        <span>Download .pdf</span>
                     </button>
                 </div>
             </div>
@@ -489,6 +663,45 @@
             <div id="rf-raw-trace-content">
                 <div class="text-sm text-muted">Select a clustering entity to trace its root raw signals and export aligned waveforms + cluster labels.</div>
             </div>
+        </div>
+
+        <!-- Tab 4: ML Experiment Record (11-Section) -->
+        <div id="rf-tab-experiment-record" class="rf-tab-pane" role="tabpanel">
+            <div class="row-between align-items-center flex-wrap gap-2 mb-3">
+                <div class="text-sm text-secondary" id="rf-record-subtitle">
+                    Comprehensive 11-section academic ML Experiment Record covering provenance, architecture, training, clustering, evaluation, and runtime environment.
+                </div>
+                <div class="row gap-2 align-items-center flex-wrap">
+                    <div class="rf-lang-toggle" role="group" aria-label="Experiment record language">
+                        <button type="button" id="rf-record-lang-en" class="btn btn-primary btn-xs" data-rf-lang="en" aria-pressed="true">EN</button>
+                        <button type="button" id="rf-record-lang-tr" class="btn btn-ghost btn-xs" data-rf-lang="tr" aria-pressed="false">TR</button>
+                    </div>
+                    <div class="rf-mode-toggle" role="group" aria-label="Experiment record view mode">
+                        <button type="button" id="rf-record-view-structured" class="btn btn-primary btn-xs" aria-pressed="true">Structured (11 Sections)</button>
+                        <button type="button" id="rf-record-view-markdown" class="btn btn-ghost btn-xs" aria-pressed="false">Markdown</button>
+                    </div>
+                    <button type="button" id="rf-record-copy-md-btn" class="btn btn-secondary btn-sm" disabled>
+                        {{ icon('copy', 'icon-sm') }}
+                        <span>Copy Markdown</span>
+                    </button>
+                    <button type="button" id="rf-record-download-md-btn" class="btn btn-secondary btn-sm" disabled>
+                        {{ icon('download', 'icon-sm') }}
+                        <span>Download .md</span>
+                    </button>
+                    <button type="button" id="rf-record-download-json-btn" class="btn btn-secondary btn-sm" disabled>
+                        {{ icon('file-code', 'icon-sm') }}
+                        <span>Download .json</span>
+                    </button>
+                    <button type="button" id="rf-record-download-pdf-btn" class="btn btn-primary btn-sm" disabled>
+                        {{ icon('download', 'icon-sm') }}
+                        <span>Download .pdf</span>
+                    </button>
+                </div>
+            </div>
+            <div id="rf-record-structured-view">
+                <div class="text-sm text-muted">Select a target entity to generate its 11-section ML Experiment Record.</div>
+            </div>
+            <pre id="rf-record-markdown-view" class="rf-methods-pre" style="display: none;"></pre>
         </div>
     </div>
 </div>

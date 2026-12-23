@@ -2135,3 +2135,33 @@ html.cex-open body {
         min-height: 220px;
     }
 }
+
+/* Signal Processing preview navigation */
+.preview-nav-toolbar {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    flex-wrap: wrap;
+}
+.preview-sample-input {
+    width: 68px;
+    text-align: right;
+}
+.preview-channel-select {
+    width: auto;
+    min-width: 84px;
+}
+.preview-sample-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: 6px 10px;
+    margin-bottom: var(--space-3);
+    background: var(--surface-1);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    font-size: 12px;
+    color: var(--text-secondary);
+}

@@ -4,6 +4,7 @@ import copy
 import time
 import json
 import uuid
+import hashlib
 import logging
 import threading
 from pathlib import Path
@@ -38,6 +39,7 @@ from app.services.keras_model_builder import (
     PositionalEncoding,
     CustomSignalLayer,
 )
+from app.services.environment_info import collect_execution_environment
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -78,6 +80,45 @@ def _sanitize_json_floats(obj: Any) -> Any:
     elif isinstance(obj, (list, tuple)):
         return [_sanitize_json_floats(v) for v in obj]
     return obj
+
+
+def _summarize_split_indices(
+    train_idx: Optional[Any],
+    val_idx: Optional[Any],
+    test_idx: Optional[Any],
+) -> Dict[str, Any]:
+    """Summarize train/val/test split indices with counts, SHA-256 digests, and previews."""
+    summary: Dict[str, Any] = {}
+    for name, idx in (("train", train_idx), ("val", val_idx), ("test", test_idx)):
+        if idx is None:
+            summary[name] = {
+                "count": 0,
+                "sha256": None,
+                "preview_head": [],
+                "preview_tail": [],
+                "indices": None,
+            }
+            continue
+        int_list = [int(i) for i in idx]
+        count = len(int_list)
+        if count == 0:
+            summary[name] = {
+                "count": 0,
+                "sha256": None,
+                "preview_head": [],
+                "preview_tail": [],
+                "indices": None,
+            }
+        else:
+            digest = hashlib.sha256(",".join(str(i) for i in int_list).encode("utf-8")).hexdigest()
+            summary[name] = {
+                "count": count,
+                "sha256": digest,
+                "preview_head": int_list[:15],
+                "preview_tail": int_list[-5:],
+                "indices": int_list if 0 < count <= 2000 else None,
+            }
+    return summary
 
 
 def _build_custom_objects(model_record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -676,6 +717,48 @@ class TrainingService:
         input_tensors = []
         sample_counts = []
 
+        def _extract_channel_names(entry_rec: Dict[str, Any]) -> Optional[List[str]]:
+            meta = (entry_rec or {}).get("metadata") or {}
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except Exception:
+                    meta = {}
+            if not isinstance(meta, dict):
+                return None
+            pstate = meta.get("pipeline_state") or {}
+            if isinstance(pstate, str):
+                try:
+                    pstate = json.loads(pstate)
+                except Exception:
+                    pstate = {}
+            if isinstance(pstate, dict) and pstate.get("sequence_group_names"):
+                return [str(n) for n in pstate["sequence_group_names"]]
+            if meta.get("sequence_group_names"):
+                return [str(n) for n in meta["sequence_group_names"]]
+            seq_grps = (pstate.get("sequence_groups") if isinstance(pstate, dict) else None) or meta.get("sequence_groups")
+            if isinstance(seq_grps, dict):
+                return [str(k) for k in seq_grps.keys()]
+            if isinstance(seq_grps, list) and seq_grps:
+                names = []
+                for sg in seq_grps:
+                    if isinstance(sg, dict) and (sg.get("channel_name") or sg.get("name")):
+                        names.append(str(sg.get("channel_name") or sg.get("name")))
+                if names:
+                    return names
+            return None
+
+        def _parse_channel_list(raw_val: Any) -> List[str]:
+            if raw_val is None:
+                return ["raw"]
+            if isinstance(raw_val, str):
+                parsed = [c.strip() for c in raw_val.split(",") if c.strip()]
+                return parsed or ["raw"]
+            if isinstance(raw_val, (list, tuple)):
+                parsed = [str(c).strip() for c in raw_val if str(c).strip()]
+                return parsed or ["raw"]
+            return ["raw"]
+
         for idx, in_shape in enumerate(shapes_to_process):
             cfg = input_configs[idx] if input_configs and idx < len(input_configs) else {}
             node_ds_id = str(cfg.get("dataset_id", "")).strip()
@@ -686,10 +769,11 @@ class TrainingService:
             X_tabular = entry["X_tabular"]
 
             input_source = cfg.get("input_source", "auto")
-            channels = cfg.get("channels", ["raw"])
-            normalize_channels = cfg.get("normalize_channels", False)
+            channels = _parse_channel_list(cfg.get("channels", ["raw"]))
+            normalize_channels = bool(cfg.get("normalize_channels", False))
             region_threshold = float(cfg.get("region_threshold", 2.0))
             selected_cols = cfg.get("selected_columns", [])
+            channel_names = _extract_channel_names(entry["record"])
 
             rank = len(in_shape)
             if rank == 3:
@@ -701,20 +785,41 @@ class TrainingService:
                 base_ndim = getattr(base, "ndim", 0)
                 base_channels = base.shape[2] if base_ndim == 3 else 1
 
-                if base_ndim == 3 and base_channels > 1 and (channels == ["raw"] or channels == ["raw_all"]) and (expected_ch == base_channels or expected_ch is None):
-                    arr = np.array(base, dtype=np.float32)
-                elif channels and (len(channels) > 1 or (channels[0] not in ("raw", "raw_all")) or input_source == "region_mask"):
+                if input_source == "region_mask":
+                    effective_channels = ["region_mask"]
+                elif base_ndim == 3 and base_channels > 1 and channels == ["raw"] and expected_ch == base_channels:
+                    effective_channels = ["raw_all"]
+                else:
+                    effective_channels = channels
+
+                needs_builder = (
+                    input_source == "region_mask"
+                    or normalize_channels
+                    or len(effective_channels) > 1
+                    or any(
+                        (
+                            c.lower().replace("-", "_") != "raw"
+                            or ":" in c
+                        )
+                        for c in effective_channels
+                    )
+                )
+
+                if needs_builder:
                     from app.services.signal_processing import build_signal_channels
                     arr = build_signal_channels(
                         base_signal=base,
-                        channels=channels if input_source != "region_mask" else ["region_mask"],
+                        channels=effective_channels,
                         normalize_channels=normalize_channels,
                         region_threshold=region_threshold,
-                        existing_region_labels=entry["region_labels"]
+                        existing_region_labels=entry["region_labels"],
+                        channel_names=channel_names,
                     )
                 else:
                     arr = np.array(base, dtype=np.float32)
-                    if arr.ndim == 2:
+                    if arr.ndim == 3 and arr.shape[2] > 1 and effective_channels == ["raw"]:
+                        arr = arr[:, :, :1]
+                    elif arr.ndim == 2:
                         arr = np.expand_dims(arr, axis=-1)
                     elif arr.ndim == 1:
                         arr = arr.reshape(-1, 1, 1)
@@ -728,10 +833,14 @@ class TrainingService:
 
                 expected_ch = in_shape[2]
                 if expected_ch is not None and arr.shape[2] != expected_ch:
-                    if arr.shape[2] > expected_ch:
-                        arr = arr[:, :, :expected_ch]
-                    elif arr.shape[2] == 1 and expected_ch > 1:
+                    if arr.shape[2] == 1 and expected_ch > 1:
                         arr = np.repeat(arr, expected_ch, axis=-1)
+                    else:
+                        raise ValueError(
+                            f"Input {idx} channel mismatch: prepared signal produced {arr.shape[2]} channel(s) "
+                            f"(from channels={effective_channels}, dataset raw_channels={base_channels}), "
+                            f"but model expects {expected_ch} channel(s)."
+                        )
 
                 arr = np.nan_to_num(arr, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
                 input_tensors.append(arr)
@@ -821,9 +930,30 @@ class TrainingService:
                         y_arr = np.pad(y_arr, ((0, 0), (0, out_shape[1] - y_arr.shape[1]), (0, 0)))
                 output_tensors.append(y_arr)
 
-            elif t_source == "reconstruction":
-                base_sig = _select_signal_for_output(out_entry, out_shape)
-                output_tensors.append(_align_target_to_shape(base_sig, out_shape))
+            elif t_source in ("reconstruction", "input_signal"):
+                target_channels_cfg = out_cfg.get("target_channels")
+                use_specific_target_channels = (
+                    target_channels_cfg is not None
+                    and str(target_channels_cfg).strip().lower() not in ("", "all")
+                )
+                if use_specific_target_channels:
+                    from app.services.signal_processing import build_signal_channels
+                    t_channels = _parse_channel_list(target_channels_cfg)
+                    raw_sig = out_entry["X_seq"] if out_entry["X_seq"] is not None else out_entry["data"]
+                    if raw_sig is None:
+                        raw_sig = _select_signal_for_output(out_entry, out_shape)
+                    y_built = build_signal_channels(
+                        base_signal=raw_sig[:min_n],
+                        channels=t_channels,
+                        normalize_channels=bool(out_cfg.get("normalize_channels", False)),
+                        region_threshold=float(out_cfg.get("region_threshold", 2.0)),
+                        existing_region_labels=out_entry["region_labels"][:min_n] if out_entry["region_labels"] is not None else None,
+                        channel_names=_extract_channel_names(out_entry["record"]),
+                    )
+                    output_tensors.append(_align_target_to_shape(y_built, out_shape))
+                else:
+                    base_sig = _select_signal_for_output(out_entry, out_shape)
+                    output_tensors.append(_align_target_to_shape(base_sig, out_shape))
 
             elif t_source in ("label_class", "regression"):
                 if ds_labels is not None:
@@ -1151,6 +1281,7 @@ class TrainingService:
                     seed=seed,
                     stratify=False,
                 )
+                split_info["split_indices"] = _summarize_split_indices(idx_train, idx_val, idx_test)
                 X_train = _slice_data(X, idx_train)
                 if val_dataset_id:
                     X_val, _ = cls._load_external_split_dataset(
@@ -1180,8 +1311,16 @@ class TrainingService:
                     has_test=X_test is not None,
                 )
 
-                recon_target = X_train[0] if isinstance(X_train, list) else X_train
-                recon_val_target = (X_val[0] if isinstance(X_val, list) else X_val) if X_val is not None else None
+                recon_out_shape = model.outputs[recon_out_idx].shape
+                recon_target = _align_target_to_shape(
+                    X_train[0] if isinstance(X_train, list) else X_train,
+                    recon_out_shape,
+                )
+                recon_val_target = (
+                    _align_target_to_shape(X_val[0] if isinstance(X_val, list) else X_val, recon_out_shape)
+                    if X_val is not None
+                    else None
+                )
 
                 if isinstance(recon_target, np.ndarray) and recon_target.size > 0:
                     callbacks[0].y_train_var = float(np.var(recon_target))
@@ -1341,7 +1480,10 @@ class TrainingService:
                 pred_clusters = np.argmax(q_eval, axis=1)
                 cluster_conf = float(np.mean(np.max(q_eval, axis=1)))
                 unique_c, counts_c = np.unique(pred_clusters, return_counts=True)
-                eval_X_arr = eval_X[0] if isinstance(eval_X, list) else eval_X
+                eval_X_arr = _align_target_to_shape(
+                    eval_X[0] if isinstance(eval_X, list) else eval_X,
+                    recon_out_shape,
+                )
                 rec_mse = float(mean_squared_error(eval_X_arr.flatten(), recon_eval.flatten()))
                 rec_mae = float(mean_absolute_error(eval_X_arr.flatten(), recon_eval.flatten()))
 
@@ -1392,6 +1534,7 @@ class TrainingService:
                     stratify=stratify,
                     labels=strat_labels,
                 )
+                split_info["split_indices"] = _summarize_split_indices(train_idx, val_idx, test_idx)
 
                 X_train = _slice_data(X, train_idx)
                 y_train = _slice_data(y, train_idx)
@@ -1598,6 +1741,57 @@ class TrainingService:
                 final_history = copy.deepcopy(job.history)
                 final_eval = copy.deepcopy(job.evaluation or {})
                 final_error = job.error_message
+                elapsed_seconds = round(float(job.elapsed_seconds or 0.0), 3)
+
+            completed_epochs = (
+                max((len(v) for v in final_history.values() if isinstance(v, list)), default=0)
+                if isinstance(final_history, dict)
+                else 0
+            )
+            configured_epochs = job.config.get("epochs")
+            if final_status == "stopped":
+                stop_reason = "user_cancelled"
+            elif final_status == "failed":
+                stop_reason = "failed"
+            elif (
+                bool(job.config.get("early_stopping"))
+                and configured_epochs is not None
+                and completed_epochs < int(configured_epochs)
+            ):
+                stop_reason = "early_stopping"
+            else:
+                stop_reason = "completed_all_epochs"
+
+            best_metric_name: Optional[str] = None
+            best_epoch: Optional[int] = None
+            best_metric_value: Optional[float] = None
+            if isinstance(final_history, dict):
+                if isinstance(final_history.get("val_loss"), list) and len(final_history["val_loss"]) > 0:
+                    best_metric_name = "val_loss"
+                elif isinstance(final_history.get("loss"), list) and len(final_history["loss"]) > 0:
+                    best_metric_name = "loss"
+                if best_metric_name is not None:
+                    for ep_idx, raw_val in enumerate(final_history[best_metric_name], start=1):
+                        try:
+                            val = float(raw_val)
+                        except (TypeError, ValueError):
+                            continue
+                        if np.isfinite(val) and (best_metric_value is None or val < best_metric_value):
+                            best_metric_value = val
+                            best_epoch = ep_idx
+
+            final_eval["training_summary"] = {
+                "stop_reason": stop_reason,
+                "completed_epochs": int(completed_epochs),
+                "configured_epochs": configured_epochs,
+                "best_epoch": best_epoch,
+                "best_metric_name": best_metric_name,
+                "best_metric_value": best_metric_value,
+                "elapsed_seconds": elapsed_seconds,
+            }
+            final_eval["execution_environment"] = collect_execution_environment()
+            with job._lock:
+                job.evaluation = copy.deepcopy(final_eval)
 
             with cls._lock:
                 cls._prune_finished_jobs_locked()

@@ -97,12 +97,16 @@ def get_waveforms(payload: SignalWaveformRequest):
 
 
 def _pipeline_needs_full_dataset(steps: List[Dict[str, Any]]) -> bool:
-    """Returns True if any step depends on cross-row statistics or changes the row axis (e.g. transpose, column/global scope)."""
+    """Returns True if any step depends on cross-row statistics, drops rows, or changes the row axis."""
     for step in steps:
         name = str(step.get("name", "")).strip().lower()
         params = step.get("params", {}) or {}
         if name in ("transpose", "transpose_signals", "t"):
             return True
+        if name == "handle_missing":
+            strat = str(params.get("strategy", "interpolate")).strip().lower()
+            if strat == "drop":
+                return True
         scope = params.get("scope", params.get("axis"))
         if scope is not None:
             raw_scope = str(scope).strip().lower()
@@ -114,52 +118,194 @@ def _pipeline_needs_full_dataset(steps: List[Dict[str, Any]]) -> bool:
     return False
 
 
+def _pipeline_invalidates_row_mapping(steps: List[Dict[str, Any]]) -> bool:
+    """Mirrors run_pipeline_with_indices row-identity tracking (odd transpose or length change while transposed)."""
+    is_transposed = False
+    invalidated = False
+    length_changing_steps = {
+        "first_n",
+        "last_n",
+        "pad",
+        "truncate",
+        "to_fixed_length",
+        "fixed_length",
+        "peak_asymmetric_window",
+        "peak_window",
+        "slice",
+    }
+    for step in steps:
+        name = str(step.get("name", "")).strip().lower()
+        if is_transposed and name in length_changing_steps:
+            invalidated = True
+        if name in ("transpose", "transpose_signals", "t"):
+            is_transposed = not is_transposed
+    return is_transposed or invalidated
+
+
+def _load_preview_channel_data(
+    dataset_id: str,
+    channel_index: Optional[int],
+) -> tuple[np.ndarray, Optional[np.ndarray], int, int]:
+    """Loads dataset array for preview, resolving 3D X_seq or 3D data channel selection."""
+    data, labels, _record = DataManager.load_dataset_arrays(dataset_id)
+    requested_channel = 0 if channel_index is None else int(channel_index)
+    num_channels = 1
+
+    if data.ndim == 3:
+        num_channels = max(1, int(data.shape[2]))
+        if requested_channel < 0 or requested_channel >= num_channels:
+            raise HTTPException(
+                status_code=400,
+                detail=f"channel_index {requested_channel} out of range [0, {num_channels - 1}]",
+            )
+        data = data[:, :, requested_channel]
+    else:
+        if data.ndim == 1:
+            data = data.reshape(1, -1)
+        x_seq = None
+        try:
+            tensors = DataManager.load_dataset_tensors(dataset_id)
+            x_seq = tensors.get("X_seq")
+        except Exception:
+            x_seq = None
+
+        if x_seq is not None and x_seq.ndim == 3 and x_seq.shape[0] == data.shape[0]:
+            num_channels = max(1, int(x_seq.shape[2]))
+            if requested_channel < 0 or requested_channel >= num_channels:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"channel_index {requested_channel} out of range [0, {num_channels - 1}]",
+                )
+            if requested_channel != 0:
+                data = x_seq[:, :, requested_channel]
+        else:
+            if requested_channel < 0 or requested_channel >= num_channels:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"channel_index {requested_channel} out of range [0, {num_channels - 1}]",
+                )
+
+    return data, labels, num_channels, requested_channel
+
+
+def _resolve_preview_indices(
+    payload: SignalProcessRequest,
+    total_samples: int,
+) -> tuple[List[int], bool]:
+    """Resolves deduplicated, validated 0-based preview sample indices (capped at 25)."""
+    if payload.sample_indices is not None and len(payload.sample_indices) > 0:
+        seen = set()
+        resolved: List[int] = []
+        for raw_idx in payload.sample_indices:
+            idx = int(raw_idx)
+            if idx < 0 or idx >= total_samples:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"sample_index {idx} out of range [0, {total_samples - 1}]",
+                )
+            if idx not in seen:
+                seen.add(idx)
+                resolved.append(idx)
+        return resolved[:25], True
+
+    if payload.sample_index is not None:
+        idx = int(payload.sample_index)
+        if idx < 0 or idx >= total_samples:
+            raise HTTPException(
+                status_code=400,
+                detail=f"sample_index {idx} out of range [0, {total_samples - 1}]",
+            )
+        return [idx], True
+
+    default_indices = [0, 1, 2] if total_samples >= 3 else list(range(total_samples))
+    return default_indices, False
+
+
 @router.post("/process_preview")
 def process_preview(payload: SignalProcessRequest):
     """
     Applies preprocessing pipeline to sample signals and returns before/after waveforms.
     """
     try:
-        data, labels, record = DataManager.load_dataset_arrays(payload.dataset_id)
+        data, labels, num_channels, requested_channel = _load_preview_channel_data(
+            payload.dataset_id, payload.channel_index
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    if data.ndim == 1:
-        data = data.reshape(1, -1)
+    total_samples = 0 if (data.ndim == 0 or data.size == 0) else int(data.shape[0])
 
-    if len(data) == 0:
+    if total_samples == 0:
+        if (payload.sample_indices is not None and len(payload.sample_indices) > 0) or payload.sample_index is not None:
+            raise HTTPException(status_code=400, detail="sample_index out of range for empty dataset")
         return {
             "dataset_id": payload.dataset_id,
             "preview_count": 0,
             "pipeline_steps_applied": 0,
             "original_shape": [0, 0],
             "processed_shape": [0, 0],
-            "results": []
+            "total_samples": 0,
+            "processed_total_samples": 0,
+            "row_mapping_changed": False,
+            "num_channels": num_channels,
+            "channel_index": requested_channel,
+            "results": [],
         }
 
-    # Take first 3 signals for preview
-    preview_indices = [0, 1, 2] if len(data) >= 3 else list(range(len(data)))
-    orig_signals = np.nan_to_num(data[preview_indices], copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+    preview_indices, explicit_selection = _resolve_preview_indices(payload, total_samples)
 
     steps = [s.model_dump() for s in payload.pipeline]
+    has_handle_missing = any(str(s.get("name", "")).strip().lower() == "handle_missing" for s in steps)
     needs_full = _pipeline_needs_full_dataset(steps)
+    row_mapping_invalidated = _pipeline_invalidates_row_mapping(steps)
+
+    proc_full = None
+    proc_signals = None
+    kept_indices = None
     try:
         if needs_full:
-            full_clean = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
-            proc_full = run_pipeline(full_clean, steps)
+            full_input = (
+                data.copy()
+                if has_handle_missing
+                else np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+            )
+            proc_full, kept_indices = run_pipeline_with_indices(full_input, steps)
             if proc_full.ndim == 1:
                 proc_full = proc_full.reshape(1, -1)
-            processed_shape = [int(proc_full.shape[0]), int(proc_full.shape[1])]
-            proc_signals = proc_full[:len(preview_indices)]
+            proc_full = np.nan_to_num(proc_full, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            processed_total_samples = int(proc_full.shape[0])
+            processed_shape = [processed_total_samples, int(proc_full.shape[1])]
         else:
-            proc_signals = run_pipeline(orig_signals, steps)
+            orig_slice = (
+                data[preview_indices].copy()
+                if has_handle_missing
+                else np.nan_to_num(data[preview_indices], copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+            )
+            proc_signals = run_pipeline(orig_slice, steps)
             if proc_signals.ndim == 1:
                 proc_signals = proc_signals.reshape(1, -1)
-            processed_shape = [int(data.shape[0]), int(proc_signals.shape[1])]
+            proc_signals = np.nan_to_num(proc_signals, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+            processed_total_samples = total_samples
+            processed_shape = [total_samples, int(proc_signals.shape[1])]
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Pipeline error: {str(e)}")
 
-    proc_signals = np.nan_to_num(proc_signals, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    row_mapping_changed = False
+    orig_to_proc: Optional[Dict[int, int]] = None
+    if needs_full:
+        if (
+            not row_mapping_invalidated
+            and kept_indices is not None
+            and len(kept_indices) == processed_total_samples
+            and len(kept_indices) > 0
+        ):
+            orig_to_proc = {int(orig): pos for pos, orig in enumerate(kept_indices)}
+        elif row_mapping_invalidated:
+            row_mapping_changed = True
+        else:
+            orig_to_proc = {}
 
     # Detect trailing precision step (allowing precision-preserving steps like slice/transpose/reverse after it)
     precision_preserving = {
@@ -194,40 +340,83 @@ def process_preview(payload: SignalProcessRequest):
             out_list.append(fv)
         return out_list
 
+    sample_ids: Optional[List[str]] = None
+    try:
+        sample_ids = DataManager.load_sample_ids(payload.dataset_id, expected_count=total_samples)
+    except Exception:
+        sample_ids = None
+
     results = []
-    preview_count = min(len(preview_indices), proc_signals.shape[0])
-    for i in range(preview_count):
-        idx = preview_indices[i]
-        orig_row = orig_signals[i]
-        proc_row = proc_signals[i]
-        orig_y = _to_clean_float_list(orig_row)
-        proc_y = _to_clean_float_list(proc_row, round_dec=active_round_decimals)
+    for pos, idx in enumerate(preview_indices):
+        proc_row: Optional[np.ndarray] = None
+        dropped = False
+        if needs_full and proc_full is not None:
+            if orig_to_proc is not None:
+                mapped_pos = orig_to_proc.get(idx)
+                if mapped_pos is not None and mapped_pos < processed_total_samples:
+                    proc_row = proc_full[mapped_pos]
+                else:
+                    dropped = True
+            else:
+                if not explicit_selection and idx >= processed_total_samples:
+                    continue
+                if idx < processed_total_samples:
+                    proc_row = proc_full[idx]
+        elif proc_signals is not None and pos < proc_signals.shape[0]:
+            proc_row = proc_signals[pos]
+
+        orig_clean = np.nan_to_num(data[idx], copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+        orig_y = _to_clean_float_list(orig_clean)
         orig_finite = [v for v in orig_y if np.isfinite(v)]
-        proc_finite = [v for v in proc_y if np.isfinite(v)]
+
+        processed_obj: Optional[Dict[str, Any]] = None
+        if proc_row is not None:
+            proc_y = _to_clean_float_list(proc_row, round_dec=active_round_decimals)
+            proc_finite = [v for v in proc_y if np.isfinite(v)]
+            processed_obj = {
+                "length": int(len(proc_y)),
+                "y": proc_y,
+                "min": float(np.min(proc_finite)) if proc_finite else 0.0,
+                "max": float(np.max(proc_finite)) if proc_finite else 0.0,
+            }
+
+        sid = sample_ids[idx] if (sample_ids is not None and idx < len(sample_ids)) else str(idx)
+        label_val: Optional[Any] = None
+        if labels is not None and idx < len(labels):
+            raw_l = labels[idx]
+            if np.issubdtype(type(raw_l), np.integer):
+                label_val = int(raw_l)
+            elif np.issubdtype(type(raw_l), np.floating):
+                label_val = float(raw_l) if np.isfinite(raw_l) else None
+            else:
+                label_val = str(raw_l)
 
         results.append({
             "sample_index": idx,
+            "sample_id": sid,
+            "label": label_val,
+            "dropped": dropped,
             "original": {
-                "length": orig_signals.shape[1],
+                "length": int(data.shape[1]),
                 "y": orig_y,
                 "min": float(np.min(orig_finite)) if orig_finite else 0.0,
-                "max": float(np.max(orig_finite)) if orig_finite else 0.0
+                "max": float(np.max(orig_finite)) if orig_finite else 0.0,
             },
-            "processed": {
-                "length": proc_signals.shape[1],
-                "y": proc_y,
-                "min": float(np.min(proc_finite)) if proc_finite else 0.0,
-                "max": float(np.max(proc_finite)) if proc_finite else 0.0
-            }
+            "processed": processed_obj,
         })
 
     return {
         "dataset_id": payload.dataset_id,
         "preview_count": len(results),
         "pipeline_steps_applied": len(steps),
-        "original_shape": [int(data.shape[0]), int(data.shape[1])],
+        "original_shape": [total_samples, int(data.shape[1])],
         "processed_shape": processed_shape,
-        "results": results
+        "total_samples": total_samples,
+        "processed_total_samples": processed_total_samples,
+        "row_mapping_changed": row_mapping_changed,
+        "num_channels": num_channels,
+        "channel_index": requested_channel,
+        "results": results,
     }
 
 

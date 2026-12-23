@@ -1110,6 +1110,16 @@ def _load_model_and_dataset_inputs(model_id: str, dataset_id: str):
     except Exception:
         try:
             X, y, dataset_record = DataManager.load_dataset_arrays(dataset_id)
+            in_shape_cand = model.input_shape[0] if isinstance(model.input_shape, list) else model.input_shape
+            if len(in_shape_cand) == 3 and dataset_record and dataset_record.get("file_path"):
+                fp = resolve_storage_path(dataset_record["file_path"])
+                if fp and fp.exists() and str(fp).lower().endswith(".npz"):
+                    try:
+                        with np.load(str(fp), allow_pickle=False) as npz:
+                            if "X_seq" in npz and npz["X_seq"].ndim == 3:
+                                X = npz["X_seq"].astype(np.float32)
+                    except Exception:
+                        pass
         except FileNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e))
         except ValueError as e:

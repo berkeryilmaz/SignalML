@@ -1061,18 +1061,60 @@ class NNEditor {
             const curSource = node.properties.input_source || "signal_1d";
             const curChannels = (node.properties.channels || "raw").split(",").map(c => c.trim()).filter(Boolean);
             const shapeStr = String(node.properties.shape || "512, 1");
-            const curSeqLen = parseInt(shapeStr.split(",")[0], 10) || 512;
+            const shapeParts = shapeStr.split(",").map(p => p.trim()).filter(Boolean);
+            const curSeqLen = parseInt(shapeParts[0], 10) || 512;
+            const rawChannels = Math.max(1, parseInt((this.datasetContext && this.datasetContext.raw_channels) || 1, 10) || 1);
+            const expandedCh = this.computeExpandedChannelCount(curChannels, rawChannels);
+            const curChCount = parseInt(shapeParts[1], 10) || expandedCh || 1;
             const hasRegionMask = curChannels.includes("region_mask") || curSource === "region_mask";
 
+            const availSigCh = (this.datasetContext && Array.isArray(this.datasetContext.available_signal_channels))
+                ? this.datasetContext.available_signal_channels
+                : [];
+            const datasetChannelDefs = availSigCh.filter(c => c.kind === "dataset_all" || c.kind === "dataset");
+
             const channelDefs = [
-                { id: "raw", name: "Raw Signal x(t)", tag: "Ham Sinyal" },
-                { id: "derivative_1", name: "1st Derivative dx/dt", tag: "1. Türev" },
-                { id: "derivative_2", name: "2nd Derivative d²x/dt²", tag: "2. Türev" },
-                { id: "region_mask", name: "Regional Labels / Mask", tag: "Bölgesel Etiket" },
-                { id: "envelope_rms", name: "RMS Envelope", tag: "Zarf / Enerji" },
-                { id: "rolling_mean", name: "Rolling Mean", tag: "Hareketli Ort." },
-                { id: "fft_magnitude", name: "FFT Magnitude", tag: "Spektrum" }
+                { id: "raw", name: "Raw Signal x(t)", tag: "Primary" },
+                { id: "derivative_1", name: "1st Derivative dx/dt", tag: "1st deriv" },
+                { id: "derivative_2", name: "2nd Derivative d2x/dt2", tag: "2nd deriv" },
+                { id: "region_mask", name: "Regional Labels / Mask", tag: "Event mask" },
+                { id: "envelope_rms", name: "RMS Envelope", tag: "RMS env" },
+                { id: "rolling_mean", name: "Rolling Mean", tag: "Moving avg" },
+                { id: "fft_magnitude", name: "FFT Magnitude", tag: "Spectrum" }
             ];
+
+            let datasetChannelsHtml = "";
+            if (rawChannels > 1) {
+                const dsItems = datasetChannelDefs.length > 0
+                    ? datasetChannelDefs
+                    : [
+                        { id: "raw_all", label: `All Dataset Channels (${rawChannels} ch)`, kind: "dataset_all" },
+                        ...Array.from({ length: rawChannels }, (_, i) => {
+                            const names = (this.datasetContext && Array.isArray(this.datasetContext.channel_names)) ? this.datasetContext.channel_names : [];
+                            const cname = names[i] || `ch_${i}`;
+                            return { id: `ch:${i}`, label: `Channel ${i}: ${cname}`, kind: "dataset" };
+                        })
+                    ];
+                const dsChipsHtml = dsItems.map(c => {
+                    const isChecked = curChannels.includes(c.id);
+                    const tag = c.kind === "dataset_all" ? `${rawChannels} ch` : "Raw ch";
+                    return `
+                        <label class="channel-chip-label ${isChecked ? 'is-active' : ''}">
+                            <input type="checkbox" class="channel-chk" value="${escapeHtml(c.id)}" ${isChecked ? 'checked' : ''}>
+                            <span class="channel-chip-name">${escapeHtml(c.label || c.id)}</span>
+                            <span class="channel-chip-tag mono">${escapeHtml(tag)}</span>
+                        </label>
+                    `;
+                }).join("");
+                datasetChannelsHtml = `
+                    <div class="mb-2">
+                        <div class="text-xs fw-600 text-primary mb-1">Dataset Channels (${rawChannels} available)</div>
+                        <div class="channel-chips-grid">
+                            ${dsChipsHtml}
+                        </div>
+                    </div>
+                `;
+            }
 
             const channelChipsHtml = channelDefs.map(c => {
                 const isChecked = curChannels.includes(c.id);
@@ -1138,13 +1180,16 @@ class NNEditor {
 
                     ${(curSource === 'signal_1d' || curSource === 'region_mask') ? `
                         <div class="form-group mb-2">
-                            <label class="form-label mb-1">Multi-Channel Feature Channels (${curChannels.length} active)</label>
+                            <label class="form-label mb-1">Multi-Channel Feature Channels (<span class="mono">${expandedCh}</span> active)</label>
                             <div class="channel-presets-bar">
+                                ${rawChannels > 1 ? `<button type="button" class="btn btn-secondary btn-xs channel-preset-btn" data-preset="raw_all">All (${rawChannels}ch)</button>` : ''}
                                 <button type="button" class="btn btn-secondary btn-xs channel-preset-btn" data-preset="raw">Raw (1ch)</button>
-                                <button type="button" class="btn btn-secondary btn-xs channel-preset-btn" data-preset="raw,derivative_1,derivative_2">Raw + 1st &amp; 2nd (3ch)</button>
+                                <button type="button" class="btn btn-secondary btn-xs channel-preset-btn" data-preset="raw,derivative_1,derivative_2">Raw + d1/d2 (3ch)</button>
                                 <button type="button" class="btn btn-secondary btn-xs channel-preset-btn" data-preset="raw,region_mask">Raw + Mask (2ch)</button>
                                 <button type="button" class="btn btn-secondary btn-xs channel-preset-btn" data-preset="raw,derivative_1,derivative_2,region_mask,envelope_rms">Full (5ch)</button>
                             </div>
+                            ${datasetChannelsHtml}
+                            <div class="text-xs fw-600 text-secondary mb-1">Derived Feature Channels (Optional)</div>
                             <div class="channel-chips-grid mb-2">
                                 ${channelChipsHtml}
                             </div>
@@ -1155,10 +1200,14 @@ class NNEditor {
                                 <label class="form-label">Sequence length</label>
                                 <input type="number" id="inspector-input-seqlen" class="form-control mono" value="${curSeqLen}" min="16" step="16">
                             </div>
-                            <div class="form-group m-0 flex-1" id="inspector-thresh-group" ${hasRegionMask ? '' : 'hidden'}>
-                                <label class="form-label">Region threshold (&sigma;)</label>
-                                <input type="number" id="inspector-input-thresh" class="form-control mono" value="${node.properties.region_threshold !== undefined ? node.properties.region_threshold : 2.0}" step="0.1" min="0.1">
+                            <div class="form-group m-0 flex-1">
+                                <label class="form-label">Channels</label>
+                                <input type="number" id="inspector-input-channels" class="form-control mono" value="${curChCount}" min="1" step="1">
                             </div>
+                        </div>
+                        <div class="form-group mb-2" id="inspector-thresh-group" ${hasRegionMask ? '' : 'hidden'}>
+                            <label class="form-label">Region threshold (&sigma;)</label>
+                            <input type="number" id="inspector-input-thresh" class="form-control mono" value="${node.properties.region_threshold !== undefined ? node.properties.region_threshold : 2.0}" step="0.1" min="0.1">
                         </div>
 
                         <div class="form-group mb-2">
@@ -1377,16 +1426,41 @@ class NNEditor {
         if (isInputNode) {
             const inputDsSel = document.getElementById("inspector-input-dataset");
             if (inputDsSel) {
-                inputDsSel.addEventListener("change", (e) => {
+                inputDsSel.addEventListener("change", async (e) => {
                     const dsId = e.target.value;
                     node.properties.dataset_id = dsId;
                     const ds = (this.projectDatasets || []).find(d => d.id === dsId);
                     node.properties.dataset_name = ds ? ds.name : "";
-                    if (ds && ds.col_count) {
-                        let sigLen = ds.col_count;
-                        if (ds.label_col && sigLen > 1) sigLen -= 1;
-                        const channels = (node.properties.channels || "raw").split(",").filter(Boolean);
-                        node.properties.shape = `${sigLen}, ${channels.length || 1}`;
+                    if (dsId) {
+                        try {
+                            const res = await fetch(`/api/data/${dsId}/io_schema`);
+                            if (res.ok) {
+                                const sml = (typeof window !== "undefined" && window.SignalML) || (typeof SignalML !== "undefined" ? SignalML : null);
+                                const schema = sml && typeof sml.safeJson === "function" ? await sml.safeJson(res) : await res.json();
+                                this.datasetContext = schema;
+                                const schemaRawCh = Math.max(1, parseInt(schema.raw_channels || 1, 10) || 1);
+                                const sigLen = parseInt(schema.seq_len || 0, 10) || (ds && ds.col_count ? (ds.label_col && ds.col_count > 1 ? ds.col_count - 1 : ds.col_count) : 512);
+                                const curChs = (node.properties.channels || "raw").split(",").map(c => c.trim()).filter(Boolean);
+                                const nextChs = (schemaRawCh > 1 && (curChs.length === 0 || (curChs.length === 1 && curChs[0] === "raw")))
+                                    ? ["raw_all"]
+                                    : (curChs.length > 0 ? curChs : ["raw"]);
+                                node.properties.channels = nextChs.join(",");
+                                const chCount = this.computeExpandedChannelCount(nextChs, schemaRawCh);
+                                node.properties.shape = `${sigLen}, ${chCount}`;
+                            } else if (ds && ds.col_count) {
+                                let sigLen = ds.col_count;
+                                if (ds.label_col && sigLen > 1) sigLen -= 1;
+                                const curChs = (node.properties.channels || "raw").split(",").filter(Boolean);
+                                node.properties.shape = `${sigLen}, ${this.computeExpandedChannelCount(curChs, 1)}`;
+                            }
+                        } catch (_) {
+                            if (ds && ds.col_count) {
+                                let sigLen = ds.col_count;
+                                if (ds.label_col && sigLen > 1) sigLen -= 1;
+                                const curChs = (node.properties.channels || "raw").split(",").filter(Boolean);
+                                node.properties.shape = `${sigLen}, ${this.computeExpandedChannelCount(curChs, 1)}`;
+                            }
+                        }
                     }
                     if (this.canvas) this.canvas.setDirty(true, true);
                     this.updateInspector(node);
@@ -1404,7 +1478,8 @@ class NNEditor {
                     } else {
                         const channels = (node.properties.channels || "raw").split(",").filter(Boolean);
                         const seqLen = parseInt((node.properties.shape || "512").split(",")[0], 10) || 512;
-                        node.properties.shape = `${seqLen}, ${channels.length || 1}`;
+                        const chCount = this.computeExpandedChannelCount(channels, rawChannels);
+                        node.properties.shape = `${seqLen}, ${chCount}`;
                     }
                     if (this.canvas) this.canvas.setDirty(true, true);
                     this.updateInspector(node);
@@ -1417,9 +1492,10 @@ class NNEditor {
                 btn.addEventListener("click", () => {
                     const preset = btn.dataset.preset;
                     node.properties.channels = preset;
-                    const channels = preset.split(",");
+                    const channels = preset.split(",").filter(Boolean);
                     const seqLen = parseInt((node.properties.shape || "512").split(",")[0], 10) || 512;
-                    node.properties.shape = `${seqLen}, ${channels.length}`;
+                    const chCount = this.computeExpandedChannelCount(channels, rawChannels);
+                    node.properties.shape = `${seqLen}, ${chCount}`;
                     if (this.canvas) this.canvas.setDirty(true, true);
                     this.updateInspector(node);
                     this.validateGraph();
@@ -1434,12 +1510,27 @@ class NNEditor {
                     const finalChannels = checked.length > 0 ? checked : ["raw"];
                     node.properties.channels = finalChannels.join(",");
                     const seqLen = parseInt((node.properties.shape || "512").split(",")[0], 10) || 512;
-                    node.properties.shape = `${seqLen}, ${finalChannels.length}`;
+                    const chCount = this.computeExpandedChannelCount(finalChannels, rawChannels);
+                    node.properties.shape = `${seqLen}, ${chCount}`;
                     if (this.canvas) this.canvas.setDirty(true, true);
                     this.updateInspector(node);
                     this.validateGraph();
                 });
             });
+
+            // Manual Channels numeric input
+            const chInput = document.getElementById("inspector-input-channels");
+            if (chInput) {
+                chInput.addEventListener("input", (e) => {
+                    const newCh = Math.max(1, parseInt(e.target.value, 10) || 1);
+                    const seqLen = parseInt((node.properties.shape || "512").split(",")[0], 10) || 512;
+                    node.properties.shape = `${seqLen}, ${newCh}`;
+                    if (this.canvas) this.canvas.setDirty(true, true);
+                    const badge = document.getElementById("inspector-badge-shape");
+                    if (badge) badge.textContent = node.properties.shape;
+                    this.validateGraph();
+                });
+            }
 
             // Sequence Length input
             const seqInput = document.getElementById("inspector-input-seqlen");
@@ -1738,6 +1829,28 @@ class NNEditor {
         }
     }
 
+    static computeExpandedChannelCount(channelsArr, rawChannels = 1) {
+        const list = Array.isArray(channelsArr)
+            ? channelsArr.map(c => String(c || "").trim()).filter(Boolean)
+            : String(channelsArr || "").split(",").map(c => c.trim()).filter(Boolean);
+        if (list.length === 0) return 1;
+        const rawC = Math.max(1, parseInt(rawChannels, 10) || 1);
+        let total = 0;
+        for (const item of list) {
+            const base = item.split(":", 1)[0].trim().toLowerCase().replace(/-/g, "_");
+            if (base === "raw_all" || base === "all_raw") {
+                total += rawC;
+            } else {
+                total += 1;
+            }
+        }
+        return Math.max(1, total);
+    }
+
+    computeExpandedChannelCount(channelsArr, rawChannels = 1) {
+        return NNEditor.computeExpandedChannelCount(channelsArr, rawChannels);
+    }
+
     syncGraphWithDatasetContext() {
         if (!this.datasetContext || !this.graph || !this.graph._nodes) {
             this.toast("Select a dataset context first", "warning");
@@ -1745,21 +1858,70 @@ class NNEditor {
         }
 
         const seqLen = this.datasetContext.seq_len || 512;
+        const rawChannels = Math.max(1, parseInt(this.datasetContext.raw_channels || 1, 10) || 1);
         let updatedCount = 0;
+        let primaryTargetCh = rawChannels;
 
         this.graph._nodes.forEach(node => {
             const type = (node.type || "").toLowerCase();
             if (type === "keras/input" || type === "input" || type === "keras/inputlayer" || type.endsWith("input")) {
                 const curShape = String(node.properties.shape || "512, 1");
                 const parts = curShape.split(",").map(p => p.trim());
-                if (parts.length >= 2) {
-                    node.properties.shape = `${seqLen}, ${parts.slice(1).join(", ")}`;
-                } else if (parts.length === 1 && node.properties.input_source === "signal_1d") {
-                    node.properties.shape = `${seqLen}, 1`;
+                if (parts.length >= 2 || node.properties.input_source === "signal_1d") {
+                    const curChs = (node.properties.channels || "raw").split(",").map(c => c.trim()).filter(Boolean);
+                    const nextChs = (rawChannels > 1 && (curChs.length === 0 || (curChs.length === 1 && curChs[0] === "raw")))
+                        ? ["raw_all"]
+                        : (curChs.length > 0 ? curChs : ["raw"]);
+                    if (rawChannels > 1) {
+                        node.properties.channels = nextChs.join(",");
+                        const expandedCh = this.computeExpandedChannelCount(nextChs, rawChannels);
+                        node.properties.shape = `${seqLen}, ${expandedCh}`;
+                        primaryTargetCh = expandedCh;
+                    } else if (parts.length >= 2) {
+                        node.properties.shape = `${seqLen}, ${parts.slice(1).join(", ")}`;
+                        primaryTargetCh = parseInt(parts[1], 10) || 1;
+                    } else {
+                        node.properties.shape = `${seqLen}, 1`;
+                        primaryTargetCh = 1;
+                    }
+                    updatedCount++;
                 }
-                updatedCount++;
             }
         });
+
+        // Sync matching AE / IDEC / LSTM-AE reconstruction output layers
+        if (updatedCount > 0) {
+            const nodesById = new Map();
+            this.graph._nodes.forEach(n => nodesById.set(n.id, n));
+            const linksById = this.graph.links || {};
+            const isReconReshape = (node) => {
+                const title = (node.title || "").toLowerCase();
+                if (title.includes("target shape reshape")) return true;
+                const inLinkId = node.inputs && node.inputs[0] && node.inputs[0].link;
+                const inLink = inLinkId != null ? (linksById[inLinkId] || null) : null;
+                if (inLink) {
+                    const srcNode = nodesById.get(inLink.origin_id);
+                    const srcTitle = (srcNode && srcNode.title || "").toLowerCase();
+                    if (srcTitle.includes("reconstruct dense") || srcTitle.includes("reconstructed dense") || srcTitle.includes("target dimension dense")) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            this.graph._nodes.forEach(node => {
+                const type = (node.type || "").toLowerCase();
+                const title = (node.title || "").toLowerCase();
+                if (type === "keras/conv1d" && title.includes("reconstructed waveform")) {
+                    node.properties.filters = primaryTargetCh;
+                } else if (type === "keras/timedistributed" && title.includes("timedistributed dense")) {
+                    node.properties.units = primaryTargetCh;
+                } else if (type === "keras/dense" && (title.includes("reconstruct dense") || title.includes("reconstructed dense") || title.includes("target dimension dense"))) {
+                    node.properties.units = seqLen * primaryTargetCh;
+                } else if (type === "keras/reshape" && isReconReshape(node)) {
+                    node.properties.target_shape = `${seqLen}, ${primaryTargetCh}`;
+                }
+            });
+        }
 
         if (this.canvas) {
             this.canvas.setDirty(true, true);
@@ -1768,7 +1930,7 @@ class NNEditor {
             this.updateInspector(this.selectedNode);
         }
         this.validateGraph();
-        this.toast(`Synced ${updatedCount} input node(s) with dataset seq_len: ${seqLen}`, "success");
+        this.toast(`Synced ${updatedCount} input node(s) with dataset (${seqLen}, ${primaryTargetCh})`, "success");
     }
 
     addMergeInputPort(node) {
@@ -2763,14 +2925,18 @@ class NNEditor {
         const latentDim = params.latentDim || 16;
         const numClasses = params.numClasses || 4;
         const act = params.activation || "relu";
+        const channelsStr = params.inputChannels || "raw";
+        const rawChannels = Math.max(1, parseInt(params.rawChannels || (this.datasetContext && this.datasetContext.raw_channels) || 1, 10) || 1);
+        const numChannels = NNEditor.computeExpandedChannelCount(channelsStr, rawChannels);
 
         if (type === "conv_ae") {
             // 1D Convolutional Autoencoder:
-            // Input(seq, 1) -> Conv1D(base) -> MaxPool(2) -> Conv1D(base*2) -> MaxPool(2) -> Bottleneck(latent)
-            //               -> UpSampling1D(2) -> Conv1D(base*2) -> UpSampling1D(2) -> Conv1D(base) -> Conv1D(1, linear) -> Output
+            // Input(seq, C) -> Conv1D(base) -> MaxPool(2) -> Conv1D(base*2) -> MaxPool(2) -> Bottleneck(latent)
+            //               -> UpSampling1D(2) -> Conv1D(base*2) -> UpSampling1D(2) -> Conv1D(base) -> Conv1D(C, linear) -> Output
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 160];
-            nInput.properties.shape = `${seqLen}, 1`;
+            nInput.properties.channels = channelsStr;
+            nInput.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nInput);
 
             const nEnc1 = LiteGraph.createNode("keras/conv1d");
@@ -2838,7 +3004,7 @@ class NNEditor {
             const nFinal = LiteGraph.createNode("keras/conv1d");
             nFinal.pos = [80, 420];
             nFinal.title = "Reconstructed Waveform";
-            nFinal.properties.filters = 1;
+            nFinal.properties.filters = numChannels;
             nFinal.properties.kernel_size = 3;
             nFinal.properties.activation = "linear";
             this.graph.add(nFinal);
@@ -2869,14 +3035,14 @@ class NNEditor {
                 const nAdjDense = LiteGraph.createNode("keras/dense");
                 nAdjDense.pos = [80, 580];
                 nAdjDense.title = "Target Dimension Dense";
-                nAdjDense.properties.units = seqLen;
+                nAdjDense.properties.units = seqLen * numChannels;
                 nAdjDense.properties.activation = "linear";
                 this.graph.add(nAdjDense);
 
                 const nAdjReshape = LiteGraph.createNode("keras/reshape");
                 nAdjReshape.pos = [80, 660];
                 nAdjReshape.title = "Target Shape Reshape";
-                nAdjReshape.properties.target_shape = `${seqLen}, 1`;
+                nAdjReshape.properties.target_shape = `${seqLen}, ${numChannels}`;
                 this.graph.add(nAdjReshape);
 
                 nDec2.connect(0, nFinal, 0);
@@ -2891,8 +3057,6 @@ class NNEditor {
 
         } else if (type === "unet_1d") {
             // 1D U-Net with Skip Connections & Multi-Channel Support
-            const channelsStr = params.inputChannels || "raw";
-            const numChannels = channelsStr.split(",").filter(Boolean).length || 1;
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 140];
             nInput.properties.channels = channelsStr;
@@ -3008,7 +3172,8 @@ class NNEditor {
             // Dense / MLP Autoencoder
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 180];
-            nInput.properties.shape = `${seqLen}, 1`;
+            nInput.properties.channels = channelsStr;
+            nInput.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nInput);
 
             const nFlat = LiteGraph.createNode("keras/flatten");
@@ -3036,13 +3201,13 @@ class NNEditor {
             const nOutDense = LiteGraph.createNode("keras/dense");
             nOutDense.pos = [1180, 180];
             nOutDense.title = "Reconstruct Dense";
-            nOutDense.properties.units = seqLen;
+            nOutDense.properties.units = seqLen * numChannels;
             nOutDense.properties.activation = "linear";
             this.graph.add(nOutDense);
 
             const nReshape = LiteGraph.createNode("keras/reshape");
             nReshape.pos = [1400, 180];
-            nReshape.properties.target_shape = `${seqLen}, 1`;
+            nReshape.properties.target_shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nReshape);
 
             const nOutput = LiteGraph.createNode("keras/output");
@@ -3062,7 +3227,8 @@ class NNEditor {
             // 1D CNN Classifier
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 200];
-            nInput.properties.shape = `${seqLen}, 1`;
+            nInput.properties.channels = channelsStr;
+            nInput.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nInput);
 
             const nConv1 = LiteGraph.createNode("keras/conv1d");
@@ -3117,7 +3283,8 @@ class NNEditor {
             // BiLSTM Time Series Classifier
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 200];
-            nInput.properties.shape = `${seqLen}, 1`;
+            nInput.properties.channels = channelsStr;
+            nInput.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nInput);
 
             const nBi = LiteGraph.createNode("keras/bidirectional");
@@ -3158,7 +3325,8 @@ class NNEditor {
             // 1D Transformer Attention
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 200];
-            nInput.properties.shape = `${seqLen}, 1`;
+            nInput.properties.channels = channelsStr;
+            nInput.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nInput);
 
             const nConv = LiteGraph.createNode("keras/conv1d");
@@ -3217,7 +3385,8 @@ class NNEditor {
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 220];
             nInput.title = "Signal Input";
-            nInput.properties.shape = `${seqLen}, 1`;
+            nInput.properties.channels = channelsStr;
+            nInput.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nInput);
 
             // Encoder
@@ -3306,7 +3475,7 @@ class NNEditor {
             const nDec2 = LiteGraph.createNode("keras/conv1d");
             nDec2.pos = [2740, 340];
             nDec2.title = "Reconstructed Waveform";
-            nDec2.properties.filters = 1;
+            nDec2.properties.filters = numChannels;
             nDec2.properties.kernel_size = 7;
             nDec2.properties.activation = "linear";
             this.graph.add(nDec2);
@@ -3346,14 +3515,14 @@ class NNEditor {
                 const nAdjDense = LiteGraph.createNode("keras/dense");
                 nAdjDense.pos = [3180, 340];
                 nAdjDense.title = "Target Dimension Dense";
-                nAdjDense.properties.units = seqLen;
+                nAdjDense.properties.units = seqLen * numChannels;
                 nAdjDense.properties.activation = "linear";
                 this.graph.add(nAdjDense);
 
                 const nAdjReshape = LiteGraph.createNode("keras/reshape");
                 nAdjReshape.pos = [3400, 340];
                 nAdjReshape.title = "Target Shape Reshape";
-                nAdjReshape.properties.target_shape = `${seqLen}, 1`;
+                nAdjReshape.properties.target_shape = `${seqLen}, ${numChannels}`;
                 this.graph.add(nAdjReshape);
 
                 nDec2.connect(0, nAdjFlat, 0);
@@ -3368,7 +3537,8 @@ class NNEditor {
             // Dense IDEC with editable Encoder, Decoder, and ClusteringLayer branch
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 200];
-            nInput.properties.shape = `${seqLen}, 1`;
+            nInput.properties.channels = channelsStr;
+            nInput.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nInput);
 
             const nFlat = LiteGraph.createNode("keras/flatten");
@@ -3428,13 +3598,13 @@ class NNEditor {
             const nDecOut = LiteGraph.createNode("keras/dense");
             nDecOut.pos = [1640, 320];
             nDecOut.title = "Reconstructed Dense";
-            nDecOut.properties.units = seqLen;
+            nDecOut.properties.units = seqLen * numChannels;
             nDecOut.properties.activation = "linear";
             this.graph.add(nDecOut);
 
             const nReshape = LiteGraph.createNode("keras/reshape");
             nReshape.pos = [1860, 320];
-            nReshape.properties.target_shape = `${seqLen}, 1`;
+            nReshape.properties.target_shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nReshape);
 
             const nReconOut = LiteGraph.createNode("keras/output");
@@ -3463,7 +3633,8 @@ class NNEditor {
             const nSigIn = LiteGraph.createNode("keras/input");
             nSigIn.pos = [80, 140];
             nSigIn.title = "Signal Waveform Input";
-            nSigIn.properties.shape = `${seqLen}, 1`;
+            nSigIn.properties.channels = channelsStr;
+            nSigIn.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nSigIn);
 
             const nConv1 = LiteGraph.createNode("keras/conv1d");
@@ -3580,13 +3751,14 @@ class NNEditor {
 
         } else if (type === "lstm_ae") {
             // LSTM Autoencoder (Sequence-to-Sequence Reconstruction):
-            // Input(seqLen, 1) -> LSTM(64, return_sequences=true) -> LSTM(32, return_sequences=false)
+            // Input(seqLen, C) -> LSTM(64, return_sequences=true) -> LSTM(32, return_sequences=false)
             // -> RepeatVector(n=seqLen) -> LSTM(32, return_sequences=true) -> LSTM(64, return_sequences=true)
-            // -> TimeDistributed(Dense(1, activation="linear")) -> Output(activation="linear", target_source="reconstruction", loss="mse")
+            // -> TimeDistributed(Dense(C, activation="linear")) -> Output(activation="linear", target_source="reconstruction", loss="mse")
             const nInput = LiteGraph.createNode("keras/input");
             nInput.pos = [80, 200];
             nInput.title = "Signal Input";
-            nInput.properties.shape = `${seqLen}, 1`;
+            nInput.properties.channels = channelsStr;
+            nInput.properties.shape = `${seqLen}, ${numChannels}`;
             this.graph.add(nInput);
 
             const nEnc1 = LiteGraph.createNode("keras/lstm");
@@ -3627,7 +3799,7 @@ class NNEditor {
             nTimeDist.pos = [1500, 200];
             nTimeDist.title = "TimeDistributed Dense";
             nTimeDist.properties.layer_type = "Dense";
-            nTimeDist.properties.units = 1;
+            nTimeDist.properties.units = numChannels;
             nTimeDist.properties.activation = "linear";
             this.graph.add(nTimeDist);
 

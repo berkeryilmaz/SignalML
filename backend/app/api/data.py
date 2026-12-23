@@ -22,6 +22,7 @@ from app.schemas.data import (
     DatasetSplitColumnRequest,
     DatasetSplitRequest,
     DatasetBalanceRequest,
+    DatasetShuffleRequest,
     ExtraColumnRoleUpdate,
 )
 
@@ -368,6 +369,39 @@ def balance_registered_dataset(
             noise_std=payload.noise_std,
             k_neighbors=payload.k_neighbors,
             shuffle=payload.shuffle,
+            name=payload.name,
+        )
+    except (DatasetNotFoundError, FileNotFoundError) as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/{dataset_id}/shuffle", response_model=Dict[str, Any])
+def shuffle_registered_dataset(
+    dataset_id: str,
+    payload: DatasetShuffleRequest,
+):
+    """
+    Shuffles a registered dataset's rows deterministically across N sequential permutation passes
+    (full, within_groups, or block mode), saving the result as a new persistent dataset with
+    aligned signals, labels, sample IDs, extra columns, and source_row_indices.
+    """
+    try:
+        return DataManager.shuffle_dataset(
+            dataset_id=dataset_id,
+            n_shuffles=payload.n_shuffles,
+            seed=payload.seed,
+            mode=payload.mode,
+            group_by=payload.group_by,
+            shuffle_group_order=payload.shuffle_group_order,
+            block_size=payload.block_size,
+            shuffle_within_blocks=payload.shuffle_within_blocks,
+            preserve_head=payload.preserve_head,
+            preserve_tail=payload.preserve_tail,
+            avoid_identity=payload.avoid_identity,
             name=payload.name,
         )
     except (DatasetNotFoundError, FileNotFoundError) as e:

@@ -144,7 +144,30 @@
 
     <!-- Comparison Viewer -->
     <div class="card">
-        <div class="card-title">{{ icon('chart-line') }} <span>Before vs. after transformation comparison</span></div>
+        <div class="card-title row-between flex-wrap gap-2">
+            <div class="row gap-2">
+                {{ icon('chart-line') }}
+                <span>Before vs. after transformation comparison</span>
+            </div>
+            <div class="preview-nav-toolbar" id="preview-nav-toolbar">
+                <select id="preview-channel-select" class="form-control form-control-sm text-xs mono preview-channel-select is-hidden" aria-label="Channel index" title="Select signal channel"></select>
+                <button type="button" class="btn btn-secondary btn-xs" id="preview-prev-btn" title="Previous sample" aria-label="Previous sample" disabled>
+                    {{ icon('chevron-left', 'icon-xs') }} <span>Prev</span>
+                </button>
+                <label class="row gap-1 items-center text-xs text-muted" for="preview-sample-input">
+                    <span>Sample</span>
+                    <input type="number" id="preview-sample-input" class="form-control form-control-sm mono text-xs preview-sample-input" min="1" step="1" value="1" disabled aria-label="Sample number (1-based)">
+                    <span class="mono">/ <span id="preview-total-label">0</span></span>
+                </label>
+                <button type="button" class="btn btn-secondary btn-xs" id="preview-next-btn" title="Next sample" aria-label="Next sample" disabled>
+                    <span>Next</span> {{ icon('chevron-right', 'icon-xs') }}
+                </button>
+                <button type="button" class="btn btn-ghost btn-xs btn-icon" id="preview-random-btn" title="Random sample" aria-label="Random sample" disabled>
+                    {{ icon('shuffle', 'icon-xs') }}
+                </button>
+            </div>
+        </div>
+        <div id="preview-sample-meta" class="preview-sample-meta is-hidden"></div>
         <div id="comparison-chart" class="chart-box-lg w-full"></div>
     </div>
 </div>
@@ -891,43 +914,243 @@
         renderPipelineList();
     };
 
-    async function previewPipeline() {
+    let previewState = {
+        currentIndex: 0,
+        totalSamples: 0,
+        channelIndex: 0,
+        numChannels: 1,
+        reqSeq: 0
+    };
+
+    function formatPreviewNum(v) {
+        if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+        const n = Number(v);
+        if (Math.abs(n) >= 1000 || (Math.abs(n) > 0 && Math.abs(n) < 0.001)) return n.toExponential(2);
+        return Number(n.toFixed(4)).toString();
+    }
+
+    function syncPreviewNavControls() {
+        const prevBtn = document.getElementById("preview-prev-btn");
+        const nextBtn = document.getElementById("preview-next-btn");
+        const randBtn = document.getElementById("preview-random-btn");
+        const sampleInput = document.getElementById("preview-sample-input");
+        const totalLabel = document.getElementById("preview-total-label");
+        const chSelect = document.getElementById("preview-channel-select");
+
+        const total = previewState.totalSamples;
+        if (totalLabel) totalLabel.textContent = String(total);
+        if (sampleInput) {
+            sampleInput.disabled = total <= 0;
+            sampleInput.max = total > 0 ? String(total) : "1";
+            sampleInput.value = total > 0 ? String(previewState.currentIndex + 1) : "0";
+        }
+        if (prevBtn) prevBtn.disabled = total <= 1 || previewState.currentIndex <= 0;
+        if (nextBtn) nextBtn.disabled = total <= 1 || previewState.currentIndex >= total - 1;
+        if (randBtn) randBtn.disabled = total <= 1;
+
+        if (chSelect) {
+            if (previewState.numChannels > 1) {
+                const existingCount = chSelect.options ? chSelect.options.length : 0;
+                if (existingCount !== previewState.numChannels) {
+                    let optsHtml = "";
+                    for (let c = 0; c < previewState.numChannels; c++) {
+                        optsHtml += `<option value="${c}">Ch ${c}</option>`;
+                    }
+                    chSelect.innerHTML = optsHtml;
+                }
+                chSelect.value = String(previewState.channelIndex);
+                chSelect.classList.remove("is-hidden");
+            } else {
+                chSelect.classList.add("is-hidden");
+                chSelect.innerHTML = "";
+            }
+        }
+    }
+
+    function renderPreviewSampleMeta(entry, data) {
+        const metaEl = document.getElementById("preview-sample-meta");
+        if (!metaEl) return;
+        if (!entry) {
+            metaEl.classList.add("is-hidden");
+            metaEl.innerHTML = "";
+            return;
+        }
+
+        const leftParts = [
+            `<span>Sample <strong class="mono text-primary">#${entry.sample_index}</strong></span>`
+        ];
+        if (entry.sample_id !== null && entry.sample_id !== undefined && String(entry.sample_id) !== "") {
+            leftParts.push(`<span>ID: <span class="mono text-primary">${escapeHtml(entry.sample_id)}</span></span>`);
+        }
+        if (entry.label !== null && entry.label !== undefined && String(entry.label) !== "") {
+            leftParts.push(`<span>Label: <span class="badge badge-neutral mono">${escapeHtml(entry.label)}</span></span>`);
+        }
+        if (previewState.numChannels > 1) {
+            leftParts.push(`<span>Ch: <span class="mono text-primary">${previewState.channelIndex}</span></span>`);
+        }
+
+        const rightParts = [];
+        if (entry.original) {
+            rightParts.push(
+                `<span>Original: <span class="mono">${entry.original.length} pts [${formatPreviewNum(entry.original.min)}, ${formatPreviewNum(entry.original.max)}]</span></span>`
+            );
+        }
+        if (entry.processed !== null && entry.processed !== undefined) {
+            rightParts.push(
+                `<span>Processed: <span class="mono text-primary">${entry.processed.length} pts [${formatPreviewNum(entry.processed.min)}, ${formatPreviewNum(entry.processed.max)}]</span></span>`
+            );
+        } else if (entry.dropped) {
+            rightParts.push(`<span class="badge badge-warning">Dropped by handle_missing(drop)</span>`);
+        } else if (data && data.row_mapping_changed) {
+            rightParts.push(`<span class="badge badge-warning">No processed row (row mapping changed: ${data.processed_total_samples} rows)</span>`);
+        } else {
+            rightParts.push(`<span class="badge badge-warning">No processed output</span>`);
+        }
+
+        metaEl.innerHTML = `
+            <div class="cluster gap-3">${leftParts.join("")}</div>
+            <div class="cluster gap-3">${rightParts.join("")}</div>
+        `;
+        metaEl.classList.remove("is-hidden");
+    }
+
+    async function previewPipeline(options = {}) {
+        const silent = Boolean(options && options.silent);
         const datasetId = document.getElementById("proc-dataset-select").value;
         if (!datasetId) return;
 
+        const seq = ++previewState.reqSeq;
         try {
+            const reqBody = {
+                dataset_id: datasetId,
+                pipeline: pipelineSteps,
+                sample_indices: [previewState.currentIndex]
+            };
+            if (previewState.channelIndex > 0) {
+                reqBody.channel_index = previewState.channelIndex;
+            }
+
             const res = await fetch("/api/signals/process_preview", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ dataset_id: datasetId, pipeline: pipelineSteps })
+                body: JSON.stringify(reqBody)
             });
 
             const data = await SignalML.safeJson(res);
+            if (seq !== previewState.reqSeq) return;
+
             if (!res.ok) {
                 SignalML.toast(`Pipeline error: ${data.detail || data.error || res.statusText}`, "error");
                 return;
             }
+
+            const totalSamples = Number.isFinite(Number(data.total_samples))
+                ? Number(data.total_samples)
+                : (Array.isArray(data.original_shape) ? Number(data.original_shape[0]) : 0);
+            previewState.totalSamples = Math.max(0, totalSamples);
+            previewState.numChannels = Math.max(1, Number(data.num_channels || 1));
+            previewState.channelIndex = Math.max(0, Math.min(Number(data.channel_index || 0), previewState.numChannels - 1));
+            if (previewState.totalSamples > 0 && previewState.currentIndex >= previewState.totalSamples) {
+                previewState.currentIndex = previewState.totalSamples - 1;
+            } else if (previewState.totalSamples === 0) {
+                previewState.currentIndex = 0;
+            }
+            syncPreviewNavControls();
 
             while (comparisonChart.series.length > 0) comparisonChart.series[0].remove(false);
 
             if (data.results && data.results.length > 0) {
                 const r = data.results[0];
                 const p = SignalML.getThemePalette();
-                comparisonChart.addSeries({ name: `Original (len ${r.original.length})`, data: r.original.y, color: p.textMuted, dashStyle: "ShortDash" }, false);
-                comparisonChart.addSeries({ name: `Processed (len ${r.processed.length})`, data: r.processed.y, color: p.accent, lineWidth: 2 }, false);
+                comparisonChart.addSeries({
+                    name: `Original #${r.sample_index} (len ${r.original.length})`,
+                    data: r.original.y,
+                    color: p.textMuted,
+                    dashStyle: "ShortDash"
+                }, false);
+                if (r.processed !== null && r.processed !== undefined) {
+                    comparisonChart.addSeries({
+                        name: `Processed #${r.sample_index} (len ${r.processed.length})`,
+                        data: r.processed.y,
+                        color: p.accent,
+                        lineWidth: 2
+                    }, false);
+                }
                 comparisonChart.redraw();
-            }
-            if (Array.isArray(data.original_shape) && Array.isArray(data.processed_shape) && data.original_shape[0] !== data.processed_shape[0]) {
-                SignalML.toast(`Pipeline preview updated (${data.original_shape[0]} x ${data.original_shape[1]} -> ${data.processed_shape[0]} x ${data.processed_shape[1]})`, "success");
+                renderPreviewSampleMeta(r, data);
             } else {
-                SignalML.toast("Pipeline preview updated", "success");
+                comparisonChart.redraw();
+                renderPreviewSampleMeta(null, data);
+            }
+
+            if (!silent) {
+                const firstResult = (data.results && data.results.length > 0) ? data.results[0] : null;
+                if (firstResult && firstResult.processed === null) {
+                    if (firstResult.dropped) {
+                        SignalML.toast(`Sample #${firstResult.sample_index} was dropped by pipeline (showing original only)`, "warning");
+                    } else {
+                        SignalML.toast(`No processed row for sample #${firstResult.sample_index} after row remapping (showing original only)`, "warning");
+                    }
+                } else if (Array.isArray(data.original_shape) && Array.isArray(data.processed_shape) && data.original_shape[0] !== data.processed_shape[0]) {
+                    SignalML.toast(`Pipeline preview updated (${data.original_shape[0]} x ${data.original_shape[1]} -> ${data.processed_shape[0]} x ${data.processed_shape[1]})`, "success");
+                } else {
+                    SignalML.toast("Pipeline preview updated", "success");
+                }
             }
         } catch (e) {
-            SignalML.toast(`Error: ${e.message}`, "error");
+            if (seq === previewState.reqSeq) {
+                SignalML.toast(`Error: ${e.message}`, "error");
+            }
         }
     }
 
-    document.getElementById("preview-pipeline-btn").onclick = previewPipeline;
+    function navigatePreviewSample(newIndex) {
+        if (previewState.totalSamples <= 0) return;
+        const clamped = Math.max(0, Math.min(previewState.totalSamples - 1, Math.trunc(newIndex)));
+        if (clamped === previewState.currentIndex) {
+            syncPreviewNavControls();
+            return;
+        }
+        previewState.currentIndex = clamped;
+        syncPreviewNavControls();
+        previewPipeline({ silent: true });
+    }
+
+    document.getElementById("preview-prev-btn").onclick = () => {
+        navigatePreviewSample(previewState.currentIndex - 1);
+    };
+    document.getElementById("preview-next-btn").onclick = () => {
+        navigatePreviewSample(previewState.currentIndex + 1);
+    };
+    document.getElementById("preview-random-btn").onclick = () => {
+        if (previewState.totalSamples <= 1) return;
+        let randIdx = Math.floor(Math.random() * previewState.totalSamples);
+        if (randIdx === previewState.currentIndex) {
+            randIdx = (randIdx + 1) % previewState.totalSamples;
+        }
+        navigatePreviewSample(randIdx);
+    };
+    document.getElementById("preview-sample-input").onchange = (e) => {
+        if (previewState.totalSamples <= 0) return;
+        const raw = e && e.target ? e.target.value : "";
+        const oneBased = parseIntInput(raw, previewState.currentIndex + 1, 1, previewState.totalSamples);
+        navigatePreviewSample(oneBased - 1);
+    };
+    document.getElementById("preview-sample-input").onkeydown = (e) => {
+        if (e && e.key === "Enter") {
+            e.preventDefault();
+            const raw = e.target ? e.target.value : "";
+            const oneBased = parseIntInput(raw, previewState.currentIndex + 1, 1, Math.max(1, previewState.totalSamples));
+            navigatePreviewSample(oneBased - 1);
+        }
+    };
+    document.getElementById("preview-channel-select").onchange = (e) => {
+        const ch = parseIntInput(e && e.target ? e.target.value : "0", 0, 0, Math.max(0, previewState.numChannels - 1));
+        previewState.channelIndex = ch;
+        previewPipeline({ silent: true });
+    };
+
+    document.getElementById("preview-pipeline-btn").onclick = () => previewPipeline({ silent: false });
 
     document.getElementById("apply-pipeline-btn").onclick = async () => {
         const datasetId = document.getElementById("proc-dataset-select").value;
@@ -1048,8 +1271,20 @@
                 const dList = Array.isArray(datasets) ? datasets : [];
                 sel.innerHTML = dList.map(d => `<option value="${d.id}">${d.name} (${d.row_count} x ${d.col_count})</option>`).join("");
                 if (dList.length > 0) {
+                    previewState.currentIndex = 0;
+                    previewState.channelIndex = 0;
+                    previewState.totalSamples = Number(dList[0].row_count || 0);
+                    previewState.numChannels = 1;
+                    syncPreviewNavControls();
                     previewPipeline();
                     updateExportExtraColumns(sel.value);
+                } else {
+                    previewState.currentIndex = 0;
+                    previewState.channelIndex = 0;
+                    previewState.totalSamples = 0;
+                    previewState.numChannels = 1;
+                    syncPreviewNavControls();
+                    renderPreviewSampleMeta(null, null);
                 }
             }
         } catch (e) {
@@ -1218,6 +1453,11 @@
     };
 
     document.getElementById("proc-dataset-select").onchange = (e) => {
+        previewState.currentIndex = 0;
+        previewState.channelIndex = 0;
+        previewState.totalSamples = 0;
+        previewState.numChannels = 1;
+        syncPreviewNavControls();
         previewPipeline();
         updateExportExtraColumns(e.target.value);
     };

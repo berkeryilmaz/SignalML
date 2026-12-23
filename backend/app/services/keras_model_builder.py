@@ -974,6 +974,55 @@ class KerasModelBuilder:
         return unique_name
 
     @staticmethod
+    def _resolve_input_shape(props: Dict[str, Any]) -> Tuple[Tuple[int, ...], List[str]]:
+        """Resolves Keras Input shape tuple and channel list, expanding 'raw_all' cleanly."""
+        from app.services.signal_processing import _canonical_channel_op, resolve_channel_count
+
+        shape_str = str(props.get("shape", props.get("input_shape", "512, 1")))
+        channels_prop = props.get("channels")
+        if isinstance(channels_prop, str):
+            channels_list = [c.strip() for c in channels_prop.split(",") if c.strip()]
+        elif isinstance(channels_prop, list):
+            channels_list = [str(c).strip() for c in channels_prop if str(c).strip()]
+        else:
+            channels_list = []
+
+        shape_parts = [int(s.strip()) for s in shape_str.split(",") if s.strip()]
+        if channels_list:
+            has_raw_all = any(
+                _canonical_channel_op(c.split(":", 1)[0]) == "raw_all"
+                for c in channels_list
+            )
+            raw_ch_hint = shape_parts[1] if len(shape_parts) == 2 and shape_parts[1] > 1 else 1
+            dataset_id = str(props.get("dataset_id", "")).strip()
+            resolved_from_dm = False
+
+            if has_raw_all and dataset_id and (len(shape_parts) == 1 or shape_parts[1] <= 1):
+                try:
+                    from app.services.data_manager import DataManager
+                    schema = DataManager.get_dataset_io_schema(dataset_id)
+                    dm_ch = int(schema.get("raw_channels") or 1)
+                    if dm_ch > 1:
+                        raw_ch_hint = dm_ch
+                        resolved_from_dm = True
+                except Exception:
+                    pass
+
+            expanded = resolve_channel_count(channels_list, raw_channels=raw_ch_hint)
+            if has_raw_all:
+                if len(shape_parts) == 2:
+                    shape_parts[1] = expanded if resolved_from_dm else max(shape_parts[1], expanded)
+                elif len(shape_parts) == 1:
+                    shape_parts.append(expanded)
+            elif len(channels_list) > 1:
+                if len(shape_parts) == 2 and shape_parts[1] == 1:
+                    shape_parts[1] = expanded
+                elif len(shape_parts) == 1:
+                    shape_parts.append(expanded)
+
+        return tuple(shape_parts), channels_list
+
+    @staticmethod
     def _create_keras_layer(node_type: str, props: Dict[str, Any], node_id: str, name: Optional[str] = None) -> Any:
         """Instantiates the corresponding Keras layer based on node type and properties."""
         t = KerasModelBuilder.clean_node_type(node_type)
@@ -982,22 +1031,7 @@ class KerasModelBuilder:
 
         # 1. Core Layers
         if t in ("input", "inputlayer"):
-            shape_str = str(props.get("shape", props.get("input_shape", "512, 1")))
-            channels_prop = props.get("channels")
-            channels_list = []
-            if isinstance(channels_prop, str):
-                channels_list = [c.strip() for c in channels_prop.split(",") if c.strip()]
-            elif isinstance(channels_prop, list):
-                channels_list = [str(c).strip() for c in channels_prop if str(c).strip()]
-
-            shape_parts = [int(s.strip()) for s in shape_str.split(",") if s.strip()]
-            if len(channels_list) > 1:
-                if len(shape_parts) == 2 and shape_parts[1] == 1:
-                    shape_parts[1] = len(channels_list)
-                elif len(shape_parts) == 1:
-                    shape_parts.append(len(channels_list))
-
-            shape = tuple(shape_parts)
+            shape, _ = KerasModelBuilder._resolve_input_shape(props)
             return layers.Input(shape=shape, name=name)
 
         elif t == "dense":
@@ -1948,20 +1982,7 @@ class KerasModelBuilder:
 
             # Case 1: Input Layer
             if clean_ntype in ("input", "inputlayer"):
-                shape_str = str(props.get("shape", props.get("input_shape", "512, 1")))
-                channels_prop = props.get("channels")
-                channels_list = []
-                if isinstance(channels_prop, str):
-                    channels_list = [c.strip() for c in channels_prop.split(",") if c.strip()]
-                elif isinstance(channels_prop, list):
-                    channels_list = [str(c).strip() for c in channels_prop if str(c).strip()]
-                shape_parts = [int(s.strip()) for s in shape_str.split(",") if s.strip()]
-                if len(channels_list) > 1:
-                    if len(shape_parts) == 2 and shape_parts[1] == 1:
-                        shape_parts[1] = len(channels_list)
-                    elif len(shape_parts) == 1:
-                        shape_parts.append(len(channels_list))
-                shape_tuple = tuple(shape_parts)
+                shape_tuple, channels_list = cls._resolve_input_shape(props)
                 ds_comment = f" (bound to dataset '{props.get('dataset_id')}')" if props.get("dataset_id") else ""
                 ch_comment = f", channels={channels_list}" if channels_list else ""
                 layer_lines.append(f"    # Input Node {nid}{ds_comment}{ch_comment}")
@@ -2429,37 +2450,148 @@ if RANDOM_SEED is not None:
 # =====================================================================
 # 1. DATA PREPROCESSING & MULTI-CHANNEL DERIVATION PIPELINE
 # =====================================================================
-def build_signal_channels(base_signal, channels=None, normalize_channels=False):
+def build_signal_channels(base_signal, channels=None, normalize_channels=False, region_threshold=2.0, channel_names=None):
     \"\"\"
     Builds multi-channel derived signal representations:
-    - 'raw': Original signal waveform x(t)
+    - 'raw': Original primary signal waveform x(t) (channel 0 if 3D)
+    - 'raw_all': All channels from base_signal (0..C-1)
+    - 'group:<name>': Named channel lookup in channel_names (case-insensitive fallback)
+    - 'ch:<idx>' / 'channel:<idx>' / 'channel_<idx>': 0-based channel index
     - 'derivative_1': 1st derivative via np.gradient(x, axis=1)
     - 'derivative_2': 2nd derivative via np.gradient(np.gradient(x, axis=1), axis=1)
     - 'region_mask': Event mask where signal exceeds mean + threshold * std
+    - 'envelope_rms': Moving RMS envelope
+    - 'rolling_mean': Moving average baseline
+    - 'rolling_std': Moving standard deviation
+    - 'fft_magnitude': Real FFT magnitude spectrum interpolated to seq_len
+    Supports per-channel derivation '<base_spec>:<derived_op>' (e.g. 'raw_all:derivative_1', 'ch:1:derivative_2').
     \"\"\"
-    arr = np.asarray(base_signal, dtype=np.float32)
-    sig = arr[:, :, 0] if arr.ndim == 3 else (arr if arr.ndim == 2 else arr.reshape(1, -1))
+    import re as _re
+    from scipy.ndimage import uniform_filter1d as _uniform_filter1d
+
+    arr = np.nan_to_num(np.asarray(base_signal, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    if arr.ndim == 3:
+        N, seq_len, num_raw_ch = arr.shape
+        sig = arr[:, :, 0]
+    else:
+        arr = arr if arr.ndim == 2 else arr.reshape(arr.shape[0], -1)
+        sig = arr
+        N, seq_len = sig.shape
+        num_raw_ch = 1
+
     if not channels:
         channels = ["raw"]
-    ch_list = []
-    for c in channels:
-        c_low = str(c).lower()
-        if c_low in ("derivative_1", "d1"):
-            ch_data = np.gradient(sig, axis=1).astype(np.float32)
-        elif c_low in ("derivative_2", "d2"):
-            ch_data = np.gradient(np.gradient(sig, axis=1), axis=1).astype(np.float32)
-        elif c_low in ("region_mask", "regional_labels"):
-            th = np.mean(sig, axis=1, keepdims=True) + 2.0 * np.std(sig, axis=1, keepdims=True)
-            ch_data = (sig >= th).astype(np.float32)
-        else:
-            ch_data = sig.copy()
-        if normalize_channels and c_low not in ("region_mask", "regional_labels"):
+
+    w = max(3, seq_len // 32) if seq_len > 0 else 1
+
+    def _canon(tok):
+        c = str(tok).strip().lower().replace("-", "_")
+        aliases = {{
+            "raw": "raw", "original": "raw", "sig": "raw", "signal": "raw", "x": "raw",
+            "raw_all": "raw_all", "all_raw": "raw_all",
+            "derivative_1": "derivative_1", "d1": "derivative_1", "dx_dt": "derivative_1", "first_derivative": "derivative_1",
+            "derivative_2": "derivative_2", "d2": "derivative_2", "d2x_dt2": "derivative_2", "second_derivative": "derivative_2",
+            "region_mask": "region_mask", "regional_labels": "region_mask", "region_labels": "region_mask", "mask": "region_mask",
+            "envelope_rms": "envelope_rms", "rms": "envelope_rms", "envelope": "envelope_rms",
+            "rolling_mean": "rolling_mean", "smooth": "rolling_mean", "moving_average": "rolling_mean",
+            "rolling_std": "rolling_std", "rolling_sigma": "rolling_std", "moving_std": "rolling_std",
+            "fft_magnitude": "fft_magnitude", "fft": "fft_magnitude", "spectrum": "fft_magnitude",
+        }}
+        return aliases.get(c, c)
+
+    def _get_ch(idx):
+        if idx < 0 or idx >= num_raw_ch:
+            raise ValueError(f"Channel index {{idx}} out of bounds for {{num_raw_ch}} channel(s).")
+        return arr[:, :, idx].copy() if arr.ndim == 3 else sig.copy()
+
+    def _derive(base_2d, op):
+        if op == "raw":
+            return base_2d.copy()
+        if op == "derivative_1":
+            return np.zeros_like(base_2d) if seq_len < 2 else np.gradient(base_2d, axis=1).astype(np.float32)
+        if op == "derivative_2":
+            return np.zeros_like(base_2d) if seq_len < 2 else np.gradient(np.gradient(base_2d, axis=1), axis=1).astype(np.float32)
+        if op == "region_mask":
+            th = np.mean(base_2d, axis=1, keepdims=True) + float(region_threshold) * np.std(base_2d, axis=1, keepdims=True)
+            return (base_2d >= th).astype(np.float32)
+        if op == "envelope_rms":
+            return np.sqrt(np.maximum(0.0, _uniform_filter1d(base_2d ** 2, size=w, axis=1, mode="reflect"))).astype(np.float32)
+        if op == "rolling_mean":
+            return _uniform_filter1d(base_2d, size=w, axis=1, mode="reflect").astype(np.float32)
+        if op == "rolling_std":
+            mu = _uniform_filter1d(base_2d, size=w, axis=1, mode="reflect")
+            mu2 = _uniform_filter1d(base_2d ** 2, size=w, axis=1, mode="reflect")
+            return np.sqrt(np.maximum(0.0, mu2 - mu ** 2)).astype(np.float32)
+        if op == "fft_magnitude":
+            rfft = np.abs(np.fft.rfft(base_2d, axis=1))
+            if rfft.shape[1] == seq_len:
+                return rfft.astype(np.float32)
+            x_in = np.linspace(0.0, 1.0, rfft.shape[1], endpoint=True)
+            x_out = np.linspace(0.0, 1.0, seq_len, endpoint=True)
+            out = np.empty((N, seq_len), dtype=np.float32)
+            for i in range(N):
+                out[i] = np.interp(x_out, x_in, rfft[i])
+            return out
+        raise ValueError(f"Unknown derived channel operation: '{{op}}'")
+
+    def _finalize(ch_data, op):
+        ch_data = np.nan_to_num(ch_data, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        if normalize_channels and op != "region_mask":
             m = np.mean(ch_data, axis=1, keepdims=True)
             s = np.std(ch_data, axis=1, keepdims=True)
             s = np.where(s < 1e-8, 1.0, s)
-            ch_data = (ch_data - m) / s
-        ch_list.append(ch_data)
-    return np.stack(ch_list, axis=-1)
+            ch_data = np.nan_to_num((ch_data - m) / s, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        return ch_data
+
+    ch_list = []
+    for raw_c in channels:
+        tok = str(raw_c).strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low.startswith("group:"):
+            rest = tok[6:]
+            g_name, op = (rest.split(":", 1)[0].strip(), _canon(rest.split(":", 1)[1])) if ":" in rest else (rest.strip(), "raw")
+            if not channel_names:
+                raise ValueError(f"Channel group '{{g_name}}' requires channel_names.")
+            if g_name in channel_names:
+                idx = channel_names.index(g_name)
+            else:
+                lmap = {{str(n).strip().lower(): i for i, n in enumerate(channel_names)}}
+                if g_name.lower() not in lmap:
+                    raise ValueError(f"Unknown channel group '{{g_name}}'.")
+                idx = lmap[g_name.lower()]
+            ch_list.append(_finalize(_derive(_get_ch(idx), op), op))
+        elif low.startswith("ch:") or low.startswith("channel:"):
+            rest = tok[3:] if low.startswith("ch:") else tok[8:]
+            idx_p, op = (rest.split(":", 1)[0].strip(), _canon(rest.split(":", 1)[1])) if ":" in rest else (rest.strip(), "raw")
+            idx = int(idx_p)
+            ch_list.append(_finalize(_derive(_get_ch(idx), op), op))
+        elif _re.match(r"^channel_(-?\\d+)(?::(.+))?$", low):
+            m = _re.match(r"^channel_(-?\\d+)(?::(.+))?$", low)
+            idx = int(m.group(1))
+            op = _canon(m.group(2)) if m.group(2) else "raw"
+            ch_list.append(_finalize(_derive(_get_ch(idx), op), op))
+        elif ":" in tok:
+            base_p, op_p = tok.split(":", 1)
+            base_k, op_k = _canon(base_p), _canon(op_p)
+            if base_k == "raw_all":
+                for c_idx in range(num_raw_ch):
+                    ch_list.append(_finalize(_derive(_get_ch(c_idx), op_k), op_k))
+            elif base_k == "raw":
+                ch_list.append(_finalize(_derive(sig, op_k), op_k))
+            else:
+                raise ValueError(f"Unsupported channel specification: '{{tok}}'")
+        else:
+            key = _canon(tok)
+            if key == "raw_all":
+                for c_idx in range(num_raw_ch):
+                    ch_list.append(_finalize(_get_ch(c_idx), "raw"))
+            else:
+                ch_list.append(_finalize(_derive(sig, key), key))
+    return np.nan_to_num(np.stack(ch_list, axis=-1).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def load_and_preprocess_dataset(csv_path: str = "{dataset_filename}", scaler_type: str = "standard"):

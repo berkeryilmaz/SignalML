@@ -343,6 +343,20 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
 
         return await run_sync(_run)
 
+    async def recompute_clustering_metrics(
+        clustering_id: str,
+        exclude_noise_silhouette: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Recomputes density-based, partition, silhouette, and external quality metrics for an existing saved clustering run without modifying labels or projections."""
+        return await run_sync(
+            lambda: unwrap_response_data(
+                api_clustering.recompute_clustering_metrics(
+                    clustering_id,
+                    exclude_noise_silhouette=exclude_noise_silhouette,
+                )
+            )
+        )
+
     async def list_clusterings(project_id: str) -> List[Dict[str, Any]]:
         """Lists saved clustering runs for a project."""
         return await run_sync(lambda: unwrap_response_data(api_clustering.list_clusterings(project_id)))
@@ -376,10 +390,10 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
         target_dataset_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Retrieves bounded individual waveforms and mean/std summaries for one or more
+        Retrieves bounded individual waveforms and mean/median/mode/std summaries for one or more
         cluster groups, supporting overlay/pooled modes, metadata include/exclude
-        filters, optional waveform smoothing, and signal source switching ('active',
-        'raw', or explicit target_dataset_id).
+        filters, optional waveform smoothing (producing smoothed_mean/smoothed_median/smoothed_mode),
+        and signal source switching ('active', 'raw', or explicit target_dataset_id).
         """
         max_waveforms = max(0, min(int(max_waveforms), 500))
         max_points = max(50, min(int(max_points), 5000))
@@ -439,10 +453,11 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
         smooth_polyorder: int = 3,
         signal_source: str = "active",
         target_dataset_id: Optional[str] = None,
+        stat_types: Optional[List[str]] = None,
         filename: Optional[str] = None,
         preview_rows: int = 10,
     ) -> Dict[str, Any]:
-        """Exports filtered/multi-cluster pulse shape mean, std, min, max (and optional smoothed) waveforms to an artifact CSV."""
+        """Exports filtered/multi-cluster pulse shape mean/median/mode (via optional stat_types), std, min, max (and optional smoothed) waveforms to an artifact CSV."""
 
         def _run() -> Dict[str, Any]:
             csv_content = ClusteringService.export_cluster_waveforms_csv(
@@ -457,6 +472,7 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
                 smooth_polyorder=smooth_polyorder,
                 signal_source=signal_source,
                 target_dataset_id=target_dataset_id,
+                stat_types=stat_types,
             )
             mode_slug = "pooled" if str(mode or "overlay").strip().lower() == "pooled" else "overlay"
             return save_export_artifact(
@@ -555,6 +571,7 @@ def register_clustering_and_analysis_tools(mcp: FastMCP) -> None:
     register_tool(mcp, merge_subclusters, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, merge_clusters, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, reproject_clustering, annotations=UPDATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, recompute_clustering_metrics, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, list_clusterings, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_clustering_detail, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, get_cluster_group_waveforms, annotations=READ_ONLY_ANNOTATIONS, mutating=False)

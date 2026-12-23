@@ -74,7 +74,7 @@ Multi-workspace management: create, switch, duplicate, rename, and delete isolat
 ### 3. Data Manager (`/data-manager`)
 - **Raw Signal Ingestion**: Upload CSV, TXT, TSV, JSON, NPY, NPZ, or ZIP archives (with Zip Slip & Zip Bomb protection), or import from mounted `/data`.
 - **Raw Amplitude Preservation**: Preserves raw signal values without applying premature scaling or categorical one-hot encoding in Data Manager; scaling and filtering are handled in the dedicated **Signal Processing** module.
-- **Interactive Schema & Preview**: Assign column roles (`ID / Key`, `Input (X)`, `Target / Label (y)`, `Ignore / Drop`), configure missing-value strategies (`zero`, `mean`, `ffill`, `drop`), configure Train/Val/Test split ratios, transpose single-column signals, and auto-group multi-prefix sequence columns (`s*`, `a_*`, `dvdt_*`) into 3D `(N, T, C)` tensors for 1D-CNN models.
+- **Interactive Schema & Preview**: Assign column roles (`ID / Key`, `Input (X)`, `Target / Label (y)`, `Ignore / Drop`), configure missing-value strategies (`zero`, `mean`, `ffill`, `drop`), configure Train/Val/Test split ratios, balance class/group distributions, deterministically shuffle rows `N` times (`full`, `within_groups`, or `block` mode with full `source_row_indices` lineage), transpose single-column signals, and auto-group multi-prefix sequence columns (`s*`, `a_*`, `dvdt_*`) into 3D `(N, T, C)` tensors for 1D-CNN models.
 - **Consistent Row & Column Tracking**: Synchronizes `row_count`, `num_rows`, and `total_rows` across registration, updates, previews, and downstream modules.
 
 ### 4. Signal Tagger (`/signal-tagger`)
@@ -117,8 +117,8 @@ Visual Keras Functional API architecture studio:
 
 ### 10. Clustering & PCA (`/clustering`)
 - **Algorithms**: `K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, and deep `IDEC` clustering.
-- **Metrics**: Silhouette Score, Davies-Bouldin Index, Calinski-Harabasz Index, cluster confidence, assignment entropy, and per-cluster waveform mean/std envelopes.
-- **Interactive 3D PCA Canvas**: Hardware-accelerated 3D/2D scatter plot with orbit/zoom controls, outlier highlighting, sample tooltips, and customizable CSV export.
+- **Metrics**: Silhouette Score, Davies-Bouldin Index, Calinski-Harabasz Index, DBCV, CDbw, S_Dbw, Dunn, Xie-Beni, PBM, cluster confidence, assignment entropy, and per-cluster **Mean / Median / Mode** waveform pulse shapes with ±1σ envelopes.
+- **Interactive 3D PCA Canvas, Live Waveform Grid & Academic Export**: Hardware-accelerated 3D/2D scatter plot with orbit/zoom controls, live **Overlay / Grid** subplot view in Cluster Waveform Inspector, customizable CSV export, and publication-ready **Academic Save** supporting both **Overlay** and **Subplot Grid** layouts (Auto width/height, configurable columns, Shared Y-axis, `(a), (b)` panel labels) across PNG (300/600 DPI), Vector SVG, and PDF.
 
 ### 11. Pivot & Charts (`/cluster-analysis`)
 - Sample-ID-aligned interactive pivot table and chart explorer across saved clustering runs and hierarchical subclusters.
@@ -127,8 +127,13 @@ Visual Keras Functional API architecture studio:
 ### 12. Model Evaluation (`/model-evaluation`)
 - Confusion matrix, precision/recall/F1 classification report, regression metrics ($R^2$, MSE, MAE), historical run comparison, and batch prediction CSV export (`GET /api/training/predict_csv/{model_id}/{dataset_id}`).
 
-### 13. Exports (`/exports`)
-Centralized download and model import hub for `.keras` weights, architecture JSON, Python scripts, preprocessed signals, and extracted feature sets.
+### 13. Research Flow, Academic Methods PDF & 11-Section ML Experiment Record (`/research-flow`)
+- **Chronological Provenance DAG**: Interactive 100% offline SVG DAG connecting Raw Files → Raw Datasets → Signal Processing / Split / Balance / Shuffle → **Model Architecture (Stage 3)** → **Model Training (Stage 4)** → Feature Extraction → Clustering → Sub-Clustering/Merges, with SVG & 2x PNG export.
+- **Model Architecture Tables & Academic Methods PDF**: Full layer-by-layer model architecture tables (input/output shapes, activations, parameter counts, trainability) and one-click **PDF / Markdown / JSON** export with selectable **EN / TR** language.
+- **11-Section ML Experiment Record**: Reproducible academic report covering Dataset Provenance (SHA-256 checksums, shape, dtype, missing values), Preprocessing Configuration, Model Architecture, Training Configuration (with split indices hashes), Training History (epoch table, stop reason, best epoch, vector loss curve), Model Artifact, Feature Extraction, Dimensionality Reduction (PCA variance & scaler), Clustering Configuration (cluster distribution & noise records), Evaluation, and Execution Environment (Python, TF/Keras, scikit-learn, CUDA/GPU, hardware) — available in the UI, REST API, and MCP (`get_experiment_record`, `export_lineage_report`).
+
+### 14. Exports (`/exports`)
+Centralized download and model import hub for `.keras` weights, architecture JSON, Python scripts, preprocessed signals, extracted feature sets, and exported academic reports.
 
 ---
 

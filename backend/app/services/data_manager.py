@@ -697,7 +697,11 @@ class DataManager:
             else:
                 with np.load(str(file_path), allow_pickle=False) as npz:
                     keys = list(npz.keys())
-                    data_key = next((k for k in keys if k.lower() in ("data", "x", "signals")), keys[0])
+                    keys_lower = {k.lower(): k for k in keys}
+                    data_key = next(
+                        (keys_lower[cand] for cand in ("x_seq", "data", "x", "signals") if cand in keys_lower),
+                        keys[0],
+                    )
                     data = npz[data_key]
                     if data.ndim == 1:
                         data = data.reshape(1, -1)
@@ -999,7 +1003,10 @@ class DataManager:
 
             # Missing value handling
             if missing_strategy == "drop":
-                valid_mask = np.all(np.isfinite(data), axis=1)
+                if data.ndim > 2:
+                    valid_mask = np.all(np.isfinite(data), axis=tuple(range(1, data.ndim)))
+                else:
+                    valid_mask = np.all(np.isfinite(data), axis=1)
                 data = data[valid_mask]
                 if labels is not None and len(labels) == len(valid_mask):
                     labels = labels[valid_mask]
@@ -1009,10 +1016,15 @@ class DataManager:
                     if len(extra_columns_dict[k_col]) == len(valid_mask):
                         extra_columns_dict[k_col] = [v for v, m in zip(extra_columns_dict[k_col], valid_mask) if m]
             elif missing_strategy == "mean":
-                col_means = np.nanmean(data, axis=0)
-                col_means = np.nan_to_num(col_means, nan=0.0)
-                inds = np.where(~np.isfinite(data))
-                data[inds] = np.take(col_means, inds[1])
+                if data.ndim == 3:
+                    col_means = np.nan_to_num(np.nanmean(data, axis=0), nan=0.0)
+                    inds = np.where(~np.isfinite(data))
+                    data[inds] = col_means[inds[1], inds[2]]
+                else:
+                    col_means = np.nanmean(data, axis=0)
+                    col_means = np.nan_to_num(col_means, nan=0.0)
+                    inds = np.where(~np.isfinite(data))
+                    data[inds] = np.take(col_means, inds[1])
             data = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
             if data.ndim == 1:
@@ -1020,7 +1032,15 @@ class DataManager:
             elif data.ndim == 0:
                 data = data.reshape(1, 1)
 
-            num_rows, num_cols = int(data.shape[0]), int(data.shape[1])
+            X_seq_raw_3d = None
+            seq_channels_raw = 1
+            if data.ndim == 3:
+                num_rows, num_cols, seq_channels_raw = int(data.shape[0]), int(data.shape[1]), int(data.shape[2])
+                X_seq_raw_3d = data.astype(np.float32)
+                data = X_seq_raw_3d[:, :, 0]
+            else:
+                num_rows, num_cols = int(data.shape[0]), int(data.shape[1])
+
             # Input ID Traceability: use extracted_sample_ids if matching row count, else default sample_ids
             if extracted_sample_ids is not None and len(extracted_sample_ids) == num_rows:
                 sample_ids = extracted_sample_ids.astype(str)
@@ -1032,6 +1052,8 @@ class DataManager:
                 "sample_ids": sample_ids,
                 "export_only_columns_json": np.array(json.dumps(export_only_cols))
             }
+            if X_seq_raw_3d is not None:
+                save_dict["X_seq"] = X_seq_raw_3d
             if extra_columns_dict:
                 save_dict["extra_columns_json"] = np.array(json.dumps(extra_columns_dict))
             if labels is not None:
@@ -1045,7 +1067,8 @@ class DataManager:
             np.savez_compressed(str(dest_path), **save_dict)
 
             missing_count = int(np.isnan(data).sum())
-            finite_data = data[np.isfinite(data)]
+            stats_source = X_seq_raw_3d if X_seq_raw_3d is not None else data
+            finite_data = stats_source[np.isfinite(stats_source)]
             if len(finite_data) > 0:
                 summary_stats = {
                     "min": float(np.min(finite_data)),
@@ -1081,6 +1104,13 @@ class DataManager:
                 "has_header": has_header,
                 "sample_ids_count": len(sample_ids)
             }
+            if X_seq_raw_3d is not None:
+                metadata["seq_length"] = num_cols
+                metadata["seq_channels"] = seq_channels_raw
+                metadata["seq_shape"] = list(X_seq_raw_3d.shape)
+                metadata["has_sequence"] = True
+                if "sequence_group_names" not in metadata:
+                    metadata["sequence_group_names"] = [f"ch_{i}" for i in range(seq_channels_raw)]
             if 'id_col_cand' in locals() and id_col_cand:
                 metadata["id_col"] = str(id_col_cand)
             if parsed_split_config:
@@ -1100,9 +1130,18 @@ class DataManager:
                     exclude_cols=exclude_cols,
                     transpose=transpose
                 )
-                num_rows, num_cols = data.shape
+                data = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+                if data.ndim == 3:
+                    num_rows, num_cols, num_channels = int(data.shape[0]), int(data.shape[1]), int(data.shape[2])
+                    X_seq = data.astype(np.float32)
+                    data = X_seq[:, :, 0]
+                else:
+                    if data.ndim == 1:
+                        data = data.reshape(1, -1)
+                    num_rows, num_cols = int(data.shape[0]), int(data.shape[1])
+                    num_channels = 1
+                    X_seq = np.expand_dims(data, axis=-1).astype(np.float32)
                 sample_ids = np.array([str(i) for i in range(num_rows)], dtype=str)
-                X_seq = np.expand_dims(data, axis=-1).astype(np.float32)
                 X_tabular = None
                 y = labels
                 task_type = "classification" if labels is not None else "unsupervised"
@@ -1112,6 +1151,8 @@ class DataManager:
                 pipeline_state = {
                     "sequence_normalization": "none",
                     "seq_len": int(num_cols),
+                    "seq_channels": int(num_channels),
+                    "sequence_group_names": [f"ch_{i}" for i in range(num_channels)],
                     "task_type": task_type,
                     "recommended_activation": recommended_activation,
                     "recommended_loss": recommended_loss,
@@ -1654,6 +1695,13 @@ class DataManager:
                 metadata["split_config"] = parsed_split_config
             if X_seq is not None:
                 metadata["seq_shape"] = list(X_seq.shape)
+                if X_seq.ndim == 3:
+                    metadata["seq_length"] = int(X_seq.shape[1])
+                    metadata["seq_channels"] = int(X_seq.shape[2])
+                    if "sequence_group_names" not in metadata:
+                        metadata["sequence_group_names"] = pipeline_state.get(
+                            "sequence_group_names", [f"ch_{i}" for i in range(int(X_seq.shape[2]))]
+                        )
             if X_tabular is not None:
                 metadata["tabular_shape"] = list(X_tabular.shape)
 
@@ -1760,11 +1808,19 @@ class DataManager:
     def resolve_full_dataset_lineage(dataset_id: str) -> List[Dict[str, Any]]:
         """
         Walks dataset provenance across original_dataset_id, parent_dataset_id,
-        split_info.source_dataset_id, balance_info.source_dataset_id, and
-        source_feature_id / feature_id (via features.dataset_id) cycle-safely.
+        split_info.source_dataset_id, balance_info.source_dataset_id,
+        shuffle_info.source_dataset_id, and source_feature_id / feature_id
+        (via features.dataset_id) cycle-safely.
 
         Returns an ordered list from root-most ancestor to the target dataset.
         """
+        rec_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+
+        def _get_rec(ds_id: str) -> Optional[Dict[str, Any]]:
+            if ds_id not in rec_cache:
+                rec_cache[ds_id] = DataManager.get_dataset(ds_id)
+            return rec_cache[ds_id]
+
         def _parse_meta(rec: Dict[str, Any]) -> Dict[str, Any]:
             m = rec.get("metadata")
             if isinstance(m, dict):
@@ -1776,6 +1832,37 @@ class DataManager:
                 except Exception:
                     return {}
             return {}
+
+        def _referenced_sources(meta: Dict[str, Any]) -> List[str]:
+            refs: List[str] = []
+            for key in ("split_info", "balance_info", "shuffle_info"):
+                info = meta.get(key)
+                if isinstance(info, dict):
+                    src = str(info.get("source_dataset_id") or "").strip()
+                    if src:
+                        refs.append(src)
+            for key in ("parent_dataset_id", "original_dataset_id"):
+                src = str(meta.get(key) or "").strip()
+                if src:
+                    refs.append(src)
+            return refs
+
+        def _collect_ancestors(start_id: str) -> set:
+            ancestors: set = set()
+            stack = [start_id]
+            seen = {start_id}
+            while stack:
+                node_id = stack.pop()
+                node_rec = _get_rec(node_id)
+                if not node_rec:
+                    continue
+                node_meta = _parse_meta(node_rec)
+                for ref_id in _referenced_sources(node_meta):
+                    if ref_id not in seen:
+                        seen.add(ref_id)
+                        ancestors.add(ref_id)
+                        stack.append(ref_id)
+            return ancestors
 
         def _pick_parent(rec: Dict[str, Any], meta: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], str]:
             """Returns (parent_dataset_id, parent_link_type, kind)."""
@@ -1798,21 +1885,42 @@ class DataManager:
 
             bal_info = meta.get("balance_info") if isinstance(meta.get("balance_info"), dict) else None
             spl_info = meta.get("split_info") if isinstance(meta.get("split_info"), dict) else None
+            shf_info = meta.get("shuffle_info") if isinstance(meta.get("shuffle_info"), dict) else None
             bal_src = str(bal_info.get("source_dataset_id") or "").strip() if bal_info else ""
             spl_src = str(spl_info.get("source_dataset_id") or "").strip() if spl_info else ""
+            shf_src = str(shf_info.get("source_dataset_id") or "").strip() if shf_info else ""
 
-            if bal_src and spl_src and bal_src != spl_src:
-                # Disambiguate whether split happened after balance or balance happened after split.
-                spl_parent_rec = DataManager.get_dataset(spl_src)
-                spl_parent_meta = _parse_meta(spl_parent_rec) if spl_parent_rec else {}
-                if isinstance(spl_parent_meta.get("balance_info"), dict) and spl_parent_meta["balance_info"].get("source_dataset_id"):
-                    return (spl_src, "split", "split")
-                return (bal_src, "balance", "balanced")
-
-            if bal_src:
-                return (bal_src, "balance", "balanced")
-            if spl_src:
+            derived_kind = str(meta.get("derived_from_kind") or "").strip().lower()
+            if derived_kind in ("shuffled", "shuffle") and shf_src:
+                return (shf_src, "shuffle", "shuffled")
+            if derived_kind == "split" and spl_src:
                 return (spl_src, "split", "split")
+            if derived_kind in ("balanced", "balance") and bal_src:
+                return (bal_src, "balance", "balanced")
+
+            # Ordered fallback priority matches legacy behavior: balance -> split -> shuffle
+            candidates: List[Tuple[str, str, str]] = []
+            if bal_src:
+                candidates.append((bal_src, "balance", "balanced"))
+            if spl_src:
+                candidates.append((spl_src, "split", "split"))
+            if shf_src:
+                candidates.append((shf_src, "shuffle", "shuffled"))
+
+            if len(candidates) == 1:
+                return candidates[0]
+            if len(candidates) > 1:
+                unique_srcs = {c[0] for c in candidates}
+                if len(unique_srcs) == 1:
+                    return candidates[0]
+                ancestors_by_src = {src: _collect_ancestors(src) for src in unique_srcs}
+                non_ancestors = [
+                    c for c in candidates
+                    if all(c[0] not in ancestors_by_src[other] for other in unique_srcs if other != c[0])
+                ]
+                if non_ancestors:
+                    return non_ancestors[0]
+                return candidates[0]
 
             if meta.get("workflow_id") or meta.get("source_workflow_id") or meta.get("created_by_workflow"):
                 parent_ds = meta.get("parent_dataset_id") or meta.get("original_dataset_id")
@@ -1829,7 +1937,7 @@ class DataManager:
         curr = str(dataset_id).strip() if dataset_id else ""
         while curr and curr not in visited:
             visited.add(curr)
-            rec = DataManager.get_dataset(curr)
+            rec = _get_rec(curr)
             if not rec:
                 break
             meta = _parse_meta(rec)
@@ -3681,10 +3789,6 @@ class DataManager:
         elif data is not None and data.ndim >= 2:
             seq_len = int(data.shape[1])
 
-        raw_channels = 1
-        if X_seq is not None and X_seq.ndim == 3:
-            raw_channels = int(X_seq.shape[2])
-
         tabular_dim = 0
         if X_tabular is not None and X_tabular.ndim >= 2:
             tabular_dim = int(X_tabular.shape[1])
@@ -3717,6 +3821,15 @@ class DataManager:
             except Exception:
                 pipeline_state = {}
 
+        raw_channels = 1
+        if X_seq is not None and X_seq.ndim == 3:
+            raw_channels = int(X_seq.shape[2])
+        elif data is not None and data.ndim == 3:
+            raw_channels = int(data.shape[2])
+        else:
+            raw_channels = int(pipeline_state.get("seq_channels") or metadata.get("seq_channels") or 1)
+        raw_channels = max(1, raw_channels)
+
         seq_groups_raw = pipeline_state.get("sequence_groups") or metadata.get("sequence_groups")
         if not seq_groups_raw and metadata.get("schema_config"):
             seq_groups_raw = metadata["schema_config"].get("sequence_groups", [])
@@ -3734,10 +3847,23 @@ class DataManager:
                     "count": sg.get("count", len(sg.get("columns", [])))
                 })
 
+        if sequence_groups and any(sg.get("channel_name") for sg in sequence_groups):
+            channel_names = [str(sg["channel_name"]) for sg in sequence_groups if sg.get("channel_name")]
+        elif pipeline_state.get("sequence_group_names"):
+            channel_names = [str(n) for n in pipeline_state["sequence_group_names"]]
+        elif metadata.get("sequence_group_names"):
+            channel_names = [str(n) for n in metadata["sequence_group_names"]]
+        elif raw_channels > 1:
+            channel_names = [f"ch_{i}" for i in range(raw_channels)]
+        else:
+            channel_names = ["raw"]
+
+        recommended_channels = ["raw_all"] if raw_channels > 1 else ["raw"]
+
         columns = metadata.get("columns", [f"col_{i}" for i in range(seq_len or tabular_dim or 1)])
         tabular_columns = metadata.get("tabular_columns", [f"tab_{i}" for i in range(tabular_dim)]) if tabular_dim > 0 else []
 
-        available_signal_channels = [
+        standard_derived_channels = [
             {"id": "raw", "label": "Raw Signal x(t)", "description": "Original 1D waveform"},
             {"id": "derivative_1", "label": "1st Derivative (dx/dt)", "description": "Central finite difference first derivative"},
             {"id": "derivative_2", "label": "2nd Derivative (d²x/dt²)", "description": "Second derivative (curvature / inflection)"},
@@ -3747,17 +3873,44 @@ class DataManager:
             {"id": "fft_magnitude", "label": "FFT Spectrum", "description": "Frequency domain magnitude profile"}
         ]
 
-        # Add multi-channel group channels (e.g. group:s, group:a, group:dvdt)
-        for sg in sequence_groups:
-            c_name = sg.get("channel_name")
-            if c_name:
-                ch_id = f"group:{c_name}"
-                if not any(c.get("id") == ch_id for c in available_signal_channels):
+        # Preserve exact 7-entry schema for 1-channel datasets with at most 1 sequence group
+        if raw_channels == 1 and len(sequence_groups) <= 1:
+            available_signal_channels = standard_derived_channels
+        else:
+            available_signal_channels = [
+                {
+                    "id": "raw_all",
+                    "label": f"All Dataset Channels ({raw_channels} ch)",
+                    "description": f"All {raw_channels} dataset channels stacked together",
+                    "kind": "dataset_all",
+                    "channel_count": raw_channels,
+                }
+            ]
+            for i in range(raw_channels):
+                sg = sequence_groups[i] if i < len(sequence_groups) else None
+                if sg and sg.get("channel_name"):
+                    c_name = str(sg["channel_name"])
+                    pattern_suffix = f" ({sg.get('pattern', '')})" if sg.get("pattern") else ""
                     available_signal_channels.append({
-                        "id": ch_id,
-                        "label": f"Channel Group: {c_name} ({sg.get('pattern', '')})",
-                        "description": f"Pre-grouped channel '{c_name}' from dataset"
+                        "id": f"group:{c_name}",
+                        "label": f"Channel {i}: {c_name}{pattern_suffix}",
+                        "description": f"Pre-grouped channel '{c_name}' from dataset",
+                        "kind": "dataset",
+                        "channel_index": i,
+                        "channel_name": c_name,
                     })
+                else:
+                    c_name = channel_names[i] if i < len(channel_names) else f"ch_{i}"
+                    available_signal_channels.append({
+                        "id": f"ch:{i}",
+                        "label": f"Channel {i}: {c_name}",
+                        "description": f"Dataset channel index {i}",
+                        "kind": "dataset",
+                        "channel_index": i,
+                        "channel_name": c_name,
+                    })
+            for ch in standard_derived_channels:
+                available_signal_channels.append({**ch, "kind": "derived"})
 
         available_target_sources = [
             {"id": "reconstruction", "label": "Signal Reconstruction (Autoencoder)", "default_loss": "mse", "default_activation": "linear"},
@@ -3775,6 +3928,8 @@ class DataManager:
             "total_rows": n_samples,
             "seq_len": seq_len,
             "raw_channels": raw_channels,
+            "channel_names": channel_names,
+            "recommended_channels": recommended_channels,
             "sequence_groups": sequence_groups,
             "tabular_dim": tabular_dim,
             "has_labels": has_labels,
@@ -3999,6 +4154,7 @@ class DataManager:
                         "test": test_r,
                     },
                 }
+                child_meta["derived_from_kind"] = "split"
 
                 conn.execute(
                     """
@@ -4406,6 +4562,7 @@ class DataManager:
         if "X_tabular" in child_npz and hasattr(child_npz["X_tabular"], "shape"):
             child_meta["tabular_shape"] = list(child_npz["X_tabular"].shape)
         child_meta["balance_info"] = balance_info
+        child_meta["derived_from_kind"] = "balanced"
         if not is_train_split:
             child_meta["split_recommended_before_balancing"] = True
 
@@ -4449,4 +4606,281 @@ class DataManager:
             "before_distribution": before_distribution,
             "after_distribution": after_distribution,
             "balance_info": balance_info,
+        }
+
+    @staticmethod
+    def shuffle_dataset(
+        dataset_id: str,
+        n_shuffles: int = 1,
+        seed: Optional[int] = 42,
+        mode: str = "full",
+        group_by: Optional[str] = None,
+        shuffle_group_order: bool = False,
+        block_size: int = 10,
+        shuffle_within_blocks: bool = False,
+        preserve_head: int = 0,
+        preserve_tail: int = 0,
+        avoid_identity: bool = False,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Creates a new persistent dataset with rows deterministically shuffled across n_shuffles
+        sequential passes while keeping all row-aligned arrays (2D/3D signals, labels,
+        sample_ids, extra columns) strictly synchronized and recording source_row_indices.
+        """
+        from app.services.shuffle_utils import (
+            compute_shuffle_permutation,
+            apply_permutation_to_array,
+        )
+
+        record = DataManager.get_dataset(dataset_id)
+        if not record:
+            raise DatasetNotFoundError(f"Dataset {dataset_id} not found")
+
+        project_id = str(record["project_id"])
+        parent_name = str(record.get("name") or dataset_id)
+
+        file_path = resolve_storage_path(record.get("file_path"))
+        if not file_path or not file_path.exists():
+            cand = DATASETS_DIR / project_id / f"{dataset_id}.npz"
+            if cand.exists():
+                file_path = cand
+            else:
+                raise FileNotFoundError(f"Dataset file missing: {record.get('file_path')}")
+
+        with np.load(str(file_path), allow_pickle=False) as npz:
+            npz_contents = {k: npz[k] for k in npz.files}
+
+        primary_arr = npz_contents.get("data")
+        if primary_arr is None:
+            primary_arr = npz_contents.get("X_seq")
+        if primary_arr is None:
+            primary_arr = npz_contents.get("X_tabular")
+        if primary_arr is None or not hasattr(primary_arr, "ndim") or primary_arr.ndim == 0:
+            raise ValueError("Dataset contains no row-aligned data arrays to shuffle.")
+
+        n_rows = int(primary_arr.shape[0])
+
+        # Load parent sample_ids, extra_columns, and export_only_columns BEFORE permuting
+        try:
+            parent_sample_ids = DataManager.load_sample_ids(dataset_id, expected_count=n_rows)
+        except Exception:
+            parent_sample_ids = [str(i) for i in range(n_rows)]
+        if len(parent_sample_ids) < n_rows:
+            parent_sample_ids = list(parent_sample_ids) + [str(i) for i in range(len(parent_sample_ids), n_rows)]
+        elif len(parent_sample_ids) > n_rows:
+            parent_sample_ids = list(parent_sample_ids[:n_rows])
+
+        try:
+            parent_extra_cols = DataManager.load_extra_columns(dataset_id, expected_count=n_rows)
+        except Exception:
+            parent_extra_cols = {}
+
+        parent_meta = record.get("metadata") or {}
+        if isinstance(parent_meta, str):
+            try:
+                parent_meta = json.loads(parent_meta)
+            except Exception:
+                parent_meta = {}
+
+        export_only_cols = parent_meta.get("export_only_columns", [])
+        if "export_only_columns_json" in npz_contents:
+            try:
+                parsed_eo = json.loads(str(npz_contents["export_only_columns_json"].item()))
+                if isinstance(parsed_eo, list):
+                    export_only_cols = parsed_eo
+            except Exception:
+                pass
+
+        norm_mode = str(mode or "full").strip().lower()
+        clean_group_by = str(group_by).strip() if group_by is not None else ""
+        group_keys: Optional[List[Any]] = None
+        resolved_group_by: Optional[str] = None
+
+        if norm_mode == "within_groups":
+            if clean_group_by.lower() in ("", "label", "labels"):
+                labels_arr = npz_contents.get("labels")
+                if labels_arr is None:
+                    labels_arr = npz_contents.get("y")
+                if labels_arr is None or not hasattr(labels_arr, "ndim"):
+                    raise ValueError(
+                        "Cannot shuffle mode='within_groups' by label because the dataset has no labels."
+                    )
+                if labels_arr.ndim == 1 and len(labels_arr) == n_rows:
+                    group_keys = labels_arr.tolist()
+                elif labels_arr.ndim == 2 and labels_arr.shape[0] == n_rows and labels_arr.shape[1] == 1:
+                    group_keys = labels_arr.reshape(-1).tolist()
+                else:
+                    raise ValueError(
+                        f"Dataset labels shape {tuple(labels_arr.shape)} cannot be used as group keys for {n_rows} rows."
+                    )
+                resolved_group_by = "label"
+            else:
+                if clean_group_by not in parent_extra_cols:
+                    raise ValueError(
+                        f"Group column '{clean_group_by}' not found in dataset extra columns."
+                    )
+                col_vals = parent_extra_cols[clean_group_by]
+                if not isinstance(col_vals, list) or len(col_vals) < n_rows:
+                    raise ValueError(
+                        f"Group column '{clean_group_by}' does not have {n_rows} aligned values."
+                    )
+                group_keys = col_vals[:n_rows]
+                resolved_group_by = clean_group_by
+
+        shuf_res = compute_shuffle_permutation(
+            n_samples=n_rows,
+            n_shuffles=n_shuffles,
+            seed=seed,
+            mode=norm_mode,
+            group_keys=group_keys,
+            shuffle_group_order=shuffle_group_order,
+            block_size=block_size,
+            shuffle_within_blocks=shuffle_within_blocks,
+            preserve_head=preserve_head,
+            preserve_tail=preserve_tail,
+            avoid_identity=avoid_identity,
+        )
+        perm = shuf_res["permutation"]
+
+        new_id = str(uuid.uuid4())
+        child_name = name.strip() if (name and name.strip()) else f"{parent_name}_shuffled_{shuf_res['n_shuffles']}x"
+        dest_dir = DATASETS_DIR / project_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        child_path = dest_dir / f"{new_id}.npz"
+
+        row_aligned_keys = {"data", "X_seq", "X_tabular", "labels", "y", "region_labels"}
+        child_npz: Dict[str, Any] = {}
+        for k, arr in npz_contents.items():
+            if k in ("sample_ids", "extra_columns_json", "export_only_columns_json", "source_row_indices", "is_synthetic"):
+                continue
+            if k in row_aligned_keys and hasattr(arr, "ndim") and arr.ndim >= 1 and arr.shape[0] == n_rows:
+                child_npz[k] = apply_permutation_to_array(arr, perm)
+            elif hasattr(arr, "ndim") and arr.ndim >= 1 and arr.shape[0] == n_rows:
+                child_npz[k] = apply_permutation_to_array(arr, perm)
+            else:
+                child_npz[k] = arr
+
+        shuffled_sids = np.array([parent_sample_ids[int(i)] for i in perm], dtype=str)
+        child_npz["sample_ids"] = shuffled_sids
+        child_npz["source_row_indices"] = perm.astype(np.int64)
+        child_npz["export_only_columns_json"] = np.array(json.dumps(export_only_cols))
+
+        shuffled_extra: Dict[str, List[str]] = {}
+        for col_name, col_vals in parent_extra_cols.items():
+            if isinstance(col_vals, list) and len(col_vals) >= n_rows:
+                shuffled_extra[col_name] = [str(col_vals[int(i)]) for i in perm]
+        if shuffled_extra:
+            child_npz["extra_columns_json"] = np.array(json.dumps(shuffled_extra))
+
+        DataManager._save_npz_atomically(child_path, child_npz)
+
+        child_data = child_npz.get("data")
+        if child_data is None:
+            child_data = child_npz.get("X_seq")
+        if child_data is None:
+            child_data = child_npz.get("X_tabular")
+        child_rows = int(n_rows)
+        child_cols = (
+            int(child_data.shape[1])
+            if (child_data is not None and child_data.ndim >= 2)
+            else int(record.get("col_count") or 0)
+        )
+
+        stats = {"min": 0.0, "max": 0.0, "mean": 0.0, "std": 0.0}
+        if child_data is not None and child_data.size > 0:
+            finite_vals = child_data[np.isfinite(child_data)]
+            if len(finite_vals) > 0:
+                stats = {
+                    "min": float(np.min(finite_vals)),
+                    "max": float(np.max(finite_vals)),
+                    "mean": float(np.mean(finite_vals)),
+                    "std": float(np.std(finite_vals)),
+                }
+
+        shuffle_info = {
+            "source_dataset_id": dataset_id,
+            "source_dataset_name": parent_name,
+            "n_shuffles": shuf_res["n_shuffles"],
+            "seed": shuf_res["seed"],
+            "mode": shuf_res["mode"],
+            "group_by": resolved_group_by,
+            "shuffle_group_order": bool(shuffle_group_order) if norm_mode == "within_groups" else False,
+            "block_size": shuf_res["block_size"],
+            "shuffle_within_blocks": bool(shuffle_within_blocks) if norm_mode == "block" else False,
+            "preserve_head": shuf_res["preserve_head"],
+            "preserve_tail": shuf_res["preserve_tail"],
+            "avoid_identity": bool(avoid_identity),
+            "group_count": shuf_res["group_count"],
+            "n_samples": shuf_res["n_samples"],
+            "moved_count": shuf_res["moved_count"],
+            "fixed_points": shuf_res["fixed_points"],
+            "displacement_mean": shuf_res["displacement_mean"],
+            "is_identity": shuf_res["is_identity"],
+        }
+
+        # Strip top-level parent pointers so resolve_dataset_chain stays on the self-contained
+        # shuffled child and never walks up to unshuffled parent sample_ids / extra_columns.
+        child_meta = {
+            k: v for k, v in parent_meta.items()
+            if k not in ("original_dataset_id", "parent_dataset_id", "source_feature_id")
+        }
+        child_meta["row_count"] = child_rows
+        child_meta["num_rows"] = child_rows
+        child_meta["col_count"] = child_cols
+        child_meta["num_cols"] = child_cols
+        child_meta["sample_ids_count"] = child_rows
+        child_meta["stats"] = stats
+        child_meta["export_only_columns"] = list(export_only_cols)
+        if shuffled_extra:
+            child_meta["extra_columns"] = list(shuffled_extra.keys())
+        if "X_seq" in child_npz and hasattr(child_npz["X_seq"], "shape"):
+            child_meta["seq_shape"] = list(child_npz["X_seq"].shape)
+        if "X_tabular" in child_npz and hasattr(child_npz["X_tabular"], "shape"):
+            child_meta["tabular_shape"] = list(child_npz["X_tabular"].shape)
+        child_meta["shuffle_info"] = shuffle_info
+        child_meta["derived_from_kind"] = "shuffled"
+
+        now = datetime.now(timezone.utc).isoformat()
+        file_format = str(record.get("file_format") or "npz")
+        has_header = bool(record.get("has_header", False))
+        label_col = record.get("label_col")
+
+        with get_db_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO datasets (
+                    id, project_id, name, file_path, file_format,
+                    row_count, col_count, has_header, label_col,
+                    created_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id, project_id, child_name, str(child_path), file_format,
+                    child_rows, child_cols, 1 if has_header else 0, label_col,
+                    now, json.dumps(child_meta),
+                ),
+            )
+            conn.execute(
+                "UPDATE projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+            conn.commit()
+
+        return {
+            "dataset_id": new_id,
+            "id": new_id,
+            "project_id": project_id,
+            "name": child_name,
+            "file_path": str(child_path),
+            "file_format": file_format,
+            "row_count": child_rows,
+            "num_rows": child_rows,
+            "col_count": child_cols,
+            "num_cols": child_cols,
+            "has_header": has_header,
+            "label_col": label_col,
+            "created_at": now,
+            "metadata": child_meta,
+            "shuffle_info": shuffle_info,
         }

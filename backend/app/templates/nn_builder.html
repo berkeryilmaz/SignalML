@@ -1191,11 +1191,36 @@
     }
 
     // Architecture Wizard Handlers
+    let wizardRawChannels = 1;
+
+    function syncWizardChannelOptions(rawCh) {
+        const chSel = document.getElementById("wiz-input-channels");
+        if (!chSel) return;
+        const c = Math.max(1, parseInt(rawCh || 1, 10) || 1);
+        wizardRawChannels = c;
+        Array.from(chSel.querySelectorAll("option[data-dynamic='true']")).forEach(opt => opt.remove());
+        if (c > 1) {
+            const optAll = document.createElement("option");
+            optAll.value = "raw_all";
+            optAll.textContent = `All Dataset Channels (${c} ch)`;
+            optAll.dataset.dynamic = "true";
+            const optAllDeriv = document.createElement("option");
+            optAllDeriv.value = "raw_all,raw_all:derivative_1,raw_all:derivative_2";
+            optAllDeriv.textContent = `All Dataset Channels + 1st & 2nd Derivatives (${c * 3} ch)`;
+            optAllDeriv.dataset.dynamic = "true";
+            chSel.insertBefore(optAllDeriv, chSel.firstChild);
+            chSel.insertBefore(optAll, chSel.firstChild);
+            chSel.value = "raw_all";
+        } else if (chSel.value.startsWith("raw_all")) {
+            chSel.value = "raw";
+        }
+    }
+
     async function openWizardModal() {
         const modal = document.getElementById("wizard-modal");
         if (modal) modal.style.display = "flex";
 
-        // Auto-detect seq-len from active dataset if available
+        // Auto-detect seq-len and raw_channels from active dataset io_schema if available
         try {
             const projectId = getActiveProjectId();
             const res = await fetch(`/api/data/list/${projectId}`);
@@ -1203,13 +1228,26 @@
                 const datasets = await SignalML.safeJson(res);
                 if (Array.isArray(datasets) && datasets.length > 0) {
                     const ds = (SignalML.activeDataset && datasets.find(d => d.id === SignalML.activeDataset)) || datasets[0];
-                    if (ds && ds.col_count) {
-                        let sigLen = ds.col_count;
+                    if (ds) {
+                        let sigLen = ds.col_count || 512;
                         if (ds.label_col && sigLen > 1) sigLen -= 1;
+                        let rawCh = 1;
+                        try {
+                            const sRes = await fetch(`/api/data/${ds.id}/io_schema`);
+                            if (sRes.ok) {
+                                const schema = await SignalML.safeJson(sRes);
+                                if (schema.seq_len) sigLen = schema.seq_len;
+                                rawCh = Math.max(1, parseInt(schema.raw_channels || 1, 10) || 1);
+                                if (typeof nnEditorInstance !== "undefined" && nnEditorInstance) {
+                                    nnEditorInstance.datasetContext = schema;
+                                }
+                            }
+                        } catch (_) {}
                         const seqInput = document.getElementById("wiz-seq-len");
                         if (seqInput && (!seqInput.dataset.userEdited || seqInput.value === "512")) {
                             seqInput.value = sigLen;
                         }
+                        syncWizardChannelOptions(rawCh);
                     }
                 }
             }
@@ -1249,39 +1287,43 @@
         const seq = document.getElementById("wiz-seq-len").value || 512;
         const base = document.getElementById("wiz-base-filters").value || 32;
         const latent = document.getElementById("wiz-latent-dim").value || 16;
+        const channelsVal = document.getElementById("wiz-input-channels")?.value || "raw";
+        const ch = (typeof NNEditor !== "undefined" && typeof NNEditor.computeExpandedChannelCount === "function")
+            ? NNEditor.computeExpandedChannelCount(channelsVal, wizardRawChannels)
+            : (channelsVal.split(",").filter(Boolean).length || 1);
         const titleEl = document.getElementById("wiz-summary-title");
         const descEl = document.getElementById("wiz-summary-desc");
 
         if (selectedWizardTemplate === "conv_ae") {
             titleEl.textContent = "1D Convolutional Autoencoder (Signal Reconstruction):";
-            descEl.innerHTML = `Input(${seq}, 1) &rarr; Conv1D(${base}, k=7) &rarr; MaxPool(2) &rarr; Conv1D(${base*2}, k=5) &rarr; MaxPool(2) &rarr; <span class="text-warning">Bottleneck(${latent})</span> &rarr; UpSampling1D(2) &rarr; Conv1D(${base*2}) &rarr; UpSampling1D(2) &rarr; Conv1D(${base}) &rarr; <span class="text-success">Output(${seq}, 1)</span>`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; Conv1D(${base}, k=7) &rarr; MaxPool(2) &rarr; Conv1D(${base*2}, k=5) &rarr; MaxPool(2) &rarr; <span class="text-warning">Bottleneck(${latent})</span> &rarr; UpSampling1D(2) &rarr; Conv1D(${base*2}) &rarr; UpSampling1D(2) &rarr; Conv1D(${base}) &rarr; <span class="text-success">Output(${seq}, ${ch})</span>`;
         } else if (selectedWizardTemplate === "unet_1d") {
             titleEl.textContent = "1D U-Net (Skip Connections for Enhancement / Segmentation):";
-            descEl.innerHTML = `Encoder L1(${base}) &rarr; Encoder L2(${base*2}) &rarr; <span class="text-warning">Bottleneck(${base*4})</span> &rarr; Decoder L2 + <span class="text-warning">Skip(L2)</span> &rarr; Decoder L1 + <span class="text-warning">Skip(L1)</span> &rarr; <span class="text-success">U-Net Output(${seq}, 1)</span>`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; Encoder L1(${base}) &rarr; Encoder L2(${base*2}) &rarr; <span class="text-warning">Bottleneck(${base*4})</span> &rarr; Decoder L2 + <span class="text-warning">Skip(L2)</span> &rarr; Decoder L1 + <span class="text-warning">Skip(L1)</span> &rarr; <span class="text-success">U-Net Output(${seq}, 1)</span>`;
         } else if (selectedWizardTemplate === "dense_ae") {
             titleEl.textContent = "Dense / MLP Autoencoder (Fully Connected):";
-            descEl.innerHTML = `Input(${seq}, 1) &rarr; Flatten &rarr; Dense(128) &rarr; <span class="text-warning">Latent Code(${latent})</span> &rarr; Dense(128) &rarr; Dense(${seq}) &rarr; Reshape(${seq}, 1) &rarr; Output`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; Flatten &rarr; Dense(128) &rarr; <span class="text-warning">Latent Code(${latent})</span> &rarr; Dense(128) &rarr; Dense(${seq * ch}) &rarr; Reshape(${seq}, ${ch}) &rarr; Output`;
         } else if (selectedWizardTemplate === "cnn_classifier") {
             titleEl.textContent = "1D CNN Signal Classifier:";
-            descEl.innerHTML = `Input(${seq}, 1) &rarr; Conv1D(${base}) &rarr; MaxPool(2) &rarr; Conv1D(${base*2}) &rarr; GlobalMaxPool &rarr; Dense(64) &rarr; Dropout(0.3) &rarr; <span class="text-success">Softmax(${latent})</span>`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; Conv1D(${base}) &rarr; MaxPool(2) &rarr; Conv1D(${base*2}) &rarr; GlobalMaxPool &rarr; Dense(64) &rarr; Dropout(0.3) &rarr; <span class="text-success">Softmax(${latent})</span>`;
         } else if (selectedWizardTemplate === "bilstm") {
             titleEl.textContent = "Bidirectional LSTM Time Series:";
-            descEl.innerHTML = `Input(${seq}, 1) &rarr; BiLSTM(64) &rarr; LSTM(32) &rarr; Dense(32) &rarr; <span class="text-success">Softmax Output(${latent})</span>`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; BiLSTM(64) &rarr; LSTM(32) &rarr; Dense(32) &rarr; <span class="text-success">Softmax Output(${latent})</span>`;
         } else if (selectedWizardTemplate === "transformer_1d") {
             titleEl.textContent = "1D Transformer Self-Attention:";
-            descEl.innerHTML = `Input(${seq}, 1) &rarr; Conv1D(64) &rarr; PositionalEncoding &rarr; MultiHeadAttention &rarr; Add(Residual) &rarr; LayerNorm &rarr; GlobalAvgPool &rarr; <span class="text-success">Output(${latent})</span>`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; Conv1D(64) &rarr; PositionalEncoding &rarr; MultiHeadAttention &rarr; Add(Residual) &rarr; LayerNorm &rarr; GlobalAvgPool &rarr; <span class="text-success">Output(${latent})</span>`;
         } else if (selectedWizardTemplate === "idec_cnn") {
             titleEl.textContent = "1D-CNN IDEC (Clustering + Autoencoder Dual Output):";
-            descEl.innerHTML = `Input(${seq}, 1) &rarr; Conv1D(${base}, k=7) &rarr; MaxPool(2) &rarr; Conv1D(${base*2}, k=5) &rarr; MaxPool(2) &rarr; Flatten &rarr; <span class="text-warning">Bottleneck Latent(${latent})</span> &rarr; <span class="text-info">[Dual Output: ClusteringLayer(${latent}) (KLD) + 1D-CNN Decoder (MSE)]</span>`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; Conv1D(${base}, k=7) &rarr; MaxPool(2) &rarr; Conv1D(${base*2}, k=5) &rarr; MaxPool(2) &rarr; Flatten &rarr; <span class="text-warning">Bottleneck Latent(${latent})</span> &rarr; <span class="text-info">[Dual Output: ClusteringLayer(${latent}) (KLD) + 1D-CNN Decoder(${seq}, ${ch}) (MSE)]</span>`;
         } else if (selectedWizardTemplate === "idec_dense") {
             titleEl.textContent = "Dense / MLP IDEC (Clustering + Autoencoder Dual Output):";
-            descEl.innerHTML = `Input(${seq}, 1) &rarr; Flatten &rarr; Dense(128) &rarr; Dense(64) &rarr; <span class="text-warning">Bottleneck Latent(${latent})</span> &rarr; <span class="text-accent">[Dual Output: ClusteringLayer(${latent}) (KLD) + Dense Decoder (MSE)]</span>`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; Flatten &rarr; Dense(128) &rarr; Dense(64) &rarr; <span class="text-warning">Bottleneck Latent(${latent})</span> &rarr; <span class="text-accent">[Dual Output: ClusteringLayer(${latent}) (KLD) + Dense Decoder(${seq}, ${ch}) (MSE)]</span>`;
         } else if (selectedWizardTemplate === "hybrid_cnn_tabular") {
             titleEl.textContent = "Hybrid Multi-Input 1D-CNN + Tabular Model:";
-            descEl.innerHTML = `<span class="text-info">Input 1: Signal(${seq}, 1) &rarr; Conv1D(${base}) &rarr; GlobalAvgPool</span> + <span class="text-warning">Input 2: Tabular(16) &rarr; Dense(32)</span> &rarr; <span class="text-success">Concatenate &rarr; Fusion Dense(64) &rarr; Output(${latent})</span>`;
+            descEl.innerHTML = `<span class="text-info">Input 1: Signal(${seq}, ${ch}) &rarr; Conv1D(${base}) &rarr; GlobalAvgPool</span> + <span class="text-warning">Input 2: Tabular(16) &rarr; Dense(32)</span> &rarr; <span class="text-success">Concatenate &rarr; Fusion Dense(64) &rarr; Output(${latent})</span>`;
         } else if (selectedWizardTemplate === "lstm_ae") {
             titleEl.textContent = "LSTM Autoencoder (Sequence-to-Sequence Reconstruction):";
-            descEl.innerHTML = `Input(${seq}, 1) &rarr; LSTM(64, seq) &rarr; <span class="text-warning">LSTM(32, bottleneck)</span> &rarr; RepeatVector(${seq}) &rarr; LSTM(32, seq) &rarr; LSTM(64, seq) &rarr; TimeDistributed(Dense(1, linear)) &rarr; <span class="text-success">Output(${seq}, 1)</span>`;
+            descEl.innerHTML = `Input(${seq}, ${ch}) &rarr; LSTM(64, seq) &rarr; <span class="text-warning">LSTM(32, bottleneck)</span> &rarr; RepeatVector(${seq}) &rarr; LSTM(32, seq) &rarr; LSTM(64, seq) &rarr; TimeDistributed(Dense(${ch}, linear)) &rarr; <span class="text-success">Output(${seq}, ${ch})</span>`;
         }
     }
 
@@ -1298,7 +1340,8 @@
             latentDim: latent,
             numClasses: latent,
             activation: act,
-            inputChannels: channels
+            inputChannels: channels,
+            rawChannels: wizardRawChannels
         });
 
         closeWizardModal();
@@ -2483,6 +2526,8 @@
             const el = document.getElementById(id);
             if (el) el.addEventListener("input", updateWizardSummary);
         });
+        const wizChEl = document.getElementById("wiz-input-channels");
+        if (wizChEl) wizChEl.addEventListener("change", updateWizardSummary);
 
         // Keyboard shortcuts: 'Escape' closes modals
         document.addEventListener("keydown", (e) => {

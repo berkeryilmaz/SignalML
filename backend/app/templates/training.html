@@ -30,6 +30,14 @@
                 <label class="form-label">Training dataset</label>
                 <select id="train-dataset-select" class="form-control"></select>
             </div>
+            <div id="train-compat-strip" class="tile text-xs mb-3" hidden>
+                <div class="row-between mb-1">
+                    <span class="fw-600 text-primary">Input compatibility</span>
+                    <span id="train-compat-badge" class="badge badge-neutral">Checking</span>
+                </div>
+                <div id="train-compat-details" class="mono text-secondary"></div>
+                <div id="train-compat-warning" class="text-warning mt-1" hidden></div>
+            </div>
             <div class="form-group">
                 <div class="row-between mb-1">
                     <label class="form-label m-0" for="train-val-dataset-select">Validation dataset (optional)</label>
@@ -294,12 +302,116 @@
         }
         monitor = new TrainingMonitor("training-curves-chart");
 
+        let selectedModelMeta = null;
+        let selectedDatasetSchema = null;
+
+        async function loadDatasetIoSchema(datasetId) {
+            if (!datasetId) {
+                selectedDatasetSchema = null;
+                updateInputCompatibilityStrip();
+                return;
+            }
+            try {
+                const res = await fetch(`/api/data/${datasetId}/io_schema`);
+                if (res.ok) {
+                    selectedDatasetSchema = await SignalML.safeJson(res);
+                } else {
+                    selectedDatasetSchema = null;
+                }
+            } catch (_) {
+                selectedDatasetSchema = null;
+            }
+            updateInputCompatibilityStrip();
+        }
+
+        function updateInputCompatibilityStrip() {
+            const strip = document.getElementById("train-compat-strip");
+            const badge = document.getElementById("train-compat-badge");
+            const details = document.getElementById("train-compat-details");
+            const warn = document.getElementById("train-compat-warning");
+            if (!strip || !badge || !details || !warn) return;
+            if (!selectedModelMeta || !selectedDatasetSchema) {
+                strip.hidden = true;
+                return;
+            }
+
+            const summary = selectedModelMeta.summary || {};
+            const inShapes = Array.isArray(summary.input_shapes) ? summary.input_shapes : [];
+            const inShape = Array.isArray(inShapes[0]) ? inShapes[0] : [];
+            const inCfgs = Array.isArray(summary.input_configs) ? summary.input_configs : [];
+            const inCfg = inCfgs[0] || {};
+            const modelChList = Array.isArray(inCfg.channels) && inCfg.channels.length > 0
+                ? inCfg.channels.map(c => String(c).trim()).filter(Boolean)
+                : ["raw"];
+
+            const is3d = inShape.length === 3;
+            const modelSeq = is3d ? (inShape[1] || null) : (inShape.length === 2 ? (inShape[1] || null) : null);
+            const modelCh = is3d ? (inShape[2] || 1) : 1;
+
+            const dsSeq = Number(selectedDatasetSchema.seq_len || 0) || null;
+            const rawCh = Math.max(1, Number(selectedDatasetSchema.raw_channels || 1));
+            const chNames = Array.isArray(selectedDatasetSchema.channel_names) && selectedDatasetSchema.channel_names.length > 0
+                ? selectedDatasetSchema.channel_names
+                : (rawCh > 1 ? Array.from({ length: rawCh }, (_, i) => `ch_${i}`) : ["raw"]);
+
+            const modelLabel = is3d
+                ? `(${modelSeq ?? "?"}, ${modelCh}) [${modelChList.join(", ")}]`
+                : `(${modelSeq ?? "?"})`;
+            const dsLabel = `(${dsSeq ?? "?"}, ${rawCh}) [${chNames.join(", ")}]`;
+            details.textContent = `Model: ${modelLabel} | Dataset: ${dsLabel}`;
+
+            const usesRawAll = modelChList.some(c => c.split(":")[0].trim().toLowerCase().replace(/-/g, "_") === "raw_all");
+            const usesSpecific = modelChList.some(c => {
+                const low = c.toLowerCase();
+                return low.startsWith("group:") || low.startsWith("ch:") || low.startsWith("channel:") || low.startsWith("channel_") || low !== "raw";
+            });
+
+            let statusClass = "badge-success";
+            let statusText = "Compatible";
+            let warningMsg = "";
+
+            if (is3d && rawCh > 1 && modelCh === 1 && !usesSpecific) {
+                statusClass = "badge-warning";
+                statusText = "1ch model / multi-ch data";
+                warningMsg = `Multi-channel dataset (${rawCh} ch) is paired with a 1-channel model. Only channel 0 will be used unless the Input node selects raw_all or specific channels.`;
+            } else if (is3d && usesRawAll && modelCh !== rawCh && rawCh > 1) {
+                statusClass = "badge-danger";
+                statusText = "Channel mismatch";
+                warningMsg = `Input raw_all expands to ${rawCh} channel(s), but model expects ${modelCh} channel(s). Update the model Input shape in NN Builder.`;
+            } else if (is3d && modelCh > 1 && rawCh === 1 && !usesSpecific) {
+                statusClass = "badge-warning";
+                statusText = "Replicated channels";
+                warningMsg = `Dataset has 1 channel; it will be replicated to ${modelCh} channel(s) to match the model input.`;
+            } else if (modelSeq && dsSeq && modelSeq !== dsSeq) {
+                statusClass = "badge-warning";
+                statusText = "Length mismatch";
+                warningMsg = `Dataset seq_len (${dsSeq}) differs from model input (${modelSeq}); signals will be truncated or zero-padded.`;
+            }
+
+            badge.className = `badge ${statusClass}`;
+            badge.textContent = statusText;
+            if (warningMsg) {
+                warn.textContent = warningMsg;
+                warn.hidden = false;
+            } else {
+                warn.textContent = "";
+                warn.hidden = true;
+            }
+            strip.hidden = false;
+        }
+
         async function loadModelLayers(modelId) {
-            if (!modelId) return;
+            if (!modelId) {
+                selectedModelMeta = null;
+                updateInputCompatibilityStrip();
+                return;
+            }
             try {
                 const res = await fetch(`/api/models/${modelId}`);
                 if (!res.ok) return;
                 const currentModelData = await SignalML.safeJson(res);
+                selectedModelMeta = currentModelData;
+                updateInputCompatibilityStrip();
                 const summary = currentModelData.summary || {};
                 const layers = summary.layers || [];
 
@@ -421,25 +533,42 @@
             let matchedTest = null;
 
             if (selectedDs) {
-                const selectedMeta = getDatasetMeta(selectedDs);
+                let cursorDs = selectedDs;
                 let originSourceId = null;
+                const visitedIds = new Set();
 
-                if (
-                    selectedMeta.split_info &&
-                    selectedMeta.split_info.split_role === "train" &&
-                    selectedMeta.split_info.source_dataset_id
-                ) {
-                    originSourceId = selectedMeta.split_info.source_dataset_id;
-                } else if (selectedMeta.balance_info && selectedMeta.balance_info.source_dataset_id) {
-                    const parentDs = projectDatasets.find(d => d.id === selectedMeta.balance_info.source_dataset_id);
-                    const parentMeta = getDatasetMeta(parentDs);
+                while (cursorDs && !visitedIds.has(cursorDs.id) && visitedIds.size < 16) {
+                    visitedIds.add(cursorDs.id);
+                    const cursorMeta = getDatasetMeta(cursorDs);
+                    const derivedKind = String(cursorMeta.derived_from_kind || "").toLowerCase();
+                    const shfSrc = cursorMeta.shuffle_info && cursorMeta.shuffle_info.source_dataset_id;
+                    const balSrc = cursorMeta.balance_info && cursorMeta.balance_info.source_dataset_id;
+                    const splInfo = cursorMeta.split_info;
+
                     if (
-                        parentMeta.split_info &&
-                        parentMeta.split_info.split_role === "train" &&
-                        parentMeta.split_info.source_dataset_id
+                        splInfo &&
+                        splInfo.split_role === "train" &&
+                        splInfo.source_dataset_id &&
+                        derivedKind !== "shuffled" &&
+                        derivedKind !== "balanced"
                     ) {
-                        originSourceId = parentMeta.split_info.source_dataset_id;
+                        originSourceId = splInfo.source_dataset_id;
+                        break;
                     }
+                    let nextId = null;
+                    if (derivedKind === "shuffled" && shfSrc) {
+                        nextId = shfSrc;
+                    } else if (derivedKind === "balanced" && balSrc) {
+                        nextId = balSrc;
+                    } else if (shfSrc && (!balSrc || !splInfo)) {
+                        nextId = shfSrc;
+                    } else if (balSrc) {
+                        nextId = balSrc;
+                    } else if (splInfo && splInfo.split_role === "train" && splInfo.source_dataset_id) {
+                        originSourceId = splInfo.source_dataset_id;
+                        break;
+                    }
+                    cursorDs = nextId ? projectDatasets.find(d => d.id === nextId) : null;
                 }
 
                 if (originSourceId) {
@@ -451,14 +580,17 @@
                                 m.split_info.source_dataset_id === originSourceId &&
                                 m.split_info.split_role === role;
                         });
-                        return candidates.find(d => !getDatasetMeta(d).balance_info) || candidates[0] || null;
+                        return candidates.find(d => !getDatasetMeta(d).balance_info && !getDatasetMeta(d).shuffle_info)
+                            || candidates.find(d => !getDatasetMeta(d).balance_info)
+                            || candidates[0]
+                            || null;
                     };
                     matchedVal = findSiblingByRole("val");
                     matchedTest = findSiblingByRole("test");
                 }
 
                 if (!matchedVal || !matchedTest) {
-                    const nameMatch = (selectedDs.name || "").match(/^(.+)_train(?:_balanced(?:_.*)?)?$/i);
+                    const nameMatch = (selectedDs.name || "").match(/^(.+)_train(?:_(?:balanced|shuffled)(?:_.*)?)?$/i);
                     if (nameMatch) {
                         const prefix = nameMatch[1].toLowerCase();
                         if (!matchedVal) {
@@ -529,6 +661,7 @@
             }
             if (dList.length > 0) {
                 autoMatchSiblingDatasets(dList[0].id);
+                loadDatasetIoSchema(dList[0].id);
             }
         } catch (e) {
             console.error(e);
@@ -540,6 +673,7 @@
 
         document.getElementById("train-dataset-select").onchange = (e) => {
             autoMatchSiblingDatasets(e.target.value);
+            loadDatasetIoSchema(e.target.value);
         };
 
         const hideAutoMatchHintAndUpdate = () => {

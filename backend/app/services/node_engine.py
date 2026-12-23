@@ -83,6 +83,34 @@ NODE_CATALOG: Dict[str, Dict[str, Any]] = {
             "shuffle": {"type": "boolean", "default": True}
         }
     },
+    "shuffle_dataset": {
+        "display_name": "Shuffle Dataset",
+        "category": "Data & I/O",
+        "description": "Applies N deterministic row permutation passes (full, within_groups, or block) to signals, labels, sample IDs, and extra columns",
+        "inputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "outputs": [
+            {"name": "signals", "type": PortType.SIGNAL},
+            {"name": "labels", "type": PortType.LABEL_ARRAY}
+        ],
+        "parameters": {
+            "n_shuffles": {"type": "int", "default": 1, "min": 1, "max": 10000},
+            "seed": {"type": "int", "default": 42, "min": 0},
+            "mode": {
+                "type": "select",
+                "options": ["full", "within_groups", "block"],
+                "default": "full"
+            },
+            "block_size": {"type": "int", "default": 10, "min": 2, "max": 100000},
+            "shuffle_within_blocks": {"type": "boolean", "default": False},
+            "shuffle_group_order": {"type": "boolean", "default": False},
+            "preserve_head": {"type": "int", "default": 0, "min": 0},
+            "preserve_tail": {"type": "int", "default": 0, "min": 0},
+            "avoid_identity": {"type": "boolean", "default": False}
+        }
+    },
     # Signal Preprocessing
     "signal_truncate": {
         "display_name": "Signal Truncate",
