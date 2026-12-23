@@ -1,16 +1,20 @@
 """
 Offline Academic PDF Report Generator for SignalML.
 
-Produces publication-grade A4 PDF documents using pure Python + ReportLab
-(100% offline, no external network calls, no WeasyPrint) with:
-  - Full Unicode support (DejaVu Sans / Serif / Mono TTF) for Turkish
-    characters (ğ, Ğ, ş, Ş, ı, İ, ö, Ö, ü, Ü, ç, Ç) and math/typographic
-    symbols (×, ·, —, ±, ≥, ≤).
-  - Running academic headers and footers with total page count (Page X / Y
-    or Sayfa X / Y).
-  - Embedded vector Lineage DAG diagrams and Training History loss curves.
-  - Methods & Provenance PDF (`render_methods_pdf`) and 11-section
-    Experiment Record PDF (`render_experiment_record_pdf`).
+Produces publication-grade A4 PDF documents in classic academic manuscript /
+LaTeX `booktabs` style using pure Python + ReportLab (100% offline, no external
+network calls, no WeasyPrint) with:
+  - Full Unicode support (DejaVu Serif / Sans / Mono TTF) for Turkish
+    characters (ğ, Ğ, ş, Ş, ı, İ, ö, Ö, ü, Ü, ç, Ç) and typographic/math
+    symbols (×, ·, —, ±, ≥, ≤, Σ, ★).
+  - Centered manuscript title block, double horizontal rules, justified
+    academic Abstract box, and suppressed page-1 running header.
+  - Classic LaTeX `booktabs` tables (1.2pt top/bottom rules, 0.7pt midrule,
+    zero vertical gridlines) with sequential numbered captions (Table N. /
+    Tablo N.) and vector figures with captions (Figure N. / Şekil N.).
+  - Embedded publication-grade vector Lineage DAG diagrams and grayscale-safe
+    Training History loss curves.
+  - Dedicated academic renderers for all 11 ML Experiment Record sections.
 """
 
 from __future__ import annotations
@@ -18,7 +22,6 @@ from __future__ import annotations
 import io
 import json
 import math
-import os
 import re
 import textwrap
 from datetime import datetime, timezone
@@ -37,7 +40,7 @@ try:
         String,
     )
     from reportlab.lib import colors
-    from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+    from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.pdfbase import pdfmetrics
@@ -59,62 +62,61 @@ except ImportError:
     A4 = (595.27, 841.89)
     Circle = Drawing = Line = Polygon = PolyLine = Rect = String = Any  # type: ignore
     colors = None  # type: ignore
-    TA_CENTER = TA_LEFT = TA_RIGHT = 0
+    TA_CENTER = TA_JUSTIFY = TA_LEFT = TA_RIGHT = 0
     ParagraphStyle = getSampleStyleSheet = None  # type: ignore
     pdfmetrics = TTFont = rl_canvas = None  # type: ignore
     HRFlowable = KeepTogether = Paragraph = SimpleDocTemplate = Spacer = Table = TableStyle = Any  # type: ignore
 
 # ---------------------------------------------------------------------------
-# Page geometry & Palette
+# Page Geometry & Scholarly Palette (Print & Grayscale Friendly)
 # ---------------------------------------------------------------------------
 
 PAGE_WIDTH, PAGE_HEIGHT = A4  # 595.27 x 841.89 pt
-MARGIN_LEFT = 40.0
-MARGIN_RIGHT = 40.0
-MARGIN_TOP = 52.0
-MARGIN_BOTTOM = 52.0
-CONTENT_WIDTH = PAGE_WIDTH - MARGIN_LEFT - MARGIN_RIGHT  # ~515.27 pt
+MARGIN_LEFT = 50.0
+MARGIN_RIGHT = 50.0
+MARGIN_TOP = 56.0
+MARGIN_BOTTOM = 54.0
+CONTENT_WIDTH = PAGE_WIDTH - MARGIN_LEFT - MARGIN_RIGHT  # ~495.27 pt
 
 if REPORTLAB_AVAILABLE:
-    COLOR_SLATE_900 = colors.HexColor("#0f172a")
-    COLOR_SLATE_800 = colors.HexColor("#1e293b")
-    COLOR_SLATE_700 = colors.HexColor("#334155")
-    COLOR_SLATE_600 = colors.HexColor("#475569")
-    COLOR_SLATE_500 = colors.HexColor("#64748b")
-    COLOR_SLATE_400 = colors.HexColor("#94a3b8")
-    COLOR_SLATE_300 = colors.HexColor("#cbd5e1")
-    COLOR_SLATE_200 = colors.HexColor("#e2e8f0")
-    COLOR_SLATE_100 = colors.HexColor("#f1f5f9")
-    COLOR_SLATE_50 = colors.HexColor("#f8fafc")
-    COLOR_ACCENT = colors.HexColor("#0090ff")
-    COLOR_ACCENT_SOFT = colors.HexColor("#eff6ff")
-    COLOR_GREEN = colors.HexColor("#30a46c")
-    COLOR_RED = colors.HexColor("#e5484d")
+    COLOR_INK = colors.HexColor("#111827")
+    COLOR_CHARCOAL = colors.HexColor("#1f2937")
+    COLOR_BODY = colors.HexColor("#262626")
+    COLOR_MUTED = colors.HexColor("#52525b")
+    COLOR_RULE = colors.HexColor("#9ca3af")
+    COLOR_RULE_LIGHT = colors.HexColor("#e5e7eb")
+    COLOR_TINT = colors.HexColor("#f6f7f9")
+    COLOR_ABSTRACT_BG = colors.HexColor("#fafbfc")
+    COLOR_NAVY = colors.HexColor("#1e3a5f")
+    COLOR_NAVY_SOFT = colors.HexColor("#f4f6f9")
+    COLOR_OXFORD_BLUE = colors.HexColor("#1e40af")
+    COLOR_VERMILION = colors.HexColor("#b91c1c")
+    COLOR_FOREST = colors.HexColor("#15803d")
     COLOR_WHITE = colors.white
 else:
-    COLOR_SLATE_900 = COLOR_SLATE_800 = COLOR_SLATE_700 = COLOR_SLATE_600 = None
-    COLOR_SLATE_500 = COLOR_SLATE_400 = COLOR_SLATE_300 = COLOR_SLATE_200 = None
-    COLOR_SLATE_100 = COLOR_SLATE_50 = COLOR_ACCENT = COLOR_ACCENT_SOFT = None
-    COLOR_GREEN = COLOR_RED = COLOR_WHITE = None
+    COLOR_INK = COLOR_CHARCOAL = COLOR_BODY = COLOR_MUTED = None
+    COLOR_RULE = COLOR_RULE_LIGHT = COLOR_TINT = COLOR_ABSTRACT_BG = None
+    COLOR_NAVY = COLOR_NAVY_SOFT = COLOR_OXFORD_BLUE = COLOR_VERMILION = COLOR_FOREST = COLOR_WHITE = None
 
+# Desaturated scholarly accent tones for DAG nodes
 NODE_KIND_COLORS: Dict[str, str] = {
-    "raw_file": "#80838d",
-    "raw_dataset": "#0090ff",
-    "signal_processing": "#00b8d9",
-    "signal_processed": "#00b8d9",
-    "split": "#f76b15",
-    "balance": "#ffc53d",
-    "balanced": "#ffc53d",
-    "shuffle": "#12a594",
-    "shuffled": "#12a594",
-    "workflow_dataset": "#0ea5e9",
-    "model": "#8e4ec6",
-    "training_run": "#b066ff",
-    "feature_extraction": "#30a46c",
-    "feature_dataset": "#218358",
-    "clustering": "#e5484d",
-    "subclustering": "#ff6369",
-    "merged_clustering": "#d6409f",
+    "raw_file": "#64748b",
+    "raw_dataset": "#1e3a5f",
+    "signal_processing": "#0f766e",
+    "signal_processed": "#0f766e",
+    "split": "#b45309",
+    "balance": "#a16207",
+    "balanced": "#a16207",
+    "shuffle": "#115e59",
+    "shuffled": "#115e59",
+    "workflow_dataset": "#1d4ed8",
+    "model": "#5b21b6",
+    "training_run": "#6d28d9",
+    "feature_extraction": "#166534",
+    "feature_dataset": "#14532d",
+    "clustering": "#991b1b",
+    "subclustering": "#b91c1c",
+    "merged_clustering": "#86198f",
 }
 
 # ---------------------------------------------------------------------------
@@ -128,6 +130,7 @@ FONT_SANS = "Helvetica"
 FONT_SANS_BOLD = "Helvetica-Bold"
 FONT_SERIF = "Times-Roman"
 FONT_SERIF_BOLD = "Times-Bold"
+FONT_SERIF_ITALIC = "Times-Italic"
 FONT_MONO = "Courier"
 FONT_MONO_BOLD = "Courier-Bold"
 
@@ -135,7 +138,7 @@ FONT_MONO_BOLD = "Courier-Bold"
 def _register_unicode_fonts() -> None:
     """Register DejaVu TTF fonts when present, with graceful fallback."""
     global _FONTS_REGISTERED
-    global FONT_SANS, FONT_SANS_BOLD, FONT_SERIF, FONT_SERIF_BOLD, FONT_MONO, FONT_MONO_BOLD
+    global FONT_SANS, FONT_SANS_BOLD, FONT_SERIF, FONT_SERIF_BOLD, FONT_SERIF_ITALIC, FONT_MONO, FONT_MONO_BOLD
 
     if _FONTS_REGISTERED:
         return
@@ -143,10 +146,14 @@ def _register_unicode_fonts() -> None:
     candidates = [
         ("DejaVuSans", "DejaVuSans.ttf"),
         ("DejaVuSans-Bold", "DejaVuSans-Bold.ttf"),
+        ("DejaVuSans-Oblique", "DejaVuSans-Oblique.ttf"),
         ("DejaVuSerif", "DejaVuSerif.ttf"),
         ("DejaVuSerif-Bold", "DejaVuSerif-Bold.ttf"),
+        ("DejaVuSerif-Italic", "DejaVuSerif-Italic.ttf"),
+        ("DejaVuSerif-BoldItalic", "DejaVuSerif-BoldItalic.ttf"),
         ("DejaVuSansMono", "DejaVuSansMono.ttf"),
         ("DejaVuSansMono-Bold", "DejaVuSansMono-Bold.ttf"),
+        ("DejaVuSansMono-Oblique", "DejaVuSansMono-Oblique.ttf"),
     ]
 
     registered: set = set()
@@ -162,12 +169,13 @@ def _register_unicode_fonts() -> None:
     if "DejaVuSans" in registered:
         FONT_SANS = "DejaVuSans"
         FONT_SANS_BOLD = "DejaVuSans-Bold" if "DejaVuSans-Bold" in registered else "DejaVuSans"
+        sans_it = "DejaVuSans-Oblique" if "DejaVuSans-Oblique" in registered else FONT_SANS
         try:
             pdfmetrics.registerFontFamily(
                 "DejaVuSans",
                 normal=FONT_SANS,
                 bold=FONT_SANS_BOLD,
-                italic=FONT_SANS,
+                italic=sans_it,
                 boldItalic=FONT_SANS_BOLD,
             )
         except Exception:
@@ -176,13 +184,15 @@ def _register_unicode_fonts() -> None:
     if "DejaVuSerif" in registered:
         FONT_SERIF = "DejaVuSerif"
         FONT_SERIF_BOLD = "DejaVuSerif-Bold" if "DejaVuSerif-Bold" in registered else "DejaVuSerif"
+        FONT_SERIF_ITALIC = "DejaVuSerif-Italic" if "DejaVuSerif-Italic" in registered else FONT_SERIF
+        serif_bi = "DejaVuSerif-BoldItalic" if "DejaVuSerif-BoldItalic" in registered else FONT_SERIF_BOLD
         try:
             pdfmetrics.registerFontFamily(
                 "DejaVuSerif",
                 normal=FONT_SERIF,
                 bold=FONT_SERIF_BOLD,
-                italic=FONT_SERIF,
-                boldItalic=FONT_SERIF_BOLD,
+                italic=FONT_SERIF_ITALIC,
+                boldItalic=serif_bi,
             )
         except Exception:
             pass
@@ -190,12 +200,13 @@ def _register_unicode_fonts() -> None:
     if "DejaVuSansMono" in registered:
         FONT_MONO = "DejaVuSansMono"
         FONT_MONO_BOLD = "DejaVuSansMono-Bold" if "DejaVuSansMono-Bold" in registered else "DejaVuSansMono"
+        mono_it = "DejaVuSansMono-Oblique" if "DejaVuSansMono-Oblique" in registered else FONT_MONO
         try:
             pdfmetrics.registerFontFamily(
                 "DejaVuSansMono",
                 normal=FONT_MONO,
                 bold=FONT_MONO_BOLD,
-                italic=FONT_MONO,
+                italic=mono_it,
                 boldItalic=FONT_MONO_BOLD,
             )
         except Exception:
@@ -205,7 +216,7 @@ def _register_unicode_fonts() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Localization & Helpers
+# Localization & Formatting Helpers
 # ---------------------------------------------------------------------------
 
 _STAGE_LABELS_EN: Dict[str, str] = {
@@ -323,7 +334,23 @@ def _truncate(text: Any, max_chars: int) -> str:
     return s[: max_chars - 1].rstrip() + "…"
 
 
-def _format_value(val: Any, max_len: int = 220) -> str:
+def _format_size_bytes(n: Any) -> str:
+    if n is None:
+        return "—"
+    try:
+        v = float(n)
+    except Exception:
+        return "—"
+    if v < 1024:
+        return f"{int(v)} B"
+    if v < 1024 ** 2:
+        return f"{v / 1024:.1f} KB"
+    if v < 1024 ** 3:
+        return f"{v / (1024 ** 2):.2f} MB"
+    return f"{v / (1024 ** 3):.2f} GB"
+
+
+def _format_value(val: Any, max_len: int = 240) -> str:
     """Format scalars, lists, and dicts into clean human-readable strings."""
     if val is None:
         return "—"
@@ -341,23 +368,27 @@ def _format_value(val: Any, max_len: int = 220) -> str:
         return f"{val:.6g}"
     if isinstance(val, (list, tuple)):
         if not val:
-            return "[]"
+            return "—"
         if all(not isinstance(x, (dict, list, tuple)) for x in val):
             joined = ", ".join(_format_value(x, max_len=60) for x in val[:16])
             if len(val) > 16:
                 joined += f", … (+{len(val) - 16})"
             return _truncate(joined, max_len)
-        try:
-            return _truncate(json.dumps(val, ensure_ascii=False), max_len)
-        except Exception:
-            return _truncate(str(val), max_len)
-    if isinstance(val, dict):
-        if not val:
-            return "{}"
-        parts = [f"{k}={_format_value(v, max_len=60)}" for k, v in list(val.items())[:10]]
+        parts = [_format_value(x, max_len=80) for x in val[:10]]
         if len(val) > 10:
             parts.append(f"… (+{len(val) - 10})")
-        return _truncate(", ".join(parts), max_len)
+        return _truncate("; ".join(parts), max_len)
+    if isinstance(val, dict):
+        if not val:
+            return "—"
+        parts = [
+            f"{k}={_format_value(v, max_len=60)}"
+            for k, v in list(val.items())[:12]
+            if v not in (None, "", [], {})
+        ]
+        if len(val) > 12:
+            parts.append(f"… (+{len(val) - 12})")
+        return _truncate("; ".join(parts) if parts else "—", max_len)
     return _truncate(str(val), max_len)
 
 
@@ -370,49 +401,81 @@ def _utc_now_str() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Styles & Numbered Canvas
+# Academic Styles & Numbered Canvas
 # ---------------------------------------------------------------------------
 
 def _build_styles() -> Dict[str, ParagraphStyle]:
     _register_unicode_fonts()
     base = getSampleStyleSheet()
     return {
+        "kicker": ParagraphStyle(
+            "ManuscriptKicker",
+            parent=base["Normal"],
+            fontName=FONT_SANS_BOLD,
+            fontSize=7.2,
+            leading=10,
+            textColor=COLOR_NAVY,
+            alignment=TA_CENTER,
+            spaceAfter=4,
+        ),
         "doc_title": ParagraphStyle(
             "DocTitle",
             parent=base["Normal"],
             fontName=FONT_SERIF_BOLD,
-            fontSize=17,
-            leading=21,
-            textColor=COLOR_SLATE_900,
-            spaceAfter=3,
+            fontSize=16.0,
+            leading=20.5,
+            textColor=COLOR_INK,
+            alignment=TA_CENTER,
+            spaceAfter=4,
         ),
         "doc_subtitle": ParagraphStyle(
             "DocSubtitle",
             parent=base["Normal"],
-            fontName=FONT_SANS,
-            fontSize=10,
+            fontName=FONT_SERIF,
+            fontSize=10.0,
             leading=13.5,
-            textColor=COLOR_SLATE_600,
-            spaceAfter=6,
+            textColor=COLOR_CHARCOAL,
+            alignment=TA_CENTER,
+            spaceAfter=8,
+        ),
+        "meta_line": ParagraphStyle(
+            "MetaLine",
+            parent=base["Normal"],
+            fontName=FONT_SANS,
+            fontSize=7.6,
+            leading=11.0,
+            textColor=COLOR_MUTED,
+            alignment=TA_CENTER,
+            spaceAfter=2,
+        ),
+        "abstract": ParagraphStyle(
+            "AbstractAcademic",
+            parent=base["Normal"],
+            fontName=FONT_SERIF,
+            fontSize=8.5,
+            leading=12.6,
+            textColor=COLOR_BODY,
+            alignment=TA_JUSTIFY,
+            spaceAfter=0,
         ),
         "h1": ParagraphStyle(
             "Heading1Academic",
             parent=base["Normal"],
             fontName=FONT_SERIF_BOLD,
-            fontSize=12.5,
-            leading=16,
-            textColor=COLOR_SLATE_900,
+            fontSize=11.8,
+            leading=15.2,
+            textColor=COLOR_INK,
             spaceBefore=12,
-            spaceAfter=5,
+            spaceAfter=4,
             keepWithNext=True,
         ),
         "h2": ParagraphStyle(
             "Heading2Academic",
             parent=base["Normal"],
-            fontName=FONT_SANS_BOLD,
-            fontSize=9.8,
-            leading=13,
-            textColor=COLOR_SLATE_800,
+            fontName=FONT_SERIF_BOLD,
+            fontSize=9.6,
+            leading=13.0,
+            textColor=COLOR_CHARCOAL,
             spaceBefore=8,
             spaceAfter=3,
             keepWithNext=True,
@@ -421,102 +484,125 @@ def _build_styles() -> Dict[str, ParagraphStyle]:
             "Heading3Academic",
             parent=base["Normal"],
             fontName=FONT_SANS_BOLD,
-            fontSize=8.6,
-            leading=11.5,
-            textColor=COLOR_SLATE_700,
-            spaceBefore=5,
+            fontSize=8.3,
+            leading=11.2,
+            textColor=COLOR_NAVY,
+            spaceBefore=6,
             spaceAfter=2,
             keepWithNext=True,
         ),
         "body": ParagraphStyle(
             "BodyAcademic",
             parent=base["Normal"],
-            fontName=FONT_SANS,
-            fontSize=8.4,
-            leading=11.8,
-            textColor=COLOR_SLATE_800,
+            fontName=FONT_SERIF,
+            fontSize=8.7,
+            leading=12.8,
+            textColor=COLOR_BODY,
+            alignment=TA_JUSTIFY,
             spaceAfter=4,
         ),
         "muted": ParagraphStyle(
             "MutedAcademic",
             parent=base["Normal"],
-            fontName=FONT_SANS,
-            fontSize=8.0,
-            leading=11,
-            textColor=COLOR_SLATE_500,
+            fontName=FONT_SERIF,
+            fontSize=7.9,
+            leading=11.0,
+            textColor=COLOR_MUTED,
             spaceAfter=3,
+        ),
+        "caption": ParagraphStyle(
+            "TableCaption",
+            parent=base["Normal"],
+            fontName=FONT_SERIF,
+            fontSize=7.9,
+            leading=11.0,
+            textColor=COLOR_CHARCOAL,
+            spaceBefore=5,
+            spaceAfter=3,
+            keepWithNext=True,
+        ),
+        "fig_caption": ParagraphStyle(
+            "FigureCaption",
+            parent=base["Normal"],
+            fontName=FONT_SERIF,
+            fontSize=7.9,
+            leading=11.0,
+            textColor=COLOR_CHARCOAL,
+            alignment=TA_CENTER,
+            spaceBefore=2,
+            spaceAfter=6,
         ),
         "th": ParagraphStyle(
             "TableHeader",
             parent=base["Normal"],
             fontName=FONT_SANS_BOLD,
-            fontSize=7.4,
-            leading=9.6,
-            textColor=COLOR_WHITE,
+            fontSize=7.2,
+            leading=9.4,
+            textColor=COLOR_INK,
             alignment=TA_LEFT,
         ),
         "th_right": ParagraphStyle(
             "TableHeaderRight",
             parent=base["Normal"],
             fontName=FONT_SANS_BOLD,
-            fontSize=7.4,
-            leading=9.6,
-            textColor=COLOR_WHITE,
+            fontSize=7.2,
+            leading=9.4,
+            textColor=COLOR_INK,
             alignment=TA_RIGHT,
         ),
         "td": ParagraphStyle(
             "TableCell",
             parent=base["Normal"],
             fontName=FONT_SANS,
-            fontSize=7.3,
-            leading=9.6,
-            textColor=COLOR_SLATE_800,
+            fontSize=7.1,
+            leading=9.5,
+            textColor=COLOR_BODY,
             alignment=TA_LEFT,
         ),
         "td_bold": ParagraphStyle(
             "TableCellBold",
             parent=base["Normal"],
             fontName=FONT_SANS_BOLD,
-            fontSize=7.3,
-            leading=9.6,
-            textColor=COLOR_SLATE_900,
+            fontSize=7.1,
+            leading=9.5,
+            textColor=COLOR_INK,
             alignment=TA_LEFT,
         ),
         "td_right": ParagraphStyle(
             "TableCellRight",
             parent=base["Normal"],
             fontName=FONT_SANS,
-            fontSize=7.3,
-            leading=9.6,
-            textColor=COLOR_SLATE_800,
+            fontSize=7.1,
+            leading=9.5,
+            textColor=COLOR_BODY,
             alignment=TA_RIGHT,
         ),
         "td_mono": ParagraphStyle(
             "TableCellMono",
             parent=base["Normal"],
             fontName=FONT_MONO,
-            fontSize=6.9,
-            leading=9.2,
-            textColor=COLOR_SLATE_800,
+            fontSize=6.5,
+            leading=8.8,
+            textColor=COLOR_CHARCOAL,
             alignment=TA_LEFT,
         ),
         "kpi_label": ParagraphStyle(
             "KpiLabel",
             parent=base["Normal"],
             fontName=FONT_SANS_BOLD,
-            fontSize=6.8,
-            leading=8.8,
-            textColor=COLOR_SLATE_500,
-            alignment=TA_LEFT,
+            fontSize=6.6,
+            leading=8.5,
+            textColor=COLOR_MUTED,
+            alignment=TA_CENTER,
         ),
         "kpi_value": ParagraphStyle(
             "KpiValue",
             parent=base["Normal"],
-            fontName=FONT_SANS_BOLD,
-            fontSize=10.0,
-            leading=12.5,
-            textColor=COLOR_SLATE_900,
-            alignment=TA_LEFT,
+            fontName=FONT_SERIF_BOLD,
+            fontSize=9.6,
+            leading=12.2,
+            textColor=COLOR_INK,
+            alignment=TA_CENTER,
         ),
     }
 
@@ -525,9 +611,9 @@ _CanvasBase = rl_canvas.Canvas if REPORTLAB_AVAILABLE else object
 
 
 class NumberedCanvas(_CanvasBase):
-    """Canvas with running academic header, footer, and Page X / Y counter."""
+    """Academic canvas: suppressed running header on page 1, clean scholarly header on pages 2+, footer on all pages."""
 
-    doc_title: str = "SignalML Report"
+    doc_title: str = "SignalML Academic Report"
     entity_name: str = ""
     timestamp_utc: str = ""
     lang: str = "en"
@@ -552,42 +638,39 @@ class NumberedCanvas(_CanvasBase):
         _register_unicode_fonts()
         self.saveState()
 
-        # Running Header
-        header_y = PAGE_HEIGHT - 30.0
-        self.setFont(FONT_SANS_BOLD, 7.8)
-        self.setFillColor(COLOR_SLATE_700)
-        self.drawString(MARGIN_LEFT, header_y, _truncate(self.doc_title, 58))
+        # Running Header (pages 2+ only — classic journal convention)
+        if self._pageNumber > 1:
+            header_y = PAGE_HEIGHT - 33.0
+            self.setFont(FONT_SERIF_BOLD, 7.6)
+            self.setFillColor(COLOR_CHARCOAL)
+            self.drawString(MARGIN_LEFT, header_y, _truncate(self.doc_title, 56))
 
-        if self.entity_name:
-            self.setFont(FONT_SANS, 7.5)
-            self.setFillColor(COLOR_SLATE_500)
-            self.drawRightString(PAGE_WIDTH - MARGIN_RIGHT, header_y, _truncate(self.entity_name, 48))
+            if self.entity_name:
+                self.setFont(FONT_SERIF, 7.4)
+                self.setFillColor(COLOR_MUTED)
+                self.drawRightString(PAGE_WIDTH - MARGIN_RIGHT, header_y, _truncate(self.entity_name, 46))
 
-        # Thin accent line under header
-        line_y = PAGE_HEIGHT - 36.0
-        self.setStrokeColor(COLOR_ACCENT)
-        self.setLineWidth(1.2)
-        self.line(MARGIN_LEFT, line_y, MARGIN_LEFT + 64.0, line_y)
-        self.setStrokeColor(COLOR_SLATE_300)
-        self.setLineWidth(0.5)
-        self.line(MARGIN_LEFT + 64.0, line_y, PAGE_WIDTH - MARGIN_RIGHT, line_y)
+            line_y = PAGE_HEIGHT - 39.0
+            self.setStrokeColor(COLOR_RULE)
+            self.setLineWidth(0.5)
+            self.line(MARGIN_LEFT, line_y, PAGE_WIDTH - MARGIN_RIGHT, line_y)
 
-        # Running Footer
-        footer_line_y = 36.0
-        self.setStrokeColor(COLOR_SLATE_300)
-        self.setLineWidth(0.5)
+        # Running Footer (all pages)
+        footer_line_y = 38.0
+        self.setStrokeColor(COLOR_RULE_LIGHT)
+        self.setLineWidth(0.6)
         self.line(MARGIN_LEFT, footer_line_y, PAGE_WIDTH - MARGIN_RIGHT, footer_line_y)
 
-        footer_y = 24.0
+        footer_y = 26.0
         ts = self.timestamp_utc or _utc_now_str()
-        self.setFont(FONT_SANS, 7.2)
-        self.setFillColor(COLOR_SLATE_500)
-        self.drawString(MARGIN_LEFT, footer_y, f"SignalML Academic Report · {ts}")
+        self.setFont(FONT_SERIF, 7.2)
+        self.setFillColor(COLOR_MUTED)
+        self.drawString(MARGIN_LEFT, footer_y, f"SignalML Reproducible Research Record · {ts}")
 
         is_tr = _normalize_lang(self.lang) == "tr"
         page_label = f"Sayfa {self._pageNumber} / {page_count}" if is_tr else f"Page {self._pageNumber} / {page_count}"
-        self.setFont(FONT_SANS_BOLD, 7.2)
-        self.setFillColor(COLOR_SLATE_700)
+        self.setFont(FONT_SERIF_BOLD, 7.2)
+        self.setFillColor(COLOR_CHARCOAL)
         self.drawRightString(PAGE_WIDTH - MARGIN_RIGHT, footer_y, page_label)
 
         self.restoreState()
@@ -610,7 +693,7 @@ def _make_canvas_class(
 
 
 # ---------------------------------------------------------------------------
-# Reusable Table & Callout Helpers
+# Academic Booktabs Tables, Captions, Manuscript Header & Callouts
 # ---------------------------------------------------------------------------
 
 def _make_table(
@@ -622,12 +705,11 @@ def _make_table(
     mono_cols: Optional[Sequence[int]] = None,
     bold_first_col: bool = False,
 ) -> Table:
-    """Build a styled academic table with wrapped Paragraph cells and repeatRows=1."""
+    """Build a LaTeX `booktabs`-style academic table (top/mid/bottom rules, zero vertical lines)."""
     st = styles or _build_styles()
     r_cols = set(right_align_cols or [])
     m_cols = set(mono_cols or [])
 
-    # Normalize col_widths to fit CONTENT_WIDTH
     widths = [float(w) for w in col_widths]
     total_w = sum(widths)
     if total_w > CONTENT_WIDTH and total_w > 0:
@@ -661,38 +743,64 @@ def _make_table(
 
     tbl = Table(table_data, colWidths=widths, repeatRows=1, hAlign="LEFT")
     ts_cmds: List[Tuple[Any, ...]] = [
-        ("BACKGROUND", (0, 0), (-1, 0), COLOR_SLATE_800),
-        ("TEXTCOLOR", (0, 0), (-1, 0), COLOR_WHITE),
-        ("GRID", (0, 0), (-1, -1), 0.45, COLOR_SLATE_300),
-        ("LINEBELOW", (0, 0), (-1, 0), 0.9, COLOR_SLATE_900),
+        # Booktabs toprule, tinted header, midrule, bottomrule
+        ("LINEABOVE", (0, 0), (-1, 0), 1.2, COLOR_INK),
+        ("BACKGROUND", (0, 0), (-1, 0), COLOR_TINT),
+        ("LINEBELOW", (0, 0), (-1, 0), 0.7, COLOR_INK),
+        ("LINEBELOW", (0, -1), (-1, -1), 1.2, COLOR_INK),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("TOPPADDING", (0, 0), (-1, 0), 5),
-        ("BOTTOMPADDING", (0, 0), (-1, 0), 5),
-        ("TOPPADDING", (0, 1), (-1, -1), 3.5),
-        ("BOTTOMPADDING", (0, 1), (-1, -1), 3.5),
-        ("LEFTPADDING", (0, 0), (-1, -1), 5),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, 0), 4.8),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 4.8),
+        ("TOPPADDING", (0, 1), (-1, -1), 3.4),
+        ("BOTTOMPADDING", (0, 1), (-1, -1), 3.4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4.5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4.5),
     ]
-    for r_idx in range(1, len(table_data)):
-        bg = COLOR_SLATE_50 if (r_idx % 2 == 0) else COLOR_WHITE
-        ts_cmds.append(("BACKGROUND", (0, r_idx), (-1, r_idx), bg))
+    # Subtle horizontal hairlines between data rows (no vertical borders)
+    if len(table_data) > 2:
+        ts_cmds.append(("LINEBELOW", (0, 1), (-1, -2), 0.35, COLOR_RULE_LIGHT))
 
     tbl.setStyle(TableStyle(ts_cmds))
     return tbl
+
+
+def _make_table_caption(
+    counters: Dict[str, int],
+    caption_text: str,
+    styles: Dict[str, ParagraphStyle],
+    lang: str = "en",
+) -> Paragraph:
+    counters["table"] = counters.get("table", 0) + 1
+    lbl = "Tablo" if _normalize_lang(lang) == "tr" else "Table"
+    return Paragraph(f"<b>{lbl} {counters['table']}.</b> {_esc(caption_text)}", styles["caption"])
+
+
+def _make_figure_block(
+    counters: Dict[str, int],
+    caption_text: str,
+    drawing: Drawing,
+    styles: Dict[str, ParagraphStyle],
+    lang: str = "en",
+) -> KeepTogether:
+    counters["figure"] = counters.get("figure", 0) + 1
+    lbl = "Şekil" if _normalize_lang(lang) == "tr" else "Figure"
+    cap_p = Paragraph(f"<b>{lbl} {counters['figure']}.</b> {_esc(caption_text)}", styles["fig_caption"])
+    return KeepTogether([drawing, Spacer(1, 4), cap_p])
 
 
 def _make_kv_table(
     items: Sequence[Tuple[str, Any]],
     styles: Dict[str, ParagraphStyle],
     lang: str = "en",
-    key_col_ratio: float = 0.34,
+    key_col_ratio: float = 0.32,
+    headers: Optional[Sequence[str]] = None,
 ) -> Table:
     is_tr = _normalize_lang(lang) == "tr"
-    headers = ["Alan", "Değer"] if is_tr else ["Field", "Value"]
+    hdrs = list(headers) if headers else (["Alan", "Değer"] if is_tr else ["Parameter", "Value"])
     rows = [(k, _format_value(v)) for k, v in items]
     w1 = CONTENT_WIDTH * key_col_ratio
     w2 = CONTENT_WIDTH - w1
-    return _make_table(headers, rows, [w1, w2], styles=styles, bold_first_col=True)
+    return _make_table(hdrs, rows, [w1, w2], styles=styles, bold_first_col=True)
 
 
 def _make_na_callout(
@@ -702,9 +810,9 @@ def _make_na_callout(
 ) -> Table:
     is_tr = _normalize_lang(lang) == "tr"
     base_msg = (
-        "Bu bölüm bu varlık için geçerli değildir (N/A)."
+        "Bu bölüm bu varlık aşaması için uygulanabilir değildir (N/A)."
         if is_tr
-        else "Not applicable for this entity (N/A)."
+        else "Not applicable for this entity stage — no upstream records in lineage (N/A)."
     )
     msg = f"{base_msg} — {reason}" if reason else base_msg
     p = Paragraph(_esc(msg), styles["muted"])
@@ -712,11 +820,12 @@ def _make_na_callout(
     tbl.setStyle(
         TableStyle(
             [
-                ("BACKGROUND", (0, 0), (-1, -1), COLOR_SLATE_50),
-                ("LINEBEFORE", (0, 0), (0, -1), 2.5, COLOR_SLATE_400),
-                ("BOX", (0, 0), (-1, -1), 0.4, COLOR_SLATE_200),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("BACKGROUND", (0, 0), (-1, -1), COLOR_ABSTRACT_BG),
+                ("LINEABOVE", (0, 0), (-1, 0), 0.4, COLOR_RULE_LIGHT),
+                ("LINEBELOW", (0, -1), (-1, -1), 0.4, COLOR_RULE_LIGHT),
+                ("LINEBEFORE", (0, 0), (0, -1), 2.0, COLOR_RULE),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
                 ("LEFTPADDING", (0, 0), (-1, -1), 9),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 8),
             ]
@@ -728,12 +837,67 @@ def _make_na_callout(
 def _make_section_header(title: str, styles: Dict[str, ParagraphStyle]) -> List[Any]:
     return [
         Paragraph(_esc(title), styles["h1"]),
-        HRFlowable(width="100%", thickness=0.7, color=COLOR_SLATE_300, spaceBefore=0, spaceAfter=6),
+        HRFlowable(width="100%", thickness=0.65, color=COLOR_INK, spaceBefore=0, spaceAfter=5),
     ]
 
 
+def _build_manuscript_header(
+    kicker: str,
+    title: str,
+    subtitle: str,
+    meta_pairs: Sequence[Tuple[str, Any]],
+    abstract_text: Optional[str],
+    styles: Dict[str, ParagraphStyle],
+    lang: str = "en",
+) -> List[Any]:
+    """Build a centered academic journal title block with double rules, metadata, and Abstract box."""
+    is_tr = _normalize_lang(lang) == "tr"
+    blocks: List[Any] = [
+        Paragraph(_esc(kicker.upper()), styles["kicker"]),
+        Paragraph(_esc(title), styles["doc_title"]),
+        Paragraph(_esc(subtitle), styles["doc_subtitle"]),
+        HRFlowable(width="100%", thickness=1.2, color=COLOR_INK, spaceBefore=2, spaceAfter=1.5),
+        HRFlowable(width="100%", thickness=0.4, color=COLOR_INK, spaceBefore=0, spaceAfter=6),
+    ]
+
+    # Compact centered metadata lines (grouped 2-3 per line)
+    if meta_pairs:
+        formatted_bits = [f"<b>{_esc(k)}:</b> {_esc(_format_value(v, 90))}" for k, v in meta_pairs]
+        mid = (len(formatted_bits) + 1) // 2
+        line1 = "  ·  ".join(formatted_bits[:mid])
+        line2 = "  ·  ".join(formatted_bits[mid:]) if mid < len(formatted_bits) else ""
+        if line1:
+            blocks.append(Paragraph(line1, styles["meta_line"]))
+        if line2:
+            blocks.append(Paragraph(line2, styles["meta_line"]))
+        blocks.append(Spacer(1, 6))
+
+    # Academic Abstract box
+    if abstract_text and str(abstract_text).strip():
+        abs_lead = "Özet." if is_tr else "Abstract."
+        abs_p = Paragraph(f"<b>{abs_lead}</b> {_esc(str(abstract_text).strip())}", styles["abstract"])
+        abs_tbl = Table([[abs_p]], colWidths=[CONTENT_WIDTH], hAlign="LEFT")
+        abs_tbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), COLOR_ABSTRACT_BG),
+                    ("LINEABOVE", (0, 0), (-1, 0), 0.65, COLOR_INK),
+                    ("LINEBELOW", (0, -1), (-1, -1), 0.65, COLOR_INK),
+                    ("TOPPADDING", (0, 0), (-1, -1), 7),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ]
+            )
+        )
+        blocks.append(abs_tbl)
+        blocks.append(Spacer(1, 8))
+
+    return blocks
+
+
 # ---------------------------------------------------------------------------
-# Vector Diagram 1: Lineage DAG Drawing
+# Vector Figure 1: Academic Lineage DAG Drawing
 # ---------------------------------------------------------------------------
 
 def _build_lineage_dag_drawing(
@@ -742,8 +906,8 @@ def _build_lineage_dag_drawing(
     lang: str = "en",
 ) -> Optional[Drawing]:
     """
-    Build a vector Lineage DAG diagram grouped left-to-right by `stage`.
-    Auto-scales to `max_width` and bounds height to <= 220pt.
+    Build a publication-grade vector Lineage DAG diagram grouped left-to-right
+    by `stage` with clean white canvas, understated stage headers, and crisp arrows.
     """
     _register_unicode_fonts()
     if not isinstance(subgraph, dict):
@@ -753,7 +917,6 @@ def _build_lineage_dag_drawing(
     if not nodes:
         return None
 
-    # Group nodes by stage
     stage_groups: Dict[int, List[Dict[str, Any]]] = {}
     for nd in nodes:
         try:
@@ -766,51 +929,49 @@ def _build_lineage_dag_drawing(
     n_cols = len(stage_keys)
     max_rows = max(len(stage_groups[k]) for k in stage_keys)
 
-    max_height = 220.0
+    max_height = 215.0
     pad_x = 10.0
     pad_y = 10.0
-    pill_h = 15.0
-    pill_gap = 8.0
+    hdr_h = 15.0
+    hdr_gap = 8.0
 
     avail_w = max(120.0, float(max_width) - 2 * pad_x)
     col_gap = 18.0 if n_cols <= 5 else (12.0 if n_cols <= 7 else 8.0)
     card_w = (avail_w - max(0, n_cols - 1) * col_gap) / max(1, n_cols)
-    card_w = min(132.0, max(44.0, card_w))
+    card_w = min(130.0, max(44.0, card_w))
 
-    # Re-center columns horizontally if total width < avail_w
     total_cols_w = n_cols * card_w + max(0, n_cols - 1) * col_gap
     start_x = pad_x + max(0.0, (avail_w - total_cols_w) / 2.0)
 
-    avail_h = max_height - 2 * pad_y - pill_h - pill_gap
+    avail_h = max_height - 2 * pad_y - hdr_h - hdr_gap
     row_gap = 8.0 if max_rows <= 3 else (5.0 if max_rows <= 5 else 3.5)
-    card_h = min(40.0, (avail_h - max(0, max_rows - 1) * row_gap) / max(1, max_rows))
+    card_h = min(38.0, (avail_h - max(0, max_rows - 1) * row_gap) / max(1, max_rows))
     card_h = max(22.0, card_h)
 
     content_h = max_rows * card_h + max(0, max_rows - 1) * row_gap
-    draw_h = min(max_height, 2 * pad_y + pill_h + pill_gap + content_h)
+    draw_h = min(max_height, 2 * pad_y + hdr_h + hdr_gap + content_h)
     draw_w = float(max_width)
 
     d = Drawing(draw_w, draw_h)
 
-    # Outer container
+    # Clean white figure frame
     d.add(
         Rect(
             0,
             0,
             draw_w,
             draw_h,
-            rx=5,
-            ry=5,
-            fillColor=COLOR_SLATE_50,
-            strokeColor=COLOR_SLATE_200,
-            strokeWidth=0.75,
+            rx=2,
+            ry=2,
+            fillColor=COLOR_WHITE,
+            strokeColor=COLOR_RULE_LIGHT,
+            strokeWidth=0.7,
         )
     )
 
-    # Compute node rectangles (y=0 at bottom)
-    cards_top_y = draw_h - pad_y - pill_h - pill_gap
+    cards_top_y = draw_h - pad_y - hdr_h - hdr_gap
     cards_area_h = max(content_h, cards_top_y - pad_y)
-    node_pos: Dict[str, Tuple[float, float, float, float, int]] = {}  # id -> (x, y, w, h, col_idx)
+    node_pos: Dict[str, Tuple[float, float, float, float, int]] = {}
 
     for col_idx, st_num in enumerate(stage_keys):
         col_x = start_x + col_idx * (card_w + col_gap)
@@ -818,42 +979,31 @@ def _build_lineage_dag_drawing(
         col_total_h = len(col_nodes) * card_h + max(0, len(col_nodes) - 1) * row_gap
         col_top_y = cards_top_y - max(0.0, (cards_area_h - col_total_h) / 2.0)
 
-        # Stage header pill
-        pill_y = draw_h - pad_y - pill_h
-        d.add(
-            Rect(
-                col_x,
-                pill_y,
-                card_w,
-                pill_h,
-                rx=pill_h / 2.0,
-                ry=pill_h / 2.0,
-                fillColor=COLOR_SLATE_800,
-                strokeColor=None,
-            )
-        )
-        pill_font_size = 6.5 if card_w >= 65 else 5.5
-        pill_max_chars = max(4, int((card_w - 8) / (pill_font_size * 0.58)))
-        pill_txt = _truncate(_stage_short_label(st_num, lang), pill_max_chars)
+        # Understated academic stage header with thin Oxford-navy underline
+        hdr_y = draw_h - pad_y - hdr_h
+        hdr_fs = 6.4 if card_w >= 65 else 5.4
+        hdr_max_chars = max(4, int((card_w - 4) / (hdr_fs * 0.56)))
+        hdr_txt = _truncate(_stage_short_label(st_num, lang), hdr_max_chars)
         d.add(
             String(
                 col_x + card_w / 2.0,
-                pill_y + (pill_h - pill_font_size) / 2.0 + 1.0,
-                pill_txt,
+                hdr_y + 4.5,
+                hdr_txt,
                 fontName=FONT_SANS_BOLD,
-                fontSize=pill_font_size,
-                fillColor=COLOR_WHITE,
+                fontSize=hdr_fs,
+                fillColor=COLOR_INK,
                 textAnchor="middle",
             )
         )
+        d.add(Line(col_x + 2.0, hdr_y + 1.0, col_x + card_w - 2.0, hdr_y + 1.0, strokeColor=COLOR_NAVY, strokeWidth=0.8))
 
         for r_idx, nd in enumerate(col_nodes):
             ny = col_top_y - (r_idx + 1) * card_h - r_idx * row_gap
             node_pos[str(nd["id"])] = (col_x, ny, card_w, card_h, col_idx)
 
-    # Draw edges (behind cards)
-    arrow_len = 4.2
-    arrow_half_w = 2.2
+    # Edges (crisp stepped connectors)
+    arrow_len = 4.0
+    arrow_half_w = 2.0
     for edge in edges:
         src_id = str(edge.get("source") or "")
         tgt_id = str(edge.get("target") or "")
@@ -869,59 +1019,56 @@ def _build_lineage_dag_drawing(
                 mid_x = (x1 + x2) / 2.0
                 pts = [x1, y1, mid_x, y1, mid_x, y2, x2 - arrow_len, y2]
             else:
-                # Slight vertical offset to avoid cutting through intermediate cards
                 mid_x1 = x1 + col_gap * 0.45
                 mid_x2 = x2 - col_gap * 0.45
                 lift_y = min(cards_top_y + 3.0, max(y1, y2) + card_h * 0.48)
                 pts = [x1, y1, mid_x1, y1, mid_x1, lift_y, mid_x2, lift_y, mid_x2, y2, x2 - arrow_len, y2]
-            d.add(PolyLine(pts, strokeColor=COLOR_SLATE_400, strokeWidth=0.75))
+            d.add(PolyLine(pts, strokeColor=COLOR_MUTED, strokeWidth=0.7))
             d.add(
                 Polygon(
                     [x2, y2, x2 - arrow_len, y2 + arrow_half_w, x2 - arrow_len, y2 - arrow_half_w],
-                    fillColor=COLOR_SLATE_500,
+                    fillColor=COLOR_CHARCOAL,
                     strokeColor=None,
                 )
             )
         elif tcol == scol:
-            # Same-stage vertical connection
             x1 = sx + sw / 2.0
             if sy > ty:
                 y1, y2 = sy, ty + th
-                d.add(Line(x1, y1, x1, y2 + arrow_len, strokeColor=COLOR_SLATE_400, strokeWidth=0.75))
+                d.add(Line(x1, y1, x1, y2 + arrow_len, strokeColor=COLOR_MUTED, strokeWidth=0.7))
                 d.add(
                     Polygon(
                         [x1, y2, x1 - arrow_half_w, y2 + arrow_len, x1 + arrow_half_w, y2 + arrow_len],
-                        fillColor=COLOR_SLATE_500,
+                        fillColor=COLOR_CHARCOAL,
                         strokeColor=None,
                     )
                 )
             else:
                 y1, y2 = sy + sh, ty
-                d.add(Line(x1, y1, x1, y2 - arrow_len, strokeColor=COLOR_SLATE_400, strokeWidth=0.75))
+                d.add(Line(x1, y1, x1, y2 - arrow_len, strokeColor=COLOR_MUTED, strokeWidth=0.7))
                 d.add(
                     Polygon(
                         [x1, y2, x1 - arrow_half_w, y2 - arrow_len, x1 + arrow_half_w, y2 - arrow_len],
-                        fillColor=COLOR_SLATE_500,
+                        fillColor=COLOR_CHARCOAL,
                         strokeColor=None,
                     )
                 )
         else:
-            # Backward edge (rare)
             x1, y1 = sx, sy + sh / 2.0
             x2, y2 = tx + tw, ty + th / 2.0
-            d.add(Line(x1, y1, x2 + arrow_len, y2, strokeColor=COLOR_SLATE_400, strokeWidth=0.7))
+            d.add(Line(x1, y1, x2 + arrow_len, y2, strokeColor=COLOR_MUTED, strokeWidth=0.7))
             d.add(
                 Polygon(
                     [x2, y2, x2 + arrow_len, y2 + arrow_half_w, x2 + arrow_len, y2 - arrow_half_w],
-                    fillColor=COLOR_SLATE_500,
+                    fillColor=COLOR_CHARCOAL,
                     strokeColor=None,
                 )
             )
 
-    # Draw node cards
-    title_fs = 6.8 if card_w >= 80 else (6.0 if card_w >= 58 else 5.2)
-    sub_fs = 5.6 if card_w >= 80 else (5.0 if card_w >= 58 else 4.5)
-    stripe_w = 3.5
+    # Node cards
+    title_fs = 6.6 if card_w >= 80 else (5.8 if card_w >= 58 else 5.0)
+    sub_fs = 5.4 if card_w >= 80 else (4.8 if card_w >= 58 else 4.4)
+    stripe_w = 2.6
 
     for nd in nodes:
         nid = str(nd["id"])
@@ -929,46 +1076,43 @@ def _build_lineage_dag_drawing(
             continue
         nx, ny, nw, nh, _ = node_pos[nid]
         nk = str(nd.get("node_kind") or "")
-        accent_hex = NODE_KIND_COLORS.get(nk, "#64748b")
-        accent_col = colors.HexColor(accent_hex)
+        accent_col = colors.HexColor(NODE_KIND_COLORS.get(nk, "#475569"))
 
-        # Card body
         d.add(
             Rect(
                 nx,
                 ny,
                 nw,
                 nh,
-                rx=3.5,
-                ry=3.5,
+                rx=2.0,
+                ry=2.0,
                 fillColor=COLOR_WHITE,
-                strokeColor=COLOR_SLATE_300,
-                strokeWidth=0.65,
+                strokeColor=COLOR_RULE,
+                strokeWidth=0.6,
             )
         )
-        # Left colored accent stripe
         d.add(
             Rect(
                 nx,
                 ny,
                 stripe_w,
                 nh,
-                rx=1.5,
-                ry=1.5,
+                rx=0.8,
+                ry=0.8,
                 fillColor=accent_col,
                 strokeColor=None,
             )
         )
 
-        text_x = nx + stripe_w + 4.0
-        text_avail_w = max(14.0, nw - stripe_w - 7.0)
+        text_x = nx + stripe_w + 3.8
+        text_avail_w = max(14.0, nw - stripe_w - 6.5)
         title_max_c = max(4, int(text_avail_w / (title_fs * 0.56)))
         sub_max_c = max(4, int(text_avail_w / (sub_fs * 0.54)))
 
         title_str = _truncate(nd.get("label") or nd.get("entity_id") or nid, title_max_c)
         sub_str = _truncate(nd.get("subtitle") or nd.get("shape") or _stage_label(nk, lang), sub_max_c)
 
-        if nh >= 28.0:
+        if nh >= 27.0:
             d.add(
                 String(
                     text_x,
@@ -976,7 +1120,7 @@ def _build_lineage_dag_drawing(
                     title_str,
                     fontName=FONT_SANS_BOLD,
                     fontSize=title_fs,
-                    fillColor=COLOR_SLATE_900,
+                    fillColor=COLOR_INK,
                 )
             )
             d.add(
@@ -986,7 +1130,7 @@ def _build_lineage_dag_drawing(
                     sub_str,
                     fontName=FONT_SANS,
                     fontSize=sub_fs,
-                    fillColor=COLOR_SLATE_600,
+                    fillColor=COLOR_MUTED,
                 )
             )
         else:
@@ -997,7 +1141,7 @@ def _build_lineage_dag_drawing(
                     title_str,
                     fontName=FONT_SANS_BOLD,
                     fontSize=title_fs,
-                    fillColor=COLOR_SLATE_900,
+                    fillColor=COLOR_INK,
                 )
             )
 
@@ -1005,7 +1149,7 @@ def _build_lineage_dag_drawing(
 
 
 # ---------------------------------------------------------------------------
-# Vector Diagram 2: Training History Chart
+# Vector Figure 2: Publication-Grade Training Loss Curve
 # ---------------------------------------------------------------------------
 
 def _to_finite_float(val: Any) -> Optional[float]:
@@ -1024,8 +1168,8 @@ def _build_training_history_chart(
     lang: str = "en",
 ) -> Optional[Drawing]:
     """
-    Build a clean vector training loss curve Drawing (width=max_width, height=175).
-    Safely handles 1 epoch, flat constant loss, missing val_loss, and NaN/None values.
+    Build a publication-grade vector training loss curve (grayscale-safe:
+    solid Oxford Blue train loss, dashed Vermilion val loss, dotted Forest Green best epoch).
     """
     _register_unicode_fonts()
     if not isinstance(history_entry, dict):
@@ -1039,9 +1183,8 @@ def _build_training_history_chart(
         for idx, row in enumerate(epochs_table, 1):
             if not isinstance(row, dict):
                 continue
-            ep_raw = row.get("epoch", idx)
             try:
-                ep = int(ep_raw)
+                ep = int(row.get("epoch", idx))
             except Exception:
                 ep = idx
             lv = _to_finite_float(row.get("loss"))
@@ -1051,29 +1194,23 @@ def _build_training_history_chart(
             if vlv is not None:
                 val_loss_pts.append((ep, vlv))
     else:
-        # Fallback if raw arrays exist
-        raw_loss = history_entry.get("loss")
-        if isinstance(raw_loss, list):
-            for idx, v in enumerate(raw_loss, 1):
-                fv = _to_finite_float(v)
-                if fv is not None:
-                    loss_pts.append((idx, fv))
-        raw_vloss = history_entry.get("val_loss")
-        if isinstance(raw_vloss, list):
-            for idx, v in enumerate(raw_vloss, 1):
-                fv = _to_finite_float(v)
-                if fv is not None:
-                    val_loss_pts.append((idx, fv))
+        for key_name, bucket in (("loss", loss_pts), ("val_loss", val_loss_pts)):
+            raw_arr = history_entry.get(key_name)
+            if isinstance(raw_arr, list):
+                for idx, v in enumerate(raw_arr, 1):
+                    fv = _to_finite_float(v)
+                    if fv is not None:
+                        bucket.append((idx, fv))
 
     if not loss_pts and not val_loss_pts:
         return None
 
     draw_w = float(max_width)
     draw_h = 175.0
-    pad_l = 48.0
+    pad_l = 52.0
     pad_r = 18.0
-    pad_t = 28.0
-    pad_b = 28.0
+    pad_t = 24.0
+    pad_b = 30.0
     plot_w = max(80.0, draw_w - pad_l - pad_r)
     plot_h = max(60.0, draw_h - pad_t - pad_b)
 
@@ -1083,23 +1220,19 @@ def _build_training_history_chart(
     x_min_raw = min(all_epochs)
     x_max_raw = max(all_epochs)
     if x_max_raw == x_min_raw:
-        x_min = float(x_min_raw) - 0.5
-        x_max = float(x_max_raw) + 0.5
+        x_min, x_max = float(x_min_raw) - 0.5, float(x_max_raw) + 0.5
     else:
-        x_min = float(x_min_raw)
-        x_max = float(x_max_raw)
+        x_min, x_max = float(x_min_raw), float(x_max_raw)
     x_span = max(1e-9, x_max - x_min)
 
     y_min_raw = min(all_vals)
     y_max_raw = max(all_vals)
     if abs(y_max_raw - y_min_raw) < 1e-12:
         pad_val = max(abs(y_min_raw) * 0.15, 0.05)
-        y_min = y_min_raw - pad_val
-        y_max = y_max_raw + pad_val
+        y_min, y_max = y_min_raw - pad_val, y_max_raw + pad_val
     else:
         margin_y = (y_max_raw - y_min_raw) * 0.08
-        y_min = y_min_raw - margin_y
-        y_max = y_max_raw + margin_y
+        y_min, y_max = y_min_raw - margin_y, y_max_raw + margin_y
     y_span = max(1e-12, y_max - y_min)
 
     def _map_x(ep_val: float) -> float:
@@ -1109,57 +1242,25 @@ def _build_training_history_chart(
         return pad_b + ((float(v) - y_min) / y_span) * plot_h
 
     d = Drawing(draw_w, draw_h)
+    d.add(Rect(0, 0, draw_w, draw_h, rx=2, ry=2, fillColor=COLOR_WHITE, strokeColor=COLOR_RULE_LIGHT, strokeWidth=0.65))
 
-    # Background card
-    d.add(
-        Rect(
-            0,
-            0,
-            draw_w,
-            draw_h,
-            rx=4,
-            ry=4,
-            fillColor=COLOR_WHITE,
-            strokeColor=COLOR_SLATE_200,
-            strokeWidth=0.75,
-        )
-    )
-
-    # Chart title (top-left)
     is_tr = _normalize_lang(lang) == "tr"
-    chart_title = "Eğitim Kayıp Eğrisi (Loss)" if is_tr else "Training Loss Curve"
-    d.add(
-        String(
-            pad_l,
-            draw_h - 15.0,
-            chart_title,
-            fontName=FONT_SANS_BOLD,
-            fontSize=8.0,
-            fillColor=COLOR_SLATE_900,
-        )
-    )
+    y_axis_lbl = "Kayıp (Loss)" if is_tr else "Loss"
+    d.add(String(pad_l, draw_h - 14.0, y_axis_lbl, fontName=FONT_SERIF_BOLD, fontSize=7.4, fillColor=COLOR_INK))
 
-    # Horizontal gridlines & Y ticks (5 ticks)
+    # Dashed horizontal gridlines & Y ticks
     n_y_ticks = 5
     for i in range(n_y_ticks):
         frac = i / float(n_y_ticks - 1)
         yv = y_min + frac * y_span
         py = pad_b + frac * plot_h
-        d.add(Line(pad_l, py, pad_l + plot_w, py, strokeColor=COLOR_SLATE_200, strokeWidth=0.5))
+        if i > 0:
+            d.add(Line(pad_l, py, pad_l + plot_w, py, strokeColor=COLOR_RULE_LIGHT, strokeWidth=0.5, strokeDashArray=[2, 2]))
+        d.add(Line(pad_l - 3.0, py, pad_l, py, strokeColor=COLOR_INK, strokeWidth=0.6))
         lbl = f"{yv:.2e}" if (abs(yv) > 0 and (abs(yv) < 1e-3 or abs(yv) >= 1e4)) else f"{yv:.4g}"
-        d.add(
-            String(
-                pad_l - 5.0,
-                py - 2.2,
-                lbl,
-                fontName=FONT_MONO,
-                fontSize=6.2,
-                fillColor=COLOR_SLATE_600,
-                textAnchor="end",
-            )
-        )
+        d.add(String(pad_l - 5.5, py - 2.2, lbl, fontName=FONT_MONO, fontSize=6.2, fillColor=COLOR_CHARCOAL, textAnchor="end"))
 
-    # Vertical gridlines & X ticks
+    # X ticks
     unique_epochs = sorted(set(all_epochs))
     if len(unique_epochs) <= 6:
         x_ticks = unique_epochs
@@ -1171,38 +1272,17 @@ def _build_training_history_chart(
 
     for ep_t in x_ticks:
         px = _map_x(ep_t)
-        d.add(Line(px, pad_b, px, pad_b + plot_h, strokeColor=COLOR_SLATE_100, strokeWidth=0.5))
-        d.add(
-            String(
-                px,
-                pad_b - 10.5,
-                str(ep_t),
-                fontName=FONT_MONO,
-                fontSize=6.2,
-                fillColor=COLOR_SLATE_600,
-                textAnchor="middle",
-            )
-        )
+        d.add(Line(px, pad_b - 3.0, px, pad_b, strokeColor=COLOR_INK, strokeWidth=0.6))
+        d.add(String(px, pad_b - 11.5, str(ep_t), fontName=FONT_MONO, fontSize=6.2, fillColor=COLOR_CHARCOAL, textAnchor="middle"))
 
-    # Axes
-    d.add(Line(pad_l, pad_b, pad_l + plot_w, pad_b, strokeColor=COLOR_SLATE_500, strokeWidth=0.8))
-    d.add(Line(pad_l, pad_b, pad_l, pad_b + plot_h, strokeColor=COLOR_SLATE_500, strokeWidth=0.8))
+    # Clean left & bottom spines (publication style)
+    d.add(Line(pad_l, pad_b, pad_l + plot_w, pad_b, strokeColor=COLOR_INK, strokeWidth=0.85))
+    d.add(Line(pad_l, pad_b, pad_l, pad_b + plot_h, strokeColor=COLOR_INK, strokeWidth=0.85))
 
-    # X axis label
     x_axis_lbl = "Epok (Epoch)" if is_tr else "Epoch"
-    d.add(
-        String(
-            pad_l + plot_w / 2.0,
-            6.5,
-            x_axis_lbl,
-            fontName=FONT_SANS_BOLD,
-            fontSize=6.8,
-            fillColor=COLOR_SLATE_600,
-            textAnchor="middle",
-        )
-    )
+    d.add(String(pad_l + plot_w / 2.0, 6.5, x_axis_lbl, fontName=FONT_SERIF_BOLD, fontSize=7.4, fillColor=COLOR_INK, textAnchor="middle"))
 
-    # Best epoch vertical dashed green marker
+    # Best epoch vertical dotted Forest Green marker
     best_ep = history_entry.get("best_epoch")
     best_ep_int: Optional[int] = None
     if best_ep is not None:
@@ -1213,72 +1293,58 @@ def _build_training_history_chart(
 
     if best_ep_int is not None and x_min <= best_ep_int <= x_max:
         bx = _map_x(best_ep_int)
-        d.add(
-            Line(
-                bx,
-                pad_b,
-                bx,
-                pad_b + plot_h,
-                strokeColor=COLOR_GREEN,
-                strokeWidth=1.0,
-                strokeDashArray=[3, 2],
-            )
-        )
+        d.add(Line(bx, pad_b, bx, pad_b + plot_h, strokeColor=COLOR_FOREST, strokeWidth=0.95, strokeDashArray=[2, 2]))
         best_lbl = f"Best ep {best_ep_int}"
         anchor = "end" if bx > (pad_l + plot_w * 0.78) else "start"
         lbl_x = bx - 3.5 if anchor == "end" else bx + 3.5
-        d.add(
-            String(
-                lbl_x,
-                pad_b + plot_h - 9.0,
-                best_lbl,
-                fontName=FONT_SANS_BOLD,
-                fontSize=6.4,
-                fillColor=COLOR_GREEN,
-                textAnchor=anchor,
-            )
-        )
+        d.add(String(lbl_x, pad_b + plot_h - 9.0, best_lbl, fontName=FONT_SANS_BOLD, fontSize=6.2, fillColor=COLOR_FOREST, textAnchor=anchor))
 
-    # Plot curves
+    # Training loss (solid Oxford Blue)
     if len(loss_pts) >= 2:
         pts: List[float] = []
         for ep, v in loss_pts:
             pts.extend([_map_x(ep), _map_y(v)])
-        d.add(PolyLine(pts, strokeColor=COLOR_ACCENT, strokeWidth=1.5))
+        d.add(PolyLine(pts, strokeColor=COLOR_OXFORD_BLUE, strokeWidth=1.55))
     if len(loss_pts) <= 20:
         for ep, v in loss_pts:
-            d.add(Circle(_map_x(ep), _map_y(v), 2.1, fillColor=COLOR_ACCENT, strokeColor=COLOR_WHITE, strokeWidth=0.4))
+            d.add(Circle(_map_x(ep), _map_y(v), 2.0, fillColor=COLOR_OXFORD_BLUE, strokeColor=COLOR_WHITE, strokeWidth=0.4))
 
+    # Validation loss (dashed Vermilion — grayscale distinguishable)
     if len(val_loss_pts) >= 2:
         vpts: List[float] = []
         for ep, v in val_loss_pts:
             vpts.extend([_map_x(ep), _map_y(v)])
-        d.add(PolyLine(vpts, strokeColor=COLOR_RED, strokeWidth=1.5))
+        d.add(PolyLine(vpts, strokeColor=COLOR_VERMILION, strokeWidth=1.45, strokeDashArray=[4, 2]))
     if len(val_loss_pts) <= 20:
         for ep, v in val_loss_pts:
-            d.add(Circle(_map_x(ep), _map_y(v), 2.1, fillColor=COLOR_RED, strokeColor=COLOR_WHITE, strokeWidth=0.4))
+            d.add(Circle(_map_x(ep), _map_y(v), 2.0, fillColor=COLOR_VERMILION, strokeColor=COLOR_WHITE, strokeWidth=0.4))
 
-    # Legend (top-right)
-    legend_x = draw_w - pad_r
-    legend_y = draw_h - 13.5
-    if val_loss_pts:
-        lbl_v = "val_loss"
-        legend_x -= 44.0
-        d.add(Line(legend_x, legend_y + 2.5, legend_x + 11.0, legend_y + 2.5, strokeColor=COLOR_RED, strokeWidth=1.6))
-        d.add(String(legend_x + 14.0, legend_y, lbl_v, fontName=FONT_SANS, fontSize=6.6, fillColor=COLOR_SLATE_700))
-        legend_x -= 10.0
-
+    # Framed legend (top-right)
+    leg_entries: List[Tuple[str, Any, Optional[List[int]]]] = []
     if loss_pts:
-        lbl_l = "loss"
-        legend_x -= 30.0
-        d.add(Line(legend_x, legend_y + 2.5, legend_x + 11.0, legend_y + 2.5, strokeColor=COLOR_ACCENT, strokeWidth=1.6))
-        d.add(String(legend_x + 14.0, legend_y, lbl_l, fontName=FONT_SANS, fontSize=6.6, fillColor=COLOR_SLATE_700))
+        leg_entries.append(("train loss" if not is_tr else "eğitim kaybı", COLOR_OXFORD_BLUE, None))
+    if val_loss_pts:
+        leg_entries.append(("val loss" if not is_tr else "doğrulama kaybı", COLOR_VERMILION, [4, 2]))
+    if leg_entries:
+        leg_w = sum(64.0 for _ in leg_entries) + 10.0
+        leg_h = 14.0
+        leg_x = draw_w - pad_r - leg_w
+        leg_y = draw_h - 19.0
+        d.add(Rect(leg_x, leg_y, leg_w, leg_h, rx=1.5, ry=1.5, fillColor=COLOR_WHITE, strokeColor=COLOR_RULE_LIGHT, strokeWidth=0.6))
+        cx = leg_x + 6.0
+        for lbl_txt, col, dash in leg_entries:
+            line_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.5}
+            if dash:
+                line_kwargs["strokeDashArray"] = dash
+            d.add(Line(cx, leg_y + 7.0, cx + 11.0, leg_y + 7.0, **line_kwargs))
+            d.add(String(cx + 14.0, leg_y + 4.5, lbl_txt, fontName=FONT_SANS, fontSize=6.2, fillColor=COLOR_CHARCOAL))
+            cx += 64.0
 
     return d
 
 
 # ---------------------------------------------------------------------------
-# Specialized Section Table Renderers
+# Specialized Academic Booktabs Table Renderers
 # ---------------------------------------------------------------------------
 
 def _render_architecture_layers_table(
@@ -1297,10 +1363,7 @@ def _render_architecture_layers_table(
         if not isinstance(layer, dict):
             continue
         cfg = layer.get("config") or {}
-        if isinstance(cfg, dict) and cfg:
-            cfg_str = ", ".join(f"{k}={_format_value(v, 30)}" for k, v in list(cfg.items())[:5])
-        else:
-            cfg_str = "—"
+        cfg_str = ", ".join(f"{k}={_format_value(v, 30)}" for k, v in list(cfg.items())[:5]) if isinstance(cfg, dict) and cfg else "—"
         trainable = layer.get("trainable", True)
         tr_txt = ("Evet" if trainable else "Hayır") if is_tr else ("Yes" if trainable else "No")
         params_val = int(layer.get("params") or 0)
@@ -1316,8 +1379,7 @@ def _render_architecture_layers_table(
             cfg_str,
         ])
 
-    # Total width = 515.27
-    col_widths = [20, 68, 54, 62, 62, 46, 48, 42, 113.27]
+    col_widths = [18, 66, 52, 58, 58, 44, 46, 40, CONTENT_WIDTH - 382]
     return _make_table(
         headers,
         rows,
@@ -1340,20 +1402,20 @@ def _render_pipeline_steps_table(
         if not isinstance(step, dict):
             rows.append([str(idx), str(step), "—"])
             continue
-        op_name = str(step.get("op") or step.get("type") or step.get("name") or f"op_{idx}")
+        op_name = str(step.get("operation") or step.get("op") or step.get("type") or step.get("name") or f"op_{idx}")
         raw_params = step.get("params") if isinstance(step.get("params"), dict) else {
-            k: v for k, v in step.items() if k not in ("op", "type", "name", "id", "enabled")
+            k: v for k, v in step.items() if k not in ("operation", "op", "type", "name", "id", "enabled", "order")
         }
         p_str = _format_value(raw_params, max_len=240) if raw_params else "—"
-        rows.append([str(idx), op_name, p_str])
+        rows.append([str(step.get("order", idx)), op_name, p_str])
 
     return _make_table(
         headers,
         rows,
-        [26, 130, CONTENT_WIDTH - 156],
+        [24, 128, CONTENT_WIDTH - 152],
         styles=styles,
         right_align_cols=[0],
-        bold_first_col=False,
+        mono_cols=[1],
     )
 
 
@@ -1391,13 +1453,13 @@ def _render_dataset_lineage_table(
         rows.append([
             str(idx),
             str(ds.get("name") or ds.get("dataset_id") or "—"),
-            _stage_label(str(ds.get("kind") or "raw_dataset"), lang),
+            _stage_label(str(ds.get("kind") or ds.get("node_kind") or "raw_dataset"), lang),
             shape_str,
             role_str,
             src_str,
         ])
 
-    col_widths = [22, 128, 86, 68, 72, CONTENT_WIDTH - 376]
+    col_widths = [20, 120, 82, 66, 68, CONTENT_WIDTH - 356]
     return _make_table(
         headers,
         rows,
@@ -1413,11 +1475,6 @@ def _select_epoch_rows(
     best_epoch: Optional[int],
     lang: str = "en",
 ) -> List[Tuple[bool, Any]]:
-    """
-    Return a list of `(is_ellipsis, row_or_message)` items.
-    If len(epochs_table) > 50, keep first 15, best_epoch ± 5, and last 15
-    with an ellipsis summary row between gaps.
-    """
     n = len(epochs_table)
     if n <= 50:
         return [(False, r) for r in epochs_table]
@@ -1463,7 +1520,6 @@ def _render_epochs_table(
     if not valid_rows:
         return None
 
-    # Determine metric columns (ordered: epoch, loss, val_loss, then up to 4 others)
     preferred = ["epoch", "loss", "val_loss"]
     other_keys: List[str] = []
     for r in valid_rows[:10]:
@@ -1496,7 +1552,7 @@ def _render_epochs_table(
             rows.append(row_vals)
 
     n_cols = len(cols)
-    ep_w = 56.0
+    ep_w = 52.0
     other_w = (CONTENT_WIDTH - ep_w) / max(1, n_cols - 1)
     col_widths = [ep_w] + [other_w] * (n_cols - 1)
     return _make_table(
@@ -1531,10 +1587,6 @@ def _render_generic_dict_list_table(
 
 
 # ---------------------------------------------------------------------------
-# Public API 1: Methods & Provenance PDF
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
 # Zero-Dependency Pure-Python PDF 1.4 Fallback (used only if reportlab is absent)
 # ---------------------------------------------------------------------------
 
@@ -1542,7 +1594,7 @@ _TR_ASCII_MAP = str.maketrans({
     "ğ": "g", "Ğ": "G", "ş": "s", "Ş": "S", "ı": "i", "İ": "I",
     "ö": "o", "Ö": "O", "ü": "u", "Ü": "U", "ç": "c", "Ç": "C",
     "×": "x", "·": "-", "—": "-", "–": "-", "±": "+/-", "≥": ">=", "≤": "<=",
-    "“": '"', "”": '"', "‘": "'", "’": "'", "…": "...",
+    "“": '"', "”": '"', "‘": "'", "’": "'", "…": "...", "★": "*", "Σ": "Sum",
 })
 
 
@@ -1553,13 +1605,11 @@ def _pdf_escape_ascii(text: str) -> str:
 
 def _render_plain_text_pdf_fallback(title: str, markdown_text: str, lang: str = "en") -> bytes:
     """
-    Minimal pure-Python PDF 1.4 generator used when `reportlab` is not installed
-    (e.g., an older Docker container image running bind-mounted code before rebuild).
-    Produces a valid multi-page A4 PDF with header, wrapped text, and page numbers.
+    Minimal pure-Python PDF 1.4 generator used when `reportlab` is not installed.
     """
     is_tr = _normalize_lang(lang) == "tr"
     ts_utc = _utc_now_str()
-    wrapped: List[Tuple[str, bool]] = []  # (line_text, is_heading)
+    wrapped: List[Tuple[str, bool]] = []
     for raw_line in (markdown_text or title).splitlines():
         s = raw_line.rstrip()
         if not s:
@@ -1578,7 +1628,6 @@ def _render_plain_text_pdf_fallback(title: str, markdown_text: str, lang: str = 
     ] or [[(title, True)]]
     total_pages = len(pages_lines)
 
-    # PDF objects: 1=Catalog, 2=Pages, 3=Helvetica, 4=Helvetica-Bold, then per-page (Page, Contents)
     objects: List[bytes] = []
     page_obj_ids: List[int] = []
     next_id = 5
@@ -1653,6 +1702,10 @@ def _render_plain_text_pdf_fallback(title: str, markdown_text: str, lang: str = 
     return out.getvalue()
 
 
+# ---------------------------------------------------------------------------
+# Public API 1: Academic Methods & Provenance PDF
+# ---------------------------------------------------------------------------
+
 def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
     """
     Render an academic Methods & Provenance PDF from `LineageService.get_entity_lineage(...)`.
@@ -1663,7 +1716,7 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
     lineage = lineage if isinstance(lineage, dict) else {}
     target_node = lineage.get("target_node") if isinstance(lineage.get("target_node"), dict) else {}
     entity_label = str(target_node.get("label") or lineage.get("entity_id") or "Entity")
-    doc_title = "Yöntemler ve Köken Raporu" if is_tr else "Methods & Provenance Report"
+    doc_title = "Hesaplamalı Yöntemler ve Köken Raporu" if is_tr else "Computational Methods & Provenance Report"
 
     if not REPORTLAB_AVAILABLE:
         md_text = str(lineage.get("methods_markdown") or f"# {doc_title}: {entity_label}\n")
@@ -1672,6 +1725,7 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
     _register_unicode_fonts()
     styles = _build_styles()
     ts_utc = _utc_now_str()
+    counters: Dict[str, int] = {"table": 0, "figure": 0}
 
     entity_type = str(lineage.get("entity_type") or target_node.get("entity_type") or "entity")
     entity_id = str(lineage.get("entity_id") or target_node.get("entity_id") or "—")
@@ -1680,6 +1734,7 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
     steps = [s for s in (lineage.get("steps") or []) if isinstance(s, dict)]
     ancestor_datasets = [d for d in (lineage.get("ancestor_datasets") or []) if isinstance(d, dict)]
     subgraph = lineage.get("subgraph") if isinstance(lineage.get("subgraph"), dict) else {}
+    narrative = str(lineage.get("methods_narrative") or "").strip()
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -1695,42 +1750,64 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
 
     story: List[Any] = []
 
-    # 1. Title Block & Metadata Table
-    story.append(Paragraph(_esc(doc_title), styles["doc_title"]))
-    story.append(Paragraph(_esc(entity_label), styles["doc_subtitle"]))
-
-    meta_items = [
+    # 1. Centered Academic Manuscript Header & Abstract
+    kicker = (
+        "SIGNALML HESAPLAMALI YÖNTEMLER VE KÖKEN RAPORU"
+        if is_tr
+        else "SIGNALML COMPUTATIONAL METHODS & PROVENANCE REPORT"
+    )
+    meta_pairs = [
         ("Proje ID" if is_tr else "Project ID", project_id),
-        ("Hedef Varlık" if is_tr else "Target Entity", f"{entity_type} ({entity_id})"),
+        ("Hedef Varlık" if is_tr else "Target Entity", f"{entity_type} ({entity_id[:16]})"),
         ("Aşama" if is_tr else "Stage", _stage_label(node_kind, norm_lang)),
-        ("Boyut (Shape)" if is_tr else "Shape", target_node.get("shape") or "—"),
-        ("Toplam Süreç Adımı" if is_tr else "Total Pipeline Steps", len(steps)),
-        ("Oluşturulma (UTC)" if is_tr else "Generated (UTC)", ts_utc),
+        ("Boyut" if is_tr else "Shape", target_node.get("shape") or "—"),
+        ("Adım Sayısı" if is_tr else "Pipeline Steps", len(steps)),
+        ("UTC", ts_utc),
     ]
-    story.append(_make_kv_table(meta_items, styles=styles, lang=norm_lang))
-    story.append(Spacer(1, 8))
+    story.extend(
+        _build_manuscript_header(
+            kicker=kicker,
+            title=doc_title,
+            subtitle=entity_label,
+            meta_pairs=meta_pairs,
+            abstract_text=narrative,
+            styles=styles,
+            lang=norm_lang,
+        )
+    )
 
-    # 2. Vector Lineage DAG Diagram
-    dag_heading = "Köken Akış Diyagramı (Lineage DAG)" if is_tr else "Provenance Lineage Graph (DAG)"
+    # 2. Vector Lineage DAG Figure
+    dag_heading = "1. Köken Akış Diyagramı (Lineage DAG)" if is_tr else "1. Provenance Lineage Graph (DAG)"
     story.extend(_make_section_header(dag_heading, styles))
     dag_drawing = _build_lineage_dag_drawing(subgraph, max_width=CONTENT_WIDTH, lang=norm_lang)
     if dag_drawing is not None:
-        story.append(dag_drawing)
+        fig_cap = (
+            f"'{entity_label}' varlığına ulaşan üst akış hesaplama köken grafiği ({len(steps)} aşama)."
+            if is_tr
+            else f"Upstream computational provenance DAG leading to '{entity_label}' ({len(steps)} steps)."
+        )
+        story.append(_make_figure_block(counters, fig_cap, dag_drawing, styles=styles, lang=norm_lang))
     else:
         story.append(_make_na_callout(styles, lang=norm_lang))
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 6))
 
     # 3. Signal Dataset Lineage Table
-    ds_heading = "Sinyal Veri Seti Kökeni" if is_tr else "Signal Dataset Lineage"
+    ds_heading = "2. Sinyal Veri Seti Kökeni" if is_tr else "2. Signal Dataset Lineage"
     story.extend(_make_section_header(ds_heading, styles))
     if ancestor_datasets:
+        cap = (
+            "Sinyal veri seti türetme zinciri, aşamalar ve boyut özeti."
+            if is_tr
+            else "Signal dataset derivation lineage, stages, and dimensional summary."
+        )
+        story.append(_make_table_caption(counters, cap, styles=styles, lang=norm_lang))
         story.append(_render_dataset_lineage_table(ancestor_datasets, styles=styles, lang=norm_lang))
     else:
         story.append(_make_na_callout(styles, lang=norm_lang))
     story.append(Spacer(1, 8))
 
-    # 4. Chronological Pipeline Steps
-    steps_heading = "Kronolojik Süreç Adımları" if is_tr else "Chronological Pipeline Steps"
+    # 4. Chronological Experimental Protocol
+    steps_heading = "3. Kronolojik Deney Protokolü" if is_tr else "3. Chronological Experimental Protocol"
     story.extend(_make_section_header(steps_heading, styles))
 
     if not steps:
@@ -1739,41 +1816,21 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
         lbl_step = "Adım" if is_tr else "Step"
         lbl_shape = "Boyut" if is_tr else "Shape"
         lbl_created = "Oluşturulma" if is_tr else "Created"
-        lbl_arch = "Model Mimarisi (Katman Detayları)" if is_tr else "Model Architecture (Layer-by-Layer)"
-        lbl_pipe = "Sinyal İşleme Adımları" if is_tr else "Signal Processing Pipeline"
-        lbl_params = "Parametreler" if is_tr else "Parameters"
-        lbl_metrics = "Metrikler" if is_tr else "Metrics"
 
         for st in steps:
             st_num = st.get("step_number", "")
             st_kind = str(st.get("node_kind") or "")
             st_stage = _stage_label(st_kind, norm_lang)
             st_title = str(st.get("title") or st.get("entity_id") or "")
-            accent_hex = NODE_KIND_COLORS.get(st_kind, "#334155")
 
-            # Step banner row
-            banner_p = Paragraph(
-                f"<b>{_esc(lbl_step)} {_esc(st_num)}: {_esc(st_stage)}</b> — {_esc(st_title)}",
+            step_head = Paragraph(
+                f"3.{_esc(st_num)}  {_esc(lbl_step)} {_esc(st_num)}: {_esc(st_stage)} — {_esc(st_title)}",
                 styles["h2"],
             )
-            banner_tbl = Table([[banner_p]], colWidths=[CONTENT_WIDTH], hAlign="LEFT")
-            banner_tbl.setStyle(
-                TableStyle(
-                    [
-                        ("BACKGROUND", (0, 0), (-1, -1), COLOR_SLATE_100),
-                        ("LINEBEFORE", (0, 0), (0, -1), 3.0, colors.HexColor(accent_hex)),
-                        ("TOPPADDING", (0, 0), (-1, -1), 4),
-                        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                        ("LEFTPADDING", (0, 0), (-1, -1), 8),
-                        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                    ]
-                )
-            )
-
-            step_head_block: List[Any] = [banner_tbl, Spacer(1, 3)]
+            step_block: List[Any] = [step_head]
             summary_txt = str(st.get("summary_text") or "").strip()
             if summary_txt:
-                step_head_block.append(Paragraph(_esc(summary_txt), styles["body"]))
+                step_block.append(Paragraph(_esc(summary_txt), styles["body"]))
 
             meta_bits: List[str] = []
             if st.get("shape"):
@@ -1781,9 +1838,9 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
             if st.get("created_at"):
                 meta_bits.append(f"{lbl_created}: {st['created_at']}")
             if meta_bits:
-                step_head_block.append(Paragraph(_esc(" · ".join(meta_bits)), styles["muted"]))
+                step_block.append(Paragraph(_esc(" · ".join(meta_bits)), styles["muted"]))
 
-            story.append(KeepTogether(step_head_block))
+            story.append(KeepTogether(step_block))
 
             params = dict(st.get("parameters") or {}) if isinstance(st.get("parameters"), dict) else {}
             arch_layers = params.pop("architecture_layers", None) if st_kind == "model" else None
@@ -1792,29 +1849,64 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
             pipeline_steps = params.pop("pipeline_steps", None) if st_kind == "signal_processing" else None
 
             if isinstance(arch_layers, list) and arch_layers:
-                story.append(Paragraph(_esc(lbl_arch), styles["h3"]))
+                cap = (
+                    f"{st_title} katman bazlı model mimarisi."
+                    if is_tr
+                    else f"Layer-by-layer neural architecture of {st_title}."
+                )
+                story.append(_make_table_caption(counters, cap, styles=styles, lang=norm_lang))
                 story.append(_render_architecture_layers_table(arch_layers, styles=styles, lang=norm_lang))
                 story.append(Spacer(1, 4))
 
             if isinstance(pipeline_steps, list) and pipeline_steps:
-                story.append(Paragraph(_esc(lbl_pipe), styles["h3"]))
+                cap = (
+                    f"{st_title} sinyal ön işleme adımları."
+                    if is_tr
+                    else f"Signal preprocessing operations applied in {st_title}."
+                )
+                story.append(_make_table_caption(counters, cap, styles=styles, lang=norm_lang))
                 story.append(_render_pipeline_steps_table(pipeline_steps, styles=styles, lang=norm_lang))
                 story.append(Spacer(1, 4))
 
-            if params:
-                story.append(Paragraph(_esc(lbl_params), styles["h3"]))
-                kv_items = [(_humanize_key(k), v) for k, v in params.items()]
+            clean_params = {k: v for k, v in params.items() if v not in (None, "", [], {})}
+            if clean_params:
+                cap = (
+                    f"Adım {st_num} yapılandırma parametreleri."
+                    if is_tr
+                    else f"Configuration parameters for Step {st_num}."
+                )
+                story.append(_make_table_caption(counters, cap, styles=styles, lang=norm_lang))
+                kv_items = [(_humanize_key(k), v) for k, v in clean_params.items()]
                 story.append(_make_kv_table(kv_items, styles=styles, lang=norm_lang))
                 story.append(Spacer(1, 4))
 
-            metrics = st.get("metrics") if isinstance(st.get("metrics"), dict) else {}
+            metrics = {k: v for k, v in (st.get("metrics") or {}).items() if v not in (None, "", [], {})} if isinstance(st.get("metrics"), dict) else {}
             if metrics:
-                story.append(Paragraph(_esc(lbl_metrics), styles["h3"]))
+                cap = (
+                    f"Adım {st_num} nicel değerlendirme metrikleri."
+                    if is_tr
+                    else f"Quantitative evaluation metrics for Step {st_num}."
+                )
+                story.append(_make_table_caption(counters, cap, styles=styles, lang=norm_lang))
                 m_items = [(_humanize_key(k), v) for k, v in metrics.items()]
-                story.append(_make_kv_table(m_items, styles=styles, lang=norm_lang))
+                m_hdrs = ["Metrik", "Değer"] if is_tr else ["Metric", "Value"]
+                story.append(_make_kv_table(m_items, styles=styles, lang=norm_lang, headers=m_hdrs))
                 story.append(Spacer(1, 4))
 
-            story.append(Spacer(1, 6))
+            story.append(Spacer(1, 4))
+
+    # 5. Reproducibility Statement
+    repro_heading = "4. Tekrarlanabilirlik Beyanı" if is_tr else "4. Reproducibility Statement"
+    repro_body = (
+        "Bu hesaplamalı yöntemler raporu, SignalML köken grafiğinden (DAG) deterministik olarak derlenmiştir. "
+        "Tüm veri seti sürümleri, ön işleme sıralamaları, rastgele tohum değerleri, katman hiperparametreleri ve "
+        "değerlendirme metrikleri bağımsız bilimsel doğrulama için eksiksiz biçimde kayıt altına alınmıştır."
+        if is_tr
+        else "This computational methods report was deterministically compiled from the SignalML provenance DAG. "
+        "All dataset revisions, preprocessing sequences, random seeds, architectural hyperparameters, and "
+        "quantitative evaluation metrics are preserved verbatim to support independent scientific verification."
+    )
+    story.append(KeepTogether(_make_section_header(repro_heading, styles) + [Paragraph(_esc(repro_body), styles["body"])]))
 
     canvas_cls = _make_canvas_class(doc_title, entity_label, ts_utc, norm_lang)
     doc.build(story, canvasmaker=canvas_cls)
@@ -1822,7 +1914,7 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# Public API 2: 11-Section Experiment Record PDF
+# Public API 2: 11-Section Academic Experiment Record PDF
 # ---------------------------------------------------------------------------
 
 def _is_section_empty(sec: Any) -> Tuple[bool, Optional[str]]:
@@ -1843,28 +1935,247 @@ def _render_experiment_section_body(
     sec_key: str,
     sec_data: Any,
     styles: Dict[str, ParagraphStyle],
+    counters: Dict[str, int],
     lang: str = "en",
 ) -> List[Any]:
-    """Render the body flowables for one of the 11 experiment record sections."""
+    """Dedicated academic booktabs renderers for all 11 ML Experiment Record sections."""
     is_tr = _normalize_lang(lang) == "tr"
     is_empty, reason = _is_section_empty(sec_data)
     if is_empty:
         return [_make_na_callout(styles, lang=lang, reason=reason)]
 
-    flowables: List[Any] = []
-
     if not isinstance(sec_data, dict):
         if isinstance(sec_data, list):
             tbl = _render_generic_dict_list_table(sec_data, styles=styles)
             if tbl is not None:
-                flowables.append(tbl)
-            else:
-                flowables.append(Paragraph(_esc(_format_value(sec_data, 800)), styles["body"]))
-        else:
-            flowables.append(Paragraph(_esc(_format_value(sec_data, 800)), styles["body"]))
+                return [tbl]
+        return [Paragraph(_esc(_format_value(sec_data, 800)), styles["body"])]
+
+    flowables: List[Any] = []
+
+    # ------------------------------------------------------------------
+    # Section 1: Dataset Provenance
+    # ------------------------------------------------------------------
+    if sec_key == "dataset_provenance":
+        datasets = [d for d in (sec_data.get("datasets") or []) if isinstance(d, dict)]
+        if not datasets:
+            return [_make_na_callout(styles, lang=lang)]
+
+        cap1 = (
+            "Veri seti köken zinciri, boyut, veri tipi ve eksik değer analizi."
+            if is_tr
+            else "Dataset provenance chain, array dimensions, data types, and missing-value audit."
+        )
+        flowables.append(_make_table_caption(counters, cap1, styles=styles, lang=lang))
+        hdr1 = (
+            ["Veri Seti", "Aşama", "Boyut", "Dtype", "Eksik Değerler", "Boyut (Bayt)"]
+            if is_tr
+            else ["Dataset", "Stage", "Shape", "Dtype", "Missing Values", "File Size"]
+        )
+        rows1: List[List[str]] = []
+        for ds in datasets:
+            mv = ds.get("missing_values") or {}
+            mv_str = (
+                f"NaN={mv.get('nan_count')}, Inf={mv.get('inf_count')} ({mv.get('missing_ratio')})"
+                if mv.get("nan_count") is not None
+                else "—"
+            )
+            rows1.append([
+                str(ds.get("name") or ds.get("dataset_id") or "—"),
+                str(ds.get("stage_label") or _stage_label(str(ds.get("node_kind") or "raw_dataset"), lang)),
+                str(ds.get("shape") or "—"),
+                str(ds.get("dtype") or "—"),
+                mv_str,
+                _format_size_bytes(ds.get("file_size_bytes")),
+            ])
+        flowables.append(
+            _make_table(
+                hdr1,
+                rows1,
+                [108, 76, 62, 46, 145, CONTENT_WIDTH - 437],
+                styles=styles,
+                right_align_cols=[5],
+                mono_cols=[2, 3],
+                bold_first_col=True,
+            )
+        )
+        flowables.append(Spacer(1, 5))
+
+        cap2 = (
+            "Veri seti şeması ve SHA-256 kriptografik bütünlük doğrulaması."
+            if is_tr
+            else "Dataset schema metadata and SHA-256 cryptographic integrity checksums."
+        )
+        flowables.append(_make_table_caption(counters, cap2, styles=styles, lang=lang))
+        hdr2 = (
+            ["Veri Seti", "Kaynak Dosya", "Kolonlar / Etiket", "SHA-256 Checksum"]
+            if is_tr
+            else ["Dataset", "Source File", "Columns / Label", "SHA-256 Checksum"]
+        )
+        rows2: List[List[str]] = []
+        for ds in datasets:
+            cols = ds.get("columns") or {}
+            col_str = f"{cols.get('count', ds.get('col_count', 0))} (label={cols.get('label_col') or 'None'})"
+            src_str = str(ds.get("original_filename") or ds.get("file_path") or "—")
+            rows2.append([
+                str(ds.get("name") or ds.get("dataset_id") or "—"),
+                _truncate(src_str, 55),
+                col_str,
+                str(ds.get("sha256_checksum") or "N/A"),
+            ])
+        flowables.append(
+            _make_table(
+                hdr2,
+                rows2,
+                [86, 98, 86, CONTENT_WIDTH - 270],
+                styles=styles,
+                mono_cols=[1, 3],
+                bold_first_col=True,
+            )
+        )
         return flowables
 
-    # Section 5: Training History (supports single history dict or list of runs/histories)
+    # ------------------------------------------------------------------
+    # Section 2: Preprocessing Configuration (supports `stages` and `pipelines`)
+    # ------------------------------------------------------------------
+    if sec_key == "preprocessing_configuration":
+        stages = sec_data.get("stages") or sec_data.get("pipelines") or []
+        stages = [s for s in stages if isinstance(s, dict)]
+        if not stages:
+            return [_make_na_callout(styles, lang=lang)]
+
+        for idx, st in enumerate(stages, 1):
+            order_no = st.get("order", idx)
+            st_label = str(st.get("stage_label") or _stage_label(str(st.get("node_kind") or ""), lang))
+            st_name = str(st.get("name") or st.get("dataset_name") or st.get("output_dataset_id") or f"Stage {order_no}")
+            flowables.append(Paragraph(_esc(f"2.{order_no}  {st_label}: {st_name}"), styles["h2"]))
+
+            meta_bits = [
+                f"{'Giriş -> Çıkış' if is_tr else 'Input -> Output'}: {st.get('input_dataset_id') or 'root'} -> {st.get('output_dataset_id') or '—'}"
+            ]
+            if st.get("output_checksum"):
+                meta_bits.append(f"SHA-256: {st['output_checksum']}")
+            flowables.append(Paragraph(_esc(" · ".join(meta_bits)), styles["muted"]))
+
+            steps_list = st.get("steps") or st.get("pipeline_steps") or []
+            if isinstance(steps_list, list) and steps_list:
+                cap = (
+                    f"{st_name} sinyal ön işleme dönüşümleri."
+                    if is_tr
+                    else f"Signal preprocessing operations for {st_name}."
+                )
+                flowables.append(_make_table_caption(counters, cap, styles=styles, lang=lang))
+                flowables.append(_render_pipeline_steps_table(steps_list, styles=styles, lang=lang))
+                flowables.append(Spacer(1, 4))
+            elif isinstance(st.get("parameters"), dict) and st["parameters"]:
+                p_items = [(_humanize_key(pk), pv) for pk, pv in st["parameters"].items() if pv not in (None, "", [], {})]
+                if p_items:
+                    cap = (
+                        f"{st_name} yapılandırma parametreleri."
+                        if is_tr
+                        else f"Configuration parameters for {st_name}."
+                    )
+                    flowables.append(_make_table_caption(counters, cap, styles=styles, lang=lang))
+                    flowables.append(_make_kv_table(p_items, styles=styles, lang=lang))
+                    flowables.append(Spacer(1, 4))
+        return flowables
+
+    # ------------------------------------------------------------------
+    # Section 3: Model Architecture
+    # ------------------------------------------------------------------
+    if sec_key == "model_architecture":
+        models = [m for m in (sec_data.get("models") or []) if isinstance(m, dict)]
+        if not models and (sec_data.get("layers") or sec_data.get("architecture_layers")):
+            models = [sec_data]
+        if not models:
+            return [_make_na_callout(styles, lang=lang)]
+
+        for idx, mdl in enumerate(models, 1):
+            m_name = str(mdl.get("name") or mdl.get("model_id") or f"Model {idx}")
+            flowables.append(Paragraph(_esc(f"3.{idx}  {m_name}"), styles["h2"]))
+
+            summary_items = [
+                ("Model ID", mdl.get("model_id") or "—"),
+                ("Görev Türü" if is_tr else "Task Type", mdl.get("task_type") or "—"),
+                ("Katman Sayısı" if is_tr else "Layer Count", mdl.get("layer_count") or len(mdl.get("layers") or [])),
+                ("Toplam Parametre" if is_tr else "Total Parameters", mdl.get("total_params") or 0),
+                ("Eğitilebilir Parametre" if is_tr else "Trainable Parameters", mdl.get("trainable_params") or 0),
+                ("Eğitilemez Parametre" if is_tr else "Non-Trainable Parameters", mdl.get("non_trainable_params") or 0),
+                ("Giriş / Çıkış Şekli" if is_tr else "Input / Output Shapes", f"{_format_value(mdl.get('input_shapes'), 60)} -> {_format_value(mdl.get('output_shapes'), 60)}"),
+            ]
+            cap_s = f"{m_name} mimari özeti." if is_tr else f"Architectural summary of {m_name}."
+            flowables.append(_make_table_caption(counters, cap_s, styles=styles, lang=lang))
+            flowables.append(_make_kv_table(summary_items, styles=styles, lang=lang, headers=["Özellik", "Değer"] if is_tr else ["Property", "Value"]))
+            flowables.append(Spacer(1, 4))
+
+            layers = mdl.get("layers") or mdl.get("architecture_layers") or []
+            if isinstance(layers, list) and layers:
+                cap_l = f"{m_name} katman bazlı mimari tablosu." if is_tr else f"Layer-by-layer specification of {m_name}."
+                flowables.append(_make_table_caption(counters, cap_l, styles=styles, lang=lang))
+                flowables.append(_render_architecture_layers_table(layers, styles=styles, lang=lang))
+                flowables.append(Spacer(1, 5))
+        return flowables
+
+    # ------------------------------------------------------------------
+    # Section 4: Training Configuration
+    # ------------------------------------------------------------------
+    if sec_key == "training_configuration":
+        runs = [r for r in (sec_data.get("runs") or []) if isinstance(r, dict)]
+        if not runs:
+            return [_make_na_callout(styles, lang=lang)]
+
+        for idx, run in enumerate(runs, 1):
+            rid = str(run.get("training_run_id") or f"run_{idx}")
+            flowables.append(Paragraph(_esc(f"4.{idx}  {'Eğitim Koşusu' if is_tr else 'Training Run'}: {rid}"), styles["h2"]))
+
+            sp = run.get("split_configuration") if isinstance(run.get("split_configuration"), dict) else {}
+            sp_info = sp.get("split_info") if isinstance(sp.get("split_info"), dict) else {}
+            sp_idx = sp.get("split_indices") or sp_info.get("split_indices") or {}
+            cb_list = run.get("callbacks") if isinstance(run.get("callbacks"), list) else []
+            cb_str = (
+                "; ".join(
+                    f"{c.get('name', 'Callback')}({_format_value({k: v for k, v in c.items() if k != 'name'}, 80)})"
+                    for c in cb_list
+                    if isinstance(c, dict)
+                )
+                if cb_list
+                else ("Yok" if is_tr else "None")
+            )
+            split_parts: List[str] = []
+            if sp.get("val_split") is not None:
+                split_parts.append(f"val_split={sp['val_split']}")
+            if sp.get("test_split") is not None:
+                split_parts.append(f"test_split={sp['test_split']}")
+            for cnt_k in ("train_count", "val_count", "test_count"):
+                if sp_info.get(cnt_k) is not None:
+                    split_parts.append(f"{cnt_k.replace('_count', '')}={sp_info[cnt_k]}")
+            if isinstance(sp_idx, dict):
+                for part_k in ("train", "val", "test"):
+                    sub = sp_idx.get(part_k)
+                    if isinstance(sub, dict) and sub.get("sha256"):
+                        split_parts.append(f"{part_k}_sha256={str(sub['sha256'])[:16]}…")
+
+            kv_items = [
+                ("Dataset ID", run.get("dataset_id") or "—"),
+                ("Optimizer", run.get("optimizer") or "—"),
+                ("Öğrenme Oranı" if is_tr else "Learning Rate", run.get("learning_rate")),
+                ("Kayıp Fonksiyonu" if is_tr else "Loss Function", run.get("loss") or "—"),
+                ("Yığın Boyutu" if is_tr else "Batch Size", run.get("batch_size")),
+                ("Hedef Epok" if is_tr else "Configured Epochs", run.get("epochs")),
+                ("Rastgele Tohum" if is_tr else "Random Seed", run.get("seed")),
+                ("Karıştırma" if is_tr else "Shuffle", run.get("shuffle")),
+                ("Callbacks", cb_str),
+                ("Veri Bölme" if is_tr else "Data Split & Indices", " · ".join(split_parts) if split_parts else "—"),
+            ]
+            cap = f"Eğitim hiperparametreleri ({rid})." if is_tr else f"Training hyperparameters and split configuration ({rid})."
+            flowables.append(_make_table_caption(counters, cap, styles=styles, lang=lang))
+            flowables.append(_make_kv_table(kv_items, styles=styles, lang=lang, headers=["Hiperparametre", "Değer"] if is_tr else ["Hyperparameter", "Value"]))
+            flowables.append(Spacer(1, 5))
+        return flowables
+
+    # ------------------------------------------------------------------
+    # Section 5: Training History
+    # ------------------------------------------------------------------
     if sec_key == "training_history":
         entries: List[Dict[str, Any]] = []
         for list_key in ("runs", "histories", "training_runs"):
@@ -1874,153 +2185,386 @@ def _render_experiment_section_body(
         if not entries:
             entries = [sec_data]
 
-        # Top-level summary fields if entries came from a sub-list
-        if entries and entries[0] is not sec_data:
-            top_scalars = [
-                (_humanize_key(k), v)
-                for k, v in sec_data.items()
-                if k not in ("applicable", "runs", "histories", "training_runs") and not isinstance(v, (dict, list)) and v is not None
-            ]
-            if top_scalars:
-                flowables.append(_make_kv_table(top_scalars, styles=styles, lang=lang))
-                flowables.append(Spacer(1, 5))
-
         for idx, entry in enumerate(entries, 1):
+            rid = str(entry.get("training_run_id") or entry.get("model_name") or f"Run {idx}")
             if len(entries) > 1:
-                run_lbl = str(entry.get("model_name") or entry.get("run_id") or f"Run {idx}")
-                flowables.append(Paragraph(_esc(f"{'Eğitim Koşusu' if is_tr else 'Training Run'} {idx}: {run_lbl}"), styles["h2"]))
+                flowables.append(Paragraph(_esc(f"5.{idx}  {'Eğitim Koşusu' if is_tr else 'Training Run'}: {rid}"), styles["h2"]))
 
+            best_ep = entry.get("best_epoch")
+            best_ep_int: Optional[int] = None
+            if best_ep is not None:
+                try:
+                    best_ep_int = int(best_ep)
+                except Exception:
+                    best_ep_int = None
+
+            best_str = (
+                f"Epoch {best_ep} ({entry.get('best_metric_name')}={_format_value(entry.get('best_metric_value'), 24)})"
+                if best_ep is not None
+                else "—"
+            )
             summary_items = [
-                (_humanize_key(k), v)
-                for k, v in entry.items()
-                if k not in ("applicable", "epochs_table", "loss", "val_loss", "history")
-                and v not in (None, "", [], {})
+                ("Eğitim Koşusu ID" if is_tr else "Training Run ID", rid),
+                ("Durum" if is_tr else "Status", entry.get("status") or "—"),
+                ("Tamamlanan / Hedef Epok" if is_tr else "Completed / Configured Epochs", f"{entry.get('completed_epochs', 0)} / {_format_value(entry.get('configured_epochs'), 16)}"),
+                ("Durma Nedeni" if is_tr else "Stop Reason", entry.get("stop_reason") or "—"),
+                ("En İyi Epok" if is_tr else "Best Epoch", best_str),
+                ("Geçen Süre" if is_tr else "Elapsed Time", f"{entry['elapsed_seconds']} s" if entry.get("elapsed_seconds") is not None else "—"),
             ]
-            if summary_items:
-                flowables.append(_make_kv_table(summary_items, styles=styles, lang=lang))
-                flowables.append(Spacer(1, 5))
+            cap_s = f"Eğitim yakınsama özeti ({rid})." if is_tr else f"Training convergence summary ({rid})."
+            flowables.append(_make_table_caption(counters, cap_s, styles=styles, lang=lang))
+            flowables.append(_make_kv_table(summary_items, styles=styles, lang=lang))
+            flowables.append(Spacer(1, 6))
 
             chart = _build_training_history_chart(entry, max_width=CONTENT_WIDTH, lang=lang)
             if chart is not None:
-                flowables.append(chart)
-                flowables.append(Spacer(1, 6))
+                fig_cap = (
+                    f"Eğitim ve doğrulama kayıp eğrisi ({rid})."
+                    if is_tr
+                    else f"Training and validation loss trajectory across epochs ({rid})."
+                )
+                flowables.append(_make_figure_block(counters, fig_cap, chart, styles=styles, lang=lang))
+                flowables.append(Spacer(1, 4))
 
             ep_table = entry.get("epochs_table")
             if isinstance(ep_table, list) and ep_table:
-                best_ep = entry.get("best_epoch")
-                best_ep_int: Optional[int] = None
-                if best_ep is not None:
-                    try:
-                        best_ep_int = int(best_ep)
-                    except Exception:
-                        best_ep_int = None
-                tbl_title = (
-                    f"Epok Tablosu ({len(ep_table)} epok)"
+                cap_e = (
+                    f"Epok bazlı optimizasyon metrikleri ({len(ep_table)} epok; ★ en iyi epok)."
                     if is_tr
-                    else f"Epoch History Table ({len(ep_table)} epochs)"
+                    else f"Epoch-by-epoch optimization metrics ({len(ep_table)} epochs; ★ denotes best epoch)."
                 )
-                flowables.append(Paragraph(_esc(tbl_title), styles["h3"]))
+                flowables.append(_make_table_caption(counters, cap_e, styles=styles, lang=lang))
                 ep_tbl = _render_epochs_table(ep_table, best_ep_int, styles=styles, lang=lang)
                 if ep_tbl is not None:
                     flowables.append(ep_tbl)
                     flowables.append(Spacer(1, 5))
         return flowables or [_make_na_callout(styles, lang=lang)]
 
-    # Generic + specialized rendering for all other sections
+    # ------------------------------------------------------------------
+    # Section 6: Model Artifact
+    # ------------------------------------------------------------------
+    if sec_key == "model_artifact":
+        artifacts = [a for a in (sec_data.get("artifacts") or []) if isinstance(a, dict)]
+        if not artifacts:
+            return [_make_na_callout(styles, lang=lang)]
+
+        cap = (
+            "Model artefaktları ve kriptografik bütünlük özetleri (SHA-256)."
+            if is_tr
+            else "Serialized model artifacts and SHA-256 cryptographic integrity digests."
+        )
+        flowables.append(_make_table_caption(counters, cap, styles=styles, lang=lang))
+        hdr = (
+            ["Model / Sürüm", "Ağırlık Dosyası", "Boyut", "Ağırlık SHA-256", "Mimari SHA-256"]
+            if is_tr
+            else ["Model / Version", "Weights File", "Size", "Weights SHA-256", "Architecture SHA-256"]
+        )
+        rows: List[List[str]] = []
+        for art in artifacts:
+            rows.append([
+                f"{art.get('name') or art.get('model_id')}\n({art.get('version') or '—'})",
+                _truncate(art.get("weights_path") or "—", 48),
+                _format_size_bytes(art.get("weights_size_bytes")),
+                str(art.get("weights_sha256") or "N/A"),
+                str(art.get("architecture_sha256") or "N/A"),
+            ])
+        flowables.append(
+            _make_table(
+                hdr,
+                rows,
+                [88, 92, 42, 136, CONTENT_WIDTH - 358],
+                styles=styles,
+                right_align_cols=[2],
+                mono_cols=[1, 3, 4],
+                bold_first_col=True,
+            )
+        )
+        return flowables
+
+    # ------------------------------------------------------------------
+    # Section 7: Feature Extraction
+    # ------------------------------------------------------------------
+    if sec_key == "feature_extraction":
+        exts = [f for f in (sec_data.get("extractions") or []) if isinstance(f, dict)]
+        if not exts:
+            return [_make_na_callout(styles, lang=lang)]
+
+        cap = (
+            "Gizli öznitelik çıkarımı kayıtları ve doğrulama özetleri."
+            if is_tr
+            else "Latent feature extraction records and integrity checksums."
+        )
+        flowables.append(_make_table_caption(counters, cap, styles=styles, lang=lang))
+        hdr = (
+            ["Kaynak Model", "Katman", "Örnek × Boyut", "Dosya Boyutu", "SHA-256 Checksum"]
+            if is_tr
+            else ["Source Model", "Layer", "Samples × Dim", "File Size", "SHA-256 Checksum"]
+        )
+        rows = []
+        for fe in exts:
+            shape_str = f"{int(fe.get('sample_count') or 0):,} × {int(fe.get('feature_dim') or 0):,}"
+            rows.append([
+                str(fe.get("source_model_name") or fe.get("source_model_id") or "—"),
+                str(fe.get("layer_id") or "—"),
+                shape_str,
+                _format_size_bytes(fe.get("file_size_bytes")),
+                str(fe.get("sha256_checksum") or "N/A"),
+            ])
+        flowables.append(
+            _make_table(
+                hdr,
+                rows,
+                [92, 68, 66, 48, CONTENT_WIDTH - 274],
+                styles=styles,
+                right_align_cols=[2, 3],
+                mono_cols=[1, 4],
+                bold_first_col=True,
+            )
+        )
+        return flowables
+
+    # ------------------------------------------------------------------
+    # Section 8: Dimensionality Reduction
+    # ------------------------------------------------------------------
+    if sec_key == "dimensionality_reduction":
+        reds = [r for r in (sec_data.get("reductions") or []) if isinstance(r, dict)]
+        if not reds:
+            return [_make_na_callout(styles, lang=lang)]
+
+        cap = (
+            "Boyut indirgeme, özellik ölçekleme ve açıklanan varyans oranları."
+            if is_tr
+            else "Dimensionality reduction, feature scaling, and explained variance ratios."
+        )
+        flowables.append(_make_table_caption(counters, cap, styles=styles, lang=lang))
+        hdr = (
+            ["Yöntem", "Ölçekleyici", "Giriş -> Bileşen", "2D Varyans", "3D Varyans"]
+            if is_tr
+            else ["Method", "Scaler", "Input -> Comp.", "Explained Var. (2D)", "Explained Var. (3D)"]
+        )
+        rows = []
+        for dr in reds:
+            sc = dr.get("scaler") or {}
+            sc_txt = str(sc.get("type") or "StandardScaler") if sc.get("applied") else ("Yok" if is_tr else "None")
+            ev2 = dr.get("explained_variance_2d")
+            ev2_txt = (
+                ", ".join(f"{float(x) * 100:.2f}%" for x in ev2) + f" (Σ={float(dr.get('cumulative_variance_2d') or 0) * 100:.2f}%)"
+                if isinstance(ev2, list) and ev2
+                else "—"
+            )
+            ev3 = dr.get("explained_variance_3d")
+            ev3_txt = (
+                ", ".join(f"{float(x) * 100:.2f}%" for x in ev3) + f" (Σ={float(dr.get('cumulative_variance_3d') or 0) * 100:.2f}%)"
+                if isinstance(ev3, list) and ev3
+                else "—"
+            )
+            meth = str(dr.get("method") or "pca").upper()
+            if dr.get("metric"):
+                meth = f"{meth} ({dr['metric']})"
+            rows.append([
+                meth,
+                sc_txt,
+                f"{_format_value(dr.get('input_dim'), 10)} -> 2D({dr.get('n_components_2d')}) / 3D({dr.get('n_components_3d')})",
+                ev2_txt,
+                ev3_txt,
+            ])
+        flowables.append(
+            _make_table(
+                hdr,
+                rows,
+                [66, 72, 90, 128, CONTENT_WIDTH - 356],
+                styles=styles,
+                bold_first_col=True,
+            )
+        )
+        return flowables
+
+    # ------------------------------------------------------------------
+    # Section 9: Clustering Configuration
+    # ------------------------------------------------------------------
+    if sec_key == "clustering_configuration":
+        clusts = [c for c in (sec_data.get("clusterings") or []) if isinstance(c, dict)]
+        if not clusts:
+            return [_make_na_callout(styles, lang=lang)]
+
+        for idx, cl in enumerate(clusts, 1):
+            cname = str(cl.get("name") or cl.get("clustering_id") or f"Clustering {idx}")
+            flowables.append(Paragraph(_esc(f"9.{idx}  {cname}"), styles["h2"]))
+
+            inp = cl.get("input_data_ref") or {}
+            nr = cl.get("noise_records") or {}
+            noise_preview = nr.get("noise_sample_ids_preview") or []
+            noise_txt = f"{int(nr.get('noise_count') or 0):,} ({float(nr.get('noise_ratio') or 0) * 100:.2f}%)"
+            if noise_preview:
+                noise_txt += f" — {_truncate(', '.join(str(x) for x in noise_preview[:10]), 80)}"
+
+            kv_items = [
+                ("Algoritma" if is_tr else "Algorithm", str(cl.get("algorithm") or "—").upper()),
+                ("Çalıştırma Türü" if is_tr else "Run Kind / Depth", f"{cl.get('run_kind', 'standard')} (depth={cl.get('hierarchy_depth', 0)})"),
+                ("Giriş Verisi" if is_tr else "Input Data Reference", f"{inp.get('source_type')}:{inp.get('source_id')} (N={int(inp.get('num_samples') or 0):,}, D={_format_value(inp.get('input_dim'), 12)})"),
+                ("Küme Sayısı" if is_tr else "Number of Clusters", cl.get("n_clusters")),
+                ("Gürültü Kayıtları" if is_tr else "Noise Records", noise_txt),
+                ("Hiperparametreler" if is_tr else "Hyperparameters", cl.get("parameters")),
+            ]
+            cap_c = f"Kümeleme yapılandırması ({cname})." if is_tr else f"Clustering configuration and noise summary ({cname})."
+            flowables.append(_make_table_caption(counters, cap_c, styles=styles, lang=lang))
+            flowables.append(_make_kv_table(kv_items, styles=styles, lang=lang))
+            flowables.append(Spacer(1, 4))
+
+            dist = cl.get("cluster_labels") or []
+            if isinstance(dist, list) and dist:
+                cap_d = f"Küme atama dağılımı ({cname})." if is_tr else f"Cluster assignment distribution ({cname})."
+                flowables.append(_make_table_caption(counters, cap_d, styles=styles, lang=lang))
+                d_hdr = ["Küme", "Örnek Sayısı", "Oran (%)"] if is_tr else ["Cluster", "Samples", "Proportion (%)"]
+                d_rows = [
+                    [str(item.get("label") or item.get("cluster_id")), f"{int(item.get('count') or 0):,}", f"{float(item.get('ratio') or 0) * 100:.2f}%"]
+                    for item in dist
+                    if isinstance(item, dict)
+                ]
+                flowables.append(
+                    _make_table(
+                        d_hdr,
+                        d_rows,
+                        [CONTENT_WIDTH * 0.48, CONTENT_WIDTH * 0.26, CONTENT_WIDTH * 0.26],
+                        styles=styles,
+                        right_align_cols=[1, 2],
+                        bold_first_col=True,
+                    )
+                )
+                flowables.append(Spacer(1, 5))
+        return flowables
+
+    # ------------------------------------------------------------------
+    # Section 10: Evaluation
+    # ------------------------------------------------------------------
+    if sec_key == "evaluation":
+        tr_evals = [e for e in (sec_data.get("training_evaluations") or []) if isinstance(e, dict)]
+        cl_evals = [e for e in (sec_data.get("clustering_evaluations") or []) if isinstance(e, dict)]
+        if not tr_evals and not cl_evals:
+            return [_make_na_callout(styles, lang=lang)]
+
+        hdr = ["Metrik", "Değer", "Hesaplama Yöntemi"] if is_tr else ["Metric", "Value", "Calculation Method"]
+        for te in tr_evals:
+            metrics = te.get("metrics") or {}
+            methods = te.get("metric_methods") or {}
+            if not metrics:
+                continue
+            cap = (
+                f"Model değerlendirme metrikleri ({te.get('training_run_id')} · {te.get('evaluated_on')})."
+                if is_tr
+                else f"Model evaluation metrics ({te.get('training_run_id')} · {te.get('evaluated_on')})."
+            )
+            flowables.append(_make_table_caption(counters, cap, styles=styles, lang=lang))
+            rows = [[str(k), _format_value(v, 24), str(methods.get(k) or k)] for k, v in metrics.items()]
+            flowables.append(
+                _make_table(
+                    hdr,
+                    rows,
+                    [118, 66, CONTENT_WIDTH - 184],
+                    styles=styles,
+                    right_align_cols=[1],
+                    mono_cols=[0],
+                )
+            )
+            flowables.append(Spacer(1, 5))
+
+        for ce in cl_evals:
+            metrics = ce.get("metrics") or {}
+            methods = ce.get("metric_methods") or {}
+            if not metrics:
+                continue
+            dref = ce.get("evaluation_dataset_ref") or {}
+            cap = (
+                f"Kümeleme geçerlilik metrikleri ({str(ce.get('algorithm') or '').upper()}, N={int(dref.get('num_samples') or 0):,})."
+                if is_tr
+                else f"Clustering validity indices ({str(ce.get('algorithm') or '').upper()}, N={int(dref.get('num_samples') or 0):,})."
+            )
+            flowables.append(_make_table_caption(counters, cap, styles=styles, lang=lang))
+            rows = [[str(k), _format_value(v, 24), str(methods.get(k) or k)] for k, v in metrics.items()]
+            flowables.append(
+                _make_table(
+                    hdr,
+                    rows,
+                    [126, 64, CONTENT_WIDTH - 190],
+                    styles=styles,
+                    right_align_cols=[1],
+                    mono_cols=[0],
+                )
+            )
+            flowables.append(Spacer(1, 5))
+        return flowables or [_make_na_callout(styles, lang=lang)]
+
+    # ------------------------------------------------------------------
+    # Section 11: Execution Environment
+    # ------------------------------------------------------------------
+    if sec_key == "execution_environment":
+        env = sec_data.get("effective_environment") if isinstance(sec_data.get("effective_environment"), dict) else {}
+        py = env.get("python") or {}
+        os_i = env.get("os") or {}
+        hw = env.get("hardware") or {}
+        gpu = env.get("gpu_cuda") or {}
+        libs = env.get("libraries") or {}
+
+        gpu_str = (
+            f"{gpu.get('gpu_count', 1)} GPU (CUDA={gpu.get('cuda_version')}, cuDNN={gpu.get('cudnn_version')})"
+            if gpu.get("gpu_available")
+            else ("CPU Only (GPU yok)" if is_tr else "CPU Only (No GPU)")
+        )
+        sys_items = [
+            ("Kayıt Kaynağı" if is_tr else "Snapshot Source", sec_data.get("source") or "live_runtime"),
+            ("Python", f"{py.get('version') or '—'} ({py.get('implementation') or 'CPython'})"),
+            ("İşletim Sistemi" if is_tr else "Operating System", os_i.get("platform") or f"{os_i.get('system', '—')} {os_i.get('release', '')}"),
+            ("CPU / RAM", f"{hw.get('cpu_model') or 'N/A'} ({hw.get('cpu_count')} cores) · {hw.get('ram_total_gb')} GB RAM"),
+            ("GPU / CUDA", gpu_str),
+        ]
+        cap_sys = (
+            "Sistem ve donanım çalışma ortamı özellikleri."
+            if is_tr
+            else "Computational hardware and runtime environment specifications."
+        )
+        flowables.append(_make_table_caption(counters, cap_sys, styles=styles, lang=lang))
+        flowables.append(_make_kv_table(sys_items, styles=styles, lang=lang, headers=["Bileşen", "Özellik"] if is_tr else ["Component", "Specification"]))
+        flowables.append(Spacer(1, 5))
+
+        lib_pairs = [(str(k), str(v or "not installed")) for k, v in libs.items()]
+        if lib_pairs:
+            cap_lib = (
+                "Yazılım kütüphane sürümleri."
+                if is_tr
+                else "Software library versions recorded for reproducibility."
+            )
+            flowables.append(_make_table_caption(counters, cap_lib, styles=styles, lang=lang))
+            # Pack into compact 4-column (2 library/version pairs per row) academic table
+            half = (len(lib_pairs) + 1) // 2
+            left_col = lib_pairs[:half]
+            right_col = lib_pairs[half:]
+            paired_rows: List[List[str]] = []
+            for i in range(half):
+                lk, lv = left_col[i]
+                rk, rv = right_col[i] if i < len(right_col) else ("", "")
+                paired_rows.append([lk, lv, rk, rv])
+            lib_hdr = (
+                ["Kütüphane", "Sürüm", "Kütüphane", "Sürüm"]
+                if is_tr
+                else ["Library", "Version", "Library", "Version"]
+            )
+            flowables.append(
+                _make_table(
+                    lib_hdr,
+                    paired_rows,
+                    [CONTENT_WIDTH * 0.28, CONTENT_WIDTH * 0.22, CONTENT_WIDTH * 0.28, CONTENT_WIDTH * 0.22],
+                    styles=styles,
+                    mono_cols=[0, 1, 2, 3],
+                )
+            )
+        return flowables
+
+    # Fallback for any unrecognized section
     data = {k: v for k, v in sec_data.items() if k not in ("applicable", "section", "title") and v not in (None, "", [], {})}
     if not data:
         return [_make_na_callout(styles, lang=lang)]
-
-    scalar_items: List[Tuple[str, Any]] = []
-    nested_items: List[Tuple[str, Any]] = []
-
-    for k, v in data.items():
-        if isinstance(v, (dict, list)):
-            nested_items.append((k, v))
-        else:
-            scalar_items.append((_humanize_key(k), v))
-
-    if scalar_items:
-        flowables.append(_make_kv_table(scalar_items, styles=styles, lang=lang))
-        flowables.append(Spacer(1, 5))
-
-    for k, v in nested_items:
-        if k in ("connections",):
-            continue
-
-        # Specialized: architecture_layers / layers
-        if k in ("architecture_layers", "layers") and isinstance(v, list) and v and isinstance(v[0], dict):
-            flowables.append(Paragraph(_esc("Katman Mimarisi" if is_tr else "Layer-by-Layer Architecture"), styles["h3"]))
-            flowables.append(_render_architecture_layers_table(v, styles=styles, lang=lang))
-            flowables.append(Spacer(1, 5))
-            continue
-
-        # Specialized: pipeline_steps / steps (preprocessing)
-        if sec_key == "preprocessing_configuration" and k in ("pipeline_steps", "steps", "operations") and isinstance(v, list) and v:
-            flowables.append(Paragraph(_esc("Ön İşleme Adımları" if is_tr else "Preprocessing Steps"), styles["h3"]))
-            flowables.append(_render_pipeline_steps_table(v, styles=styles, lang=lang))
-            flowables.append(Spacer(1, 5))
-            continue
-
-        # Specialized: dataset lineage chain
-        if k in ("ancestor_datasets", "datasets", "chain", "lineage") and isinstance(v, list) and v and isinstance(v[0], dict) and (
-            "dataset_id" in v[0] or "row_count" in v[0]
-        ):
-            flowables.append(Paragraph(_esc(_humanize_key(k)), styles["h3"]))
-            flowables.append(_render_dataset_lineage_table(v, styles=styles, lang=lang))
-            flowables.append(Spacer(1, 5))
-            continue
-
-        # Specialized: models list inside model_architecture
-        if sec_key == "model_architecture" and k == "models" and isinstance(v, list):
-            for idx, m_entry in enumerate(v, 1):
-                if not isinstance(m_entry, dict):
-                    continue
-                m_title = str(m_entry.get("name") or m_entry.get("model_id") or f"Model {idx}")
-                flowables.append(Paragraph(_esc(f"Model {idx}: {m_title}"), styles["h2"]))
-                flowables.extend(_render_experiment_section_body("model_architecture", m_entry, styles=styles, lang=lang))
-            continue
-
-        # Specialized: preprocessing pipelines list (multiple datasets)
-        if sec_key == "preprocessing_configuration" and k == "pipelines" and isinstance(v, list):
-            for idx, p_entry in enumerate(v, 1):
-                if not isinstance(p_entry, dict):
-                    continue
-                p_title = str(p_entry.get("dataset_name") or p_entry.get("name") or f"Pipeline {idx}")
-                flowables.append(Paragraph(_esc(p_title), styles["h3"]))
-                p_steps = p_entry.get("pipeline_steps") or p_entry.get("steps") or []
-                if isinstance(p_steps, list) and p_steps:
-                    flowables.append(_render_pipeline_steps_table(p_steps, styles=styles, lang=lang))
-                    flowables.append(Spacer(1, 4))
-                else:
-                    p_kv = [(_humanize_key(pk), pv) for pk, pv in p_entry.items() if pv not in (None, "", [], {})]
-                    if p_kv:
-                        flowables.append(_make_kv_table(p_kv, styles=styles, lang=lang))
-                        flowables.append(Spacer(1, 4))
-            continue
-
-        # Generic dict
-        if isinstance(v, dict):
-            sub_items = [(_humanize_key(sk), sv) for sk, sv in v.items() if sv not in (None, "", [], {})]
-            if sub_items:
-                flowables.append(Paragraph(_esc(_humanize_key(k)), styles["h3"]))
-                flowables.append(_make_kv_table(sub_items, styles=styles, lang=lang))
-                flowables.append(Spacer(1, 4))
-            continue
-
-        # Generic list
-        if isinstance(v, list):
-            if v and all(isinstance(x, dict) for x in v):
-                flowables.append(Paragraph(_esc(_humanize_key(k)), styles["h3"]))
-                tbl = _render_generic_dict_list_table(v, styles=styles)
-                if tbl is not None:
-                    flowables.append(tbl)
-                    flowables.append(Spacer(1, 4))
-            else:
-                flowables.append(Paragraph(_esc(_humanize_key(k)), styles["h3"]))
-                flowables.append(Paragraph(_esc(_format_value(v, max_len=500)), styles["body"]))
-
-    return flowables or [_make_na_callout(styles, lang=lang)]
+    kv_items = [(_humanize_key(k), v) for k, v in data.items()]
+    return [_make_kv_table(kv_items, styles=styles, lang=lang)]
 
 
 def _build_kpi_strip(
@@ -2029,16 +2573,15 @@ def _build_kpi_strip(
     styles: Dict[str, ParagraphStyle],
     lang: str = "en",
 ) -> Table:
+    """Clean booktabs-style 4-column summary strip (no loud SaaS boxes)."""
     is_tr = _normalize_lang(lang) == "tr"
     sections = record.get("sections") if isinstance(record.get("sections"), dict) else {}
     target_node = lineage.get("target_node") if isinstance(lineage.get("target_node"), dict) else {}
     steps = lineage.get("steps") if isinstance(lineage.get("steps"), list) else []
 
-    # Extract concise KPI values safely
     stage_val = _stage_label(str(target_node.get("node_kind") or record.get("entity_type") or ""), lang)
     steps_val = str(len(steps))
 
-    # Model params
     m_sec = sections.get("model_architecture") if isinstance(sections.get("model_architecture"), dict) else {}
     total_params = m_sec.get("total_params")
     if total_params is None and isinstance(m_sec.get("models"), list) and m_sec["models"]:
@@ -2047,21 +2590,25 @@ def _build_kpi_strip(
             total_params = first_m.get("total_params")
     params_val = f"{int(total_params):,}" if isinstance(total_params, (int, float)) else "N/A"
 
-    # Best loss or silhouette
     eval_sec = sections.get("evaluation") if isinstance(sections.get("evaluation"), dict) else {}
     hist_sec = sections.get("training_history") if isinstance(sections.get("training_history"), dict) else {}
-    sil = eval_sec.get("silhouette_score")
-    if sil is None and isinstance(eval_sec.get("clustering_metrics"), dict):
-        sil = eval_sec["clustering_metrics"].get("silhouette_score")
+    sil = None
+    cl_evals = eval_sec.get("clustering_evaluations")
+    if isinstance(cl_evals, list) and cl_evals and isinstance(cl_evals[-1], dict):
+        sil = (cl_evals[-1].get("metrics") or {}).get("silhouette_score")
     if sil is None and isinstance(target_node.get("metrics"), dict):
         sil = target_node["metrics"].get("silhouette_score")
 
-    best_loss = hist_sec.get("best_val_loss") if hist_sec.get("best_val_loss") is not None else hist_sec.get("best_loss")
+    best_loss = None
+    th_runs = hist_sec.get("runs")
+    if isinstance(th_runs, list) and th_runs and isinstance(th_runs[-1], dict):
+        best_loss = th_runs[-1].get("best_metric_value")
+
     if isinstance(sil, (int, float)) and math.isfinite(sil):
         perf_lbl = "SILHOUETTE"
         perf_val = f"{sil:.4f}"
     elif isinstance(best_loss, (int, float)) and math.isfinite(best_loss):
-        perf_lbl = "EN İYİ KAYIP" if is_tr else "BEST LOSS"
+        perf_lbl = "EN İYİ METRİK" if is_tr else "BEST METRIC"
         perf_val = _format_value(best_loss, 16)
     else:
         perf_lbl = "BOYUT" if is_tr else "SHAPE"
@@ -2086,15 +2633,15 @@ def _build_kpi_strip(
     tbl.setStyle(
         TableStyle(
             [
-                ("BACKGROUND", (0, 0), (-1, -1), COLOR_ACCENT_SOFT),
-                ("BOX", (0, 0), (-1, -1), 0.6, COLOR_SLATE_300),
-                ("INNERGRID", (0, 0), (-1, -1), 0.6, COLOR_SLATE_300),
-                ("LINEABOVE", (0, 0), (-1, 0), 2.0, COLOR_ACCENT),
-                ("TOPPADDING", (0, 0), (-1, -1), 6),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("BACKGROUND", (0, 0), (-1, -1), COLOR_WHITE),
+                ("LINEABOVE", (0, 0), (-1, 0), 1.0, COLOR_INK),
+                ("LINEBELOW", (0, -1), (-1, -1), 1.0, COLOR_INK),
+                ("LINEBEFORE", (1, 0), (-1, -1), 0.4, COLOR_RULE_LIGHT),
+                ("TOPPADDING", (0, 0), (-1, -1), 5.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5.5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ]
         )
     )
@@ -2124,7 +2671,7 @@ def render_experiment_record_pdf(
         or lineage.get("entity_id")
         or "Experiment"
     )
-    doc_title = "Deney Kaydı (Experiment Record)" if is_tr else "Experiment Record"
+    doc_title = "ML Deney Kaydı (Experiment Record)" if is_tr else "ML Experiment Record"
 
     if not REPORTLAB_AVAILABLE:
         md_text = str(record.get("markdown") or json.dumps(record, indent=2, ensure_ascii=False))
@@ -2133,13 +2680,15 @@ def render_experiment_record_pdf(
     _register_unicode_fonts()
     styles = _build_styles()
     ts_utc = _utc_now_str()
+    counters: Dict[str, int] = {"table": 0, "figure": 0}
 
     sections = record.get("sections") if isinstance(record.get("sections"), dict) else {}
     subgraph = lineage.get("subgraph") if isinstance(lineage.get("subgraph"), dict) else {}
 
     entity_type = str(record.get("entity_type") or lineage.get("entity_type") or target_node.get("entity_type") or "entity")
     entity_id = str(record.get("entity_id") or lineage.get("entity_id") or target_node.get("entity_id") or "—")
-    project_id = str(record.get("project_id") or lineage.get("project_id") or "—")
+    project_name = str(record.get("project_name") or record.get("project_id") or lineage.get("project_id") or "—")
+    abstract_txt = str(record.get("abstract") or lineage.get("methods_narrative") or "").strip()
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -2155,42 +2704,58 @@ def render_experiment_record_pdf(
 
     story: List[Any] = []
 
-    # 1. Academic Cover / Header Block + KPI Strip
-    story.append(Paragraph(_esc(doc_title), styles["doc_title"]))
-    story.append(Paragraph(_esc(entity_label), styles["doc_subtitle"]))
-
+    # 1. Centered Academic Manuscript Title Block + Abstract + Summary Strip
+    kicker = (
+        "SIGNALML TEKRARLANABİLİR ML DENEY KAYDI (11 BÖLÜM)"
+        if is_tr
+        else "SIGNALML REPRODUCIBLE ML EXPERIMENT RECORD (11-SECTION)"
+    )
     header_meta = [
-        ("Proje ID" if is_tr else "Project ID", project_id),
-        ("Hedef Varlık" if is_tr else "Target Entity", f"{entity_type} ({entity_id})"),
-        ("Oluşturulma (UTC)" if is_tr else "Generated (UTC)", str(record.get("generated_at") or ts_utc)),
+        ("Proje" if is_tr else "Project", project_name),
+        ("Hedef Varlık" if is_tr else "Target Entity", f"{entity_type} ({entity_id[:16]})"),
+        ("Şema" if is_tr else "Schema", f"v{record.get('schema_version', '1.0')}"),
+        ("UTC", str(record.get("generated_at_utc") or ts_utc)),
     ]
-    story.append(_make_kv_table(header_meta, styles=styles, lang=norm_lang))
-    story.append(Spacer(1, 6))
+    story.extend(
+        _build_manuscript_header(
+            kicker=kicker,
+            title=doc_title,
+            subtitle=entity_label,
+            meta_pairs=header_meta,
+            abstract_text=abstract_txt,
+            styles=styles,
+            lang=norm_lang,
+        )
+    )
     story.append(_build_kpi_strip(record, lineage, styles=styles, lang=norm_lang))
     story.append(Spacer(1, 8))
 
-    # 2. Vector Lineage DAG Diagram
-    dag_heading = "Köken Akış Diyagramı (Lineage DAG)" if is_tr else "Provenance Lineage Graph (DAG)"
+    # 2. Vector Lineage DAG Figure
+    dag_heading = "Köken Akış Diyagramı (Provenance DAG)" if is_tr else "Provenance Lineage Graph (DAG)"
     story.extend(_make_section_header(dag_heading, styles))
     dag_drawing = _build_lineage_dag_drawing(subgraph, max_width=CONTENT_WIDTH, lang=norm_lang)
     if dag_drawing is not None:
-        story.append(dag_drawing)
+        fig_cap = (
+            f"'{entity_label}' deneyine ait uçtan uca hesaplamalı köken grafiği."
+            if is_tr
+            else f"End-to-end computational provenance DAG for experiment '{entity_label}'."
+        )
+        story.append(_make_figure_block(counters, fig_cap, dag_drawing, styles=styles, lang=norm_lang))
     else:
         story.append(_make_na_callout(styles, lang=norm_lang))
-    story.append(Spacer(1, 8))
+    story.append(Spacer(1, 6))
 
-    # 3. All 11 Numbered Sections in Exact Order
+    # 3. All 11 Numbered Academic Sections in Exact Order
+    # Note: Do NOT wrap multi-row tables in KeepTogether; rely on keepWithNext=True on headings/captions + repeatRows=1.
     for sec_key, title_en, title_tr in _EXPERIMENT_SECTIONS:
         sec_title = title_tr if is_tr else title_en
         sec_data = sections.get(sec_key)
         header_flowables = _make_section_header(sec_title, styles)
-        body_flowables = _render_experiment_section_body(sec_key, sec_data, styles=styles, lang=norm_lang)
-        if body_flowables:
-            # Keep section heading attached to its first block
-            story.append(KeepTogether(header_flowables + [body_flowables[0]]))
-            story.extend(body_flowables[1:])
-        else:
-            story.extend(header_flowables)
+        body_flowables = _render_experiment_section_body(
+            sec_key, sec_data, styles=styles, counters=counters, lang=norm_lang
+        )
+        story.extend(header_flowables)
+        story.extend(body_flowables)
         story.append(Spacer(1, 6))
 
     canvas_cls = _make_canvas_class(doc_title, entity_label, ts_utc, norm_lang)

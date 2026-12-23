@@ -489,6 +489,317 @@
         font-weight: 600;
         color: var(--text-primary);
     }
+
+    /* =====================================================================
+     * Academic Manuscript / LaTeX booktabs Styling (100% offline fonts)
+     * ===================================================================== */
+    .rf-paper-sheet {
+        --rf-serif: Georgia, "Times New Roman", "Liberation Serif", "DejaVu Serif", serif;
+        --rf-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        --rf-paper-bg: var(--surface-1);
+        --rf-paper-tint: var(--surface-2);
+        --rf-paper-ink: var(--text-primary);
+        --rf-paper-body: var(--text-secondary);
+        --rf-paper-muted: var(--text-muted);
+        --rf-paper-rule: var(--border-strong);
+        --rf-paper-rule-light: var(--border-subtle);
+        --rf-paper-accent: var(--accent-text, var(--accent));
+        max-width: 960px;
+        margin: 0 auto;
+        padding: 36px 44px;
+        background: var(--rf-paper-bg);
+        border: 1px solid var(--rf-paper-rule-light);
+        border-radius: var(--radius-md, 6px);
+        color: var(--rf-paper-ink);
+        font-family: var(--rf-serif);
+        line-height: 1.65;
+    }
+    .rf-paper-sheet.is-print-paper {
+        --rf-paper-bg: #ffffff;
+        --rf-paper-tint: #f6f7f9;
+        --rf-paper-ink: #111827;
+        --rf-paper-body: #262626;
+        --rf-paper-muted: #52525b;
+        --rf-paper-rule: #111827;
+        --rf-paper-rule-light: #e5e7eb;
+        --rf-paper-accent: #1e3a5f;
+        border-color: #d1d5db;
+        box-shadow: 0 6px 24px rgba(0, 0, 0, 0.16);
+    }
+    @media (max-width: 768px) {
+        .rf-paper-sheet {
+            padding: 20px 18px;
+        }
+    }
+    .rf-paper-header {
+        text-align: center;
+        margin-bottom: 20px;
+    }
+    .rf-paper-kicker {
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: var(--rf-paper-accent);
+        margin-bottom: 6px;
+    }
+    .rf-paper-title {
+        font-family: var(--rf-serif);
+        font-size: 22px;
+        font-weight: 700;
+        line-height: 1.25;
+        color: var(--rf-paper-ink);
+        margin: 0 0 6px 0;
+    }
+    .rf-paper-subtitle {
+        font-family: var(--rf-serif);
+        font-size: 14px;
+        color: var(--rf-paper-body);
+        margin: 0 0 12px 0;
+    }
+    .rf-paper-double-rule {
+        border-top: 2px solid var(--rf-paper-ink);
+        border-bottom: 1px solid var(--rf-paper-ink);
+        height: 4px;
+        margin: 0 0 12px 0;
+    }
+    .rf-paper-meta-bar {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px 18px;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 11.5px;
+        color: var(--rf-paper-muted);
+    }
+    .rf-paper-meta-bar strong {
+        color: var(--rf-paper-ink);
+        font-weight: 600;
+    }
+    .rf-paper-meta-bar code {
+        font-family: var(--rf-mono);
+        font-size: 11px;
+        color: var(--rf-paper-ink);
+    }
+    .rf-paper-abstract {
+        background: var(--rf-paper-tint);
+        border-top: 1px solid var(--rf-paper-ink);
+        border-bottom: 1px solid var(--rf-paper-ink);
+        padding: 14px 18px;
+        margin: 18px 0 22px 0;
+        font-size: 13.5px;
+        line-height: 1.7;
+        text-align: justify;
+        color: var(--rf-paper-body);
+    }
+    .rf-paper-abstract-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 6px;
+    }
+    .rf-paper-abstract-label {
+        font-family: var(--rf-serif);
+        font-weight: 700;
+        font-size: 13.5px;
+        color: var(--rf-paper-ink);
+    }
+    .rf-paper-toc {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 10px 12px;
+        margin: 0 0 24px 0;
+        background: var(--rf-paper-tint);
+        border: 1px solid var(--rf-paper-rule-light);
+        border-radius: 4px;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .rf-paper-toc-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 8px;
+        border-radius: 3px;
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--rf-paper-ink);
+        text-decoration: none;
+        border: 1px solid var(--rf-paper-rule-light);
+        background: var(--rf-paper-bg);
+        cursor: pointer;
+        transition: border-color 0.15s ease, color 0.15s ease;
+    }
+    .rf-paper-toc-link:hover {
+        border-color: var(--rf-paper-accent);
+        color: var(--rf-paper-accent);
+    }
+    .rf-paper-toc-link.is-na {
+        opacity: 0.5;
+        font-style: italic;
+    }
+    .rf-paper-section {
+        margin-bottom: 26px;
+    }
+    .rf-paper-section:last-child {
+        margin-bottom: 0;
+    }
+    .rf-paper-h2 {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        font-family: var(--rf-serif);
+        font-size: 16px;
+        font-weight: 700;
+        color: var(--rf-paper-ink);
+        padding-bottom: 5px;
+        margin: 0 0 12px 0;
+        border-bottom: 1.5px solid var(--rf-paper-ink);
+    }
+    .rf-paper-h3 {
+        font-family: var(--rf-serif);
+        font-size: 13.5px;
+        font-weight: 700;
+        color: var(--rf-paper-ink);
+        margin: 14px 0 6px 0;
+    }
+    .rf-paper-prose {
+        font-family: var(--rf-serif);
+        font-size: 13.5px;
+        line-height: 1.68;
+        color: var(--rf-paper-body);
+        text-align: justify;
+        margin: 0 0 10px 0;
+    }
+    .rf-paper-meta-sub {
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 11.5px;
+        color: var(--rf-paper-muted);
+        margin: 0 0 10px 0;
+    }
+    .rf-table-caption {
+        font-family: var(--rf-serif);
+        font-size: 12.5px;
+        color: var(--rf-paper-body);
+        margin: 12px 0 6px 0;
+        line-height: 1.45;
+    }
+    .rf-table-caption strong {
+        color: var(--rf-paper-ink);
+        font-weight: 700;
+    }
+    .rf-booktabs-wrap {
+        width: 100%;
+        overflow-x: auto;
+        margin-bottom: 14px;
+    }
+    .rf-booktabs-table {
+        width: 100%;
+        border-collapse: collapse;
+        border-top: 2px solid var(--rf-paper-ink);
+        border-bottom: 2px solid var(--rf-paper-ink);
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 12px;
+        color: var(--rf-paper-body);
+    }
+    .rf-booktabs-table thead th {
+        background: var(--rf-paper-tint);
+        color: var(--rf-paper-ink);
+        font-weight: 600;
+        text-align: left;
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--rf-paper-ink);
+        white-space: nowrap;
+    }
+    .rf-booktabs-table tbody td {
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--rf-paper-rule-light);
+        vertical-align: top;
+        word-break: break-word;
+    }
+    .rf-booktabs-table tbody tr:last-child td {
+        border-bottom: none;
+    }
+    .rf-booktabs-table .rf-num {
+        text-align: right;
+        font-family: var(--rf-mono);
+        font-variant-numeric: tabular-nums;
+        font-size: 11.5px;
+        white-space: nowrap;
+    }
+    .rf-booktabs-table .rf-mono {
+        font-family: var(--rf-mono);
+        font-size: 11.2px;
+    }
+    .rf-booktabs-table .rf-key {
+        font-weight: 600;
+        color: var(--rf-paper-ink);
+        width: 30%;
+        white-space: nowrap;
+    }
+    .rf-na-note {
+        padding: 8px 12px;
+        background: var(--rf-paper-tint);
+        border-left: 2.5px solid var(--rf-paper-muted);
+        font-family: var(--rf-serif);
+        font-style: italic;
+        font-size: 12.5px;
+        color: var(--rf-paper-muted);
+    }
+    .rf-figure-box {
+        margin: 14px 0 16px 0;
+        padding: 12px 14px 10px 14px;
+        border: 1px solid var(--rf-paper-rule-light);
+        border-radius: 3px;
+        background: var(--rf-paper-bg);
+        text-align: center;
+    }
+    .rf-figure-box svg {
+        max-width: 100%;
+        height: auto;
+        display: block;
+        margin: 0 auto;
+    }
+    .rf-figure-caption {
+        font-family: var(--rf-serif);
+        font-size: 12px;
+        color: var(--rf-paper-body);
+        margin-top: 8px;
+        text-align: center;
+    }
+    .rf-figure-caption strong {
+        color: var(--rf-paper-ink);
+    }
+    .rf-digest-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 1px 6px;
+        border-radius: 3px;
+        background: var(--rf-paper-tint);
+        border: 1px solid var(--rf-paper-rule-light);
+        font-family: var(--rf-mono);
+        font-size: 10.5px;
+        color: var(--rf-paper-ink);
+        cursor: pointer;
+        word-break: break-all;
+    }
+    .rf-digest-chip:hover {
+        border-color: var(--rf-paper-accent);
+    }
+    .rf-paper-footer {
+        margin-top: 24px;
+        padding-top: 12px;
+        border-top: 1px solid var(--rf-paper-rule-light);
+        font-family: var(--rf-serif);
+        font-size: 11.5px;
+        color: var(--rf-paper-muted);
+        text-align: justify;
+    }
 </style>
 {% endblock %}
 
@@ -637,6 +948,14 @@
                         <button type="button" id="rf-methods-lang-en" class="btn btn-primary btn-xs" data-rf-lang="en" aria-pressed="true">EN</button>
                         <button type="button" id="rf-methods-lang-tr" class="btn btn-ghost btn-xs" data-rf-lang="tr" aria-pressed="false">TR</button>
                     </div>
+                    <div class="rf-mode-toggle" role="group" aria-label="Academic methods view mode">
+                        <button type="button" id="rf-methods-view-paper" class="btn btn-primary btn-xs" aria-pressed="true">Academic Paper</button>
+                        <button type="button" id="rf-methods-view-markdown" class="btn btn-ghost btn-xs" aria-pressed="false">Raw Markdown</button>
+                    </div>
+                    <button type="button" id="rf-methods-paper-theme-btn" class="btn btn-secondary btn-xs" data-rf-paper-toggle aria-pressed="false" title="Toggle white print-paper manuscript sheet">
+                        {{ icon('file-text', 'icon-xs') }}
+                        <span>Paper Mode</span>
+                    </button>
                     <button type="button" id="rf-copy-md-btn" class="btn btn-secondary btn-sm" disabled>
                         {{ icon('copy', 'icon-sm') }}
                         <span>Copy Markdown</span>
@@ -655,7 +974,10 @@
                     </button>
                 </div>
             </div>
-            <pre id="rf-methods-preview" class="rf-methods-pre">Select a target entity to generate its Academic Methods report.</pre>
+            <div id="rf-methods-paper-view">
+                <div class="text-sm text-muted">Select a target entity to generate its Academic Methods report.</div>
+            </div>
+            <pre id="rf-methods-preview" class="rf-methods-pre" style="display: none;">Select a target entity to generate its Academic Methods report.</pre>
         </div>
 
         <!-- Tab 3: Raw Signal Trace & Export -->
@@ -677,9 +999,13 @@
                         <button type="button" id="rf-record-lang-tr" class="btn btn-ghost btn-xs" data-rf-lang="tr" aria-pressed="false">TR</button>
                     </div>
                     <div class="rf-mode-toggle" role="group" aria-label="Experiment record view mode">
-                        <button type="button" id="rf-record-view-structured" class="btn btn-primary btn-xs" aria-pressed="true">Structured (11 Sections)</button>
-                        <button type="button" id="rf-record-view-markdown" class="btn btn-ghost btn-xs" aria-pressed="false">Markdown</button>
+                        <button type="button" id="rf-record-view-structured" class="btn btn-primary btn-xs" aria-pressed="true">Academic Report (11 Sections)</button>
+                        <button type="button" id="rf-record-view-markdown" class="btn btn-ghost btn-xs" aria-pressed="false">Raw Markdown</button>
                     </div>
+                    <button type="button" id="rf-record-paper-theme-btn" class="btn btn-secondary btn-xs" data-rf-paper-toggle aria-pressed="false" title="Toggle white print-paper manuscript sheet">
+                        {{ icon('file-text', 'icon-xs') }}
+                        <span>Paper Mode</span>
+                    </button>
                     <button type="button" id="rf-record-copy-md-btn" class="btn btn-secondary btn-sm" disabled>
                         {{ icon('copy', 'icon-sm') }}
                         <span>Copy Markdown</span>

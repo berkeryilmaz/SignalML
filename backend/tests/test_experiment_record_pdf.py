@@ -426,3 +426,105 @@ def test_pdf_fallback_when_reportlab_unavailable(tmp_path, monkeypatch):
     assert "Dataset Provenance" in txt
     assert "Execution Environment" in txt
 
+
+def test_academic_style_methods_and_experiment_record_en_tr(tmp_path):
+    """
+    Verify academic manuscript formatting across Methods & 11-Section Experiment Record:
+      - Synthesized academic narratives/abstracts (EN & TR)
+      - Numbered Table/Figure captions (Table/Figure in EN, Tablo/Şekil in TR)
+      - No raw ```json code blocks in Markdown reports
+      - Complete structured content for all 11 sections in Experiment Record PDF (including Sec 1 SHA-256 & Sec 2 ops)
+    """
+    ctx = _build_full_multistage_pipeline(tmp_path)
+    sub_id = ctx["sub_id"]
+    client = TestClient(app)
+
+    # 1. Academic Methods (EN & TR)
+    r_lin_en = client.get(f"/api/lineage/entity/clustering/{sub_id}?lang=en")
+    assert r_lin_en.status_code == 200
+    lin_en = r_lin_en.json()
+    assert lin_en.get("methods_narrative") and len(lin_en["methods_narrative"]) > 40
+    assert lin_en["methods_json"].get("methods_narrative") == lin_en["methods_narrative"]
+    md_en = lin_en["methods_markdown"]
+    assert "```json" not in md_en
+    assert "**Table 1.**" in md_en
+    assert "## Abstract & Methods Narrative" in md_en
+    assert "| # | Layer | Type | Input Shape | Output Shape | Activation | Params | Trainable | Config |" in md_en
+
+    r_lin_tr = client.get(f"/api/lineage/entity/clustering/{sub_id}?lang=tr")
+    assert r_lin_tr.status_code == 200
+    lin_tr = r_lin_tr.json()
+    assert lin_tr.get("methods_narrative") and len(lin_tr["methods_narrative"]) > 40
+    md_tr = lin_tr["methods_markdown"]
+    assert "```json" not in md_tr
+    assert "**Tablo 1.**" in md_tr
+    assert "## Özet ve Yöntem Anlatımı" in md_tr
+
+    # Methods PDF captions (EN & TR)
+    r_mpdf_en = client.get(f"/api/lineage/entity/clustering/{sub_id}/report?format=pdf&lang=en")
+    assert r_mpdf_en.status_code == 200
+    mpdf_en_txt = _extract_pdf_text(r_mpdf_en.content)
+    assert "Abstract." in mpdf_en_txt
+    assert "Figure 1." in mpdf_en_txt
+    assert "Table 1." in mpdf_en_txt
+    assert "Reproducibility Statement" in mpdf_en_txt
+
+    r_mpdf_tr = client.get(f"/api/lineage/entity/clustering/{sub_id}/report?format=pdf&lang=tr")
+    assert r_mpdf_tr.status_code == 200
+    mpdf_tr_txt = _extract_pdf_text(r_mpdf_tr.content)
+    assert "Özet." in mpdf_tr_txt
+    assert "Şekil 1." in mpdf_tr_txt
+    assert "Tablo 1." in mpdf_tr_txt
+    assert "Tekrarlanabilirlik Beyanı" in mpdf_tr_txt
+
+    # 2. 11-Section Experiment Record (EN & TR)
+    r_rec_en = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record?lang=en")
+    assert r_rec_en.status_code == 200
+    rec_en = r_rec_en.json()
+    assert set(rec_en["sections"].keys()) == set(SECTION_KEYS)
+    assert rec_en.get("abstract") and len(rec_en["abstract"]) > 40
+    assert "```json" not in rec_en["markdown"]
+    assert "**Table 1.**" in rec_en["markdown"]
+
+    r_rec_tr = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record?lang=tr")
+    assert r_rec_tr.status_code == 200
+    rec_tr = r_rec_tr.json()
+    assert rec_tr.get("abstract") and len(rec_tr["abstract"]) > 40
+    assert "```json" not in rec_tr["markdown"]
+    assert "**Tablo 1.**" in rec_tr["markdown"]
+
+    # Experiment Record PDF: verify actual structured data across all 11 sections
+    ds0_sha_prefix = rec_en["sections"]["dataset_provenance"]["datasets"][0]["sha256_checksum"][:16]
+    art0_sha_prefix = rec_en["sections"]["model_artifact"]["artifacts"][0]["weights_sha256"][:16]
+
+    r_epdf_en = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report?format=pdf&lang=en")
+    assert r_epdf_en.status_code == 200
+    epdf_en_txt = _extract_pdf_text(r_epdf_en.content)
+    for token in (
+        "Abstract.",
+        "Figure 1.",
+        "Table 1.",
+        ds0_sha_prefix,        # Sec 1 SHA-256
+        "normalize_zscore",    # Sec 2 preprocessing op (proves `stages` renderer works)
+        "savgol_filter",       # Sec 2 preprocessing op
+        ctx["layer_name"],     # Sec 3 & Sec 7 layer
+        "adam",                # Sec 4 optimizer
+        "completed_all_epochs",  # Sec 5 stop reason
+        art0_sha_prefix,       # Sec 6 artifact SHA-256
+        "PCA",                 # Sec 8 dimensionality reduction
+        "KMEANS",              # Sec 9 clustering algorithm
+        "Silhouette",          # Sec 10 evaluation method description
+        "reportlab",           # Sec 11 execution environment library
+    ):
+        assert token in epdf_en_txt, f"Expected '{token}' in EN Experiment Record PDF"
+
+    r_epdf_tr = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report?format=pdf&lang=tr")
+    assert r_epdf_tr.status_code == 200
+    epdf_tr_txt = _extract_pdf_text(r_epdf_tr.content)
+    assert "Özet." in epdf_tr_txt
+    assert "Şekil 1." in epdf_tr_txt
+    assert "Tablo 1." in epdf_tr_txt
+    assert "normalize_zscore" in epdf_tr_txt
+    assert ds0_sha_prefix in epdf_tr_txt
+
+

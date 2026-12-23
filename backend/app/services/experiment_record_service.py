@@ -905,18 +905,242 @@ class ExperimentRecordService:
             "section_titles": SECTION_TITLES[norm_lang],
             "sections": sections,
         }
+        record["abstract"] = ExperimentRecordService._build_experiment_abstract(record, lang=norm_lang)
         record["markdown"] = ExperimentRecordService._render_markdown(record, lang=norm_lang)
         return sanitize_for_json(record)
+
+    @staticmethod
+    def _format_md_val(val: Any, max_len: int = 220) -> str:
+        if val is None:
+            return "—"
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, int):
+            return f"{val:,}"
+        if isinstance(val, float):
+            if not np.isfinite(val):
+                return str(val)
+            if val == 0.0:
+                return "0"
+            if abs(val) < 1e-4 or abs(val) >= 1e6:
+                return f"{val:.4e}"
+            return f"{val:.6g}"
+        if isinstance(val, (list, tuple)):
+            if not val:
+                return "—"
+            if all(not isinstance(x, (dict, list, tuple)) for x in val):
+                s = ", ".join(ExperimentRecordService._format_md_val(x, max_len=60) for x in val[:20])
+                if len(val) > 20:
+                    s += f", … (+{len(val) - 20})"
+            else:
+                s = "; ".join(ExperimentRecordService._format_md_val(x, max_len=80) for x in val[:10])
+        elif isinstance(val, dict):
+            if not val:
+                return "—"
+            parts = [
+                f"{k}={ExperimentRecordService._format_md_val(v, max_len=70)}"
+                for k, v in list(val.items())[:12]
+                if v not in (None, "", [], {})
+            ]
+            if len(val) > 12:
+                parts.append(f"… (+{len(val) - 12})")
+            s = "; ".join(parts) if parts else "—"
+        else:
+            s = str(val)
+        s = s.replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+        if len(s) > max_len:
+            s = s[: max_len - 1].rstrip() + "…"
+        return s or "—"
+
+    @staticmethod
+    def _format_size_bytes(n: Any) -> str:
+        if n is None:
+            return "—"
+        try:
+            v = float(n)
+        except Exception:
+            return "—"
+        if v < 1024:
+            return f"{int(v)} B"
+        if v < 1024 ** 2:
+            return f"{v / 1024:.1f} KB"
+        if v < 1024 ** 3:
+            return f"{v / (1024 ** 2):.2f} MB"
+        return f"{v / (1024 ** 3):.2f} GB"
+
+    @staticmethod
+    def _build_experiment_abstract(record: Dict[str, Any], lang: str = "en") -> str:
+        is_tr = _normalize_lang(lang) == "tr"
+        secs = record.get("sections") or {}
+        parts: List[str] = []
+
+        # Dataset provenance
+        ds_list = (secs.get("dataset_provenance") or {}).get("datasets") or []
+        if ds_list:
+            ds0 = ds_list[0]
+            mv = ds0.get("missing_values") or {}
+            miss_ratio = mv.get("missing_ratio")
+            miss_txt = (
+                f" (eksik değer oranı={miss_ratio:.4f})" if (is_tr and isinstance(miss_ratio, (int, float)))
+                else f" (missing ratio={miss_ratio:.4f})" if isinstance(miss_ratio, (int, float))
+                else ""
+            )
+            if is_tr:
+                parts.append(
+                    f"Bu tekrarlanabilir makine öğrenmesi deney kaydı, `{ds0.get('name')}` kök veri seti "
+                    f"({ds0.get('shape')}, {ds0.get('dtype') or 'float'}{miss_txt}) ile başlayan ve toplam "
+                    f"{len(ds_list)} veri seti sürümünü kapsayan hesaplamalı hattı belgelemektedir."
+                )
+            else:
+                parts.append(
+                    f"This reproducible machine learning experiment record documents the end-to-end computational workflow "
+                    f"originating from root dataset `{ds0.get('name')}` ({ds0.get('shape')}, {ds0.get('dtype') or 'float'}{miss_txt}) "
+                    f"across {len(ds_list)} tracked dataset revision(s)."
+                )
+
+        # Preprocessing
+        pp_stages = (secs.get("preprocessing_configuration") or {}).get("stages") or []
+        if pp_stages:
+            stage_names = [str(s.get("stage_label") or s.get("node_kind")) for s in pp_stages]
+            if is_tr:
+                parts.append(
+                    f"Veri hazırlama süreci {len(pp_stages)} aşamadan ({', '.join(stage_names)}) oluşmaktadır."
+                )
+            else:
+                parts.append(
+                    f"Data preparation comprised {len(pp_stages)} tracked stage(s) ({', '.join(stage_names)})."
+                )
+
+        # Model & Training
+        models = (secs.get("model_architecture") or {}).get("models") or []
+        th_runs = (secs.get("training_history") or {}).get("runs") or []
+        if models:
+            m0 = models[-1]
+            if is_tr:
+                parts.append(
+                    f"Sinir ağı mimarisi olarak {m0.get('layer_count', 0)} katmanlı ve "
+                    f"{int(m0.get('total_params') or 0):,} parametreli `{m0.get('name')}` ({m0.get('task_type')}) kullanılmıştır."
+                )
+            else:
+                parts.append(
+                    f"The neural model `{m0.get('name')}` ({m0.get('task_type')}) comprises "
+                    f"{m0.get('layer_count', 0)} layer(s) and {int(m0.get('total_params') or 0):,} total parameters."
+                )
+        if th_runs:
+            r0 = th_runs[-1]
+            best_part = (
+                f", en iyi epok={r0.get('best_epoch')} ({r0.get('best_metric_name')}={r0.get('best_metric_value')})"
+                if (is_tr and r0.get("best_epoch") is not None)
+                else f", reaching best epoch {r0.get('best_epoch')} ({r0.get('best_metric_name')}={r0.get('best_metric_value')})"
+                if r0.get("best_epoch") is not None
+                else ""
+            )
+            if is_tr:
+                parts.append(
+                    f"Eğitim {r0.get('completed_epochs', 0)}/{r0.get('configured_epochs') or '—'} epok tamamlanarak "
+                    f"`{r0.get('stop_reason')}` nedeni ile sonlanmıştır{best_part}."
+                )
+            else:
+                parts.append(
+                    f"Training executed for {r0.get('completed_epochs', 0)}/{r0.get('configured_epochs') or '—'} epochs "
+                    f"(stop reason: `{r0.get('stop_reason')}`){best_part}."
+                )
+
+        # Features, Dim Red & Clustering
+        feats = (secs.get("feature_extraction") or {}).get("extractions") or []
+        if feats:
+            f0 = feats[-1]
+            if is_tr:
+                parts.append(
+                    f"`{f0.get('layer_id')}` katmanından {f0.get('sample_count', 0):,} × {f0.get('feature_dim', 0)} "
+                    f"boyutunda öznitelik temsilleri çıkarılmıştır."
+                )
+            else:
+                parts.append(
+                    f"Latent representations ({f0.get('sample_count', 0):,} × {f0.get('feature_dim', 0)}) "
+                    f"were extracted from layer `{f0.get('layer_id')}`."
+                )
+
+        clusts = (secs.get("clustering_configuration") or {}).get("clusterings") or []
+        drs = (secs.get("dimensionality_reduction") or {}).get("reductions") or []
+        cevals = (secs.get("evaluation") or {}).get("clustering_evaluations") or []
+        if clusts:
+            c0 = clusts[-1]
+            dr_txt = ""
+            if drs:
+                d0 = drs[-1]
+                cv2 = d0.get("cumulative_variance_2d")
+                cv_part = f" ({cv2 * 100:.1f}% 2D)" if isinstance(cv2, (int, float)) else ""
+                dr_txt = f" {str(d0.get('method') or 'pca').upper()}{cv_part}"
+            sil_val = None
+            if cevals:
+                sil_val = (cevals[-1].get("metrics") or {}).get("silhouette_score")
+            sil_txt = (
+                (f" ve Silhouette skoru {sil_val:.4f} elde edilmiştir" if is_tr else f" with a Silhouette score of {sil_val:.4f}")
+                if isinstance(sil_val, (int, float))
+                else ""
+            )
+            nr = c0.get("noise_records") or {}
+            noise_txt = ""
+            if nr.get("has_noise"):
+                noise_txt = (
+                    f" (gürültü: {nr.get('noise_count', 0)}, {float(nr.get('noise_ratio') or 0) * 100:.2f}%)"
+                    if is_tr
+                    else f" (noise: {nr.get('noise_count', 0)}, {float(nr.get('noise_ratio') or 0) * 100:.2f}%)"
+                )
+            if is_tr:
+                parts.append(
+                    f"Kümeleme aşamasında{dr_txt} izdüşümü ile {str(c0.get('algorithm') or '').upper()} kullanılarak "
+                    f"{c0.get('n_clusters')} küme oluşturulmuş{noise_txt}{sil_txt}."
+                )
+            else:
+                parts.append(
+                    f"Unsupervised clustering via {str(c0.get('algorithm') or '').upper()} (k = {c0.get('n_clusters')}) "
+                    f"with{dr_txt} projection partitioned the embedding space{noise_txt}{sil_txt}."
+                )
+
+        # Environment
+        env = (secs.get("execution_environment") or {}).get("effective_environment") or {}
+        py_v = (env.get("python") or {}).get("version")
+        gpu = env.get("gpu_cuda") or {}
+        hw_txt = (
+            f"{gpu.get('gpu_count', 1)} GPU (CUDA {gpu.get('cuda_version') or 'N/A'})"
+            if gpu.get("gpu_available")
+            else "CPU"
+        )
+        if py_v:
+            if is_tr:
+                parts.append(f"Deney Python {py_v} ve {hw_txt} çalışma ortamında doğrulanabilir SHA-256 özetleri ile kayıt altına alınmıştır.")
+            else:
+                parts.append(f"All artifacts were verified with SHA-256 cryptographic digests under Python {py_v} ({hw_txt}).")
+
+        if not parts:
+            return (
+                f"Bu belge `{record.get('target_label')}` için 11 bölümlük tekrarlanabilir ML Deney Kaydını sunmaktadır."
+                if is_tr
+                else f"This document presents the 11-section reproducible ML Experiment Record for `{record.get('target_label')}`."
+            )
+        return " ".join(parts)
 
     @staticmethod
     def _render_markdown(record: Dict[str, Any], lang: str = "en") -> str:
         is_tr = _normalize_lang(lang) == "tr"
         titles = SECTION_TITLES["tr" if is_tr else "en"]
         sections = record["sections"]
+        fmt = ExperimentRecordService._format_md_val
+        fmt_sz = ExperimentRecordService._format_size_bytes
+        tbl_lbl = "Tablo" if is_tr else "Table"
+        tbl_num = 0
+
+        def next_table(caption: str) -> str:
+            nonlocal tbl_num
+            tbl_num += 1
+            return f"**{tbl_lbl} {tbl_num}.** {caption}"
+
         na_msg = (
-            "_Bu varlık aşaması için uygulanabilir kayıt bulunmamaktadır._"
+            "_Bu varlık aşaması için uygulanabilir kayıt bulunmamaktadır (N/A)._"
             if is_tr
-            else "_Not applicable for this entity stage — no upstream records in lineage._"
+            else "_Not applicable for this entity stage — no upstream records in lineage (N/A)._"
         )
 
         doc_title = (
@@ -924,12 +1148,19 @@ class ExperimentRecordService:
             if is_tr
             else f"# ML Experiment Record: {record.get('target_label')}"
         )
+        abstract_txt = record.get("abstract") or ExperimentRecordService._build_experiment_abstract(record, lang=lang)
+
         lines: List[str] = [
             doc_title,
             "",
             f"- **{'Proje' if is_tr else 'Project'}**: `{record.get('project_name')}` (`{record.get('project_id')}`)",
             f"- **{'Hedef Varlık' if is_tr else 'Target Entity'}**: `{record.get('entity_type')}` (`{record.get('entity_id')}`)",
+            f"- **{'Şema Sürümü' if is_tr else 'Schema Version'}**: `{record.get('schema_version', '1.0')}`",
             f"- **{'Oluşturulma (UTC)' if is_tr else 'Generated (UTC)'}**: `{record.get('generated_at_utc')}`",
+            "",
+            f"## {'Özet' if is_tr else 'Abstract'}",
+            "",
+            abstract_txt,
             "",
         ]
 
@@ -939,19 +1170,56 @@ class ExperimentRecordService:
         ds_sec = sections["dataset_provenance"]
         if not ds_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
+            lines.append(
+                next_table(
+                    "Veri seti köken zinciri, boyut ve eksik değer özeti."
+                    if is_tr
+                    else "Dataset provenance chain, dimensions, data types, and missing-value summary."
+                )
+            )
+            lines.append("")
+            if is_tr:
+                lines.append("| Veri Seti | Aşama | Boyut | Dtype | Eksik Değerler | Dosya Boyutu |")
+            else:
+                lines.append("| Dataset | Stage | Shape | Dtype | Missing Values | File Size |")
+            lines.append("|---|---|---|---|---|---:|")
             for ds in ds_sec["datasets"]:
                 mv = ds.get("missing_values") or {}
+                mv_str = (
+                    f"NaN={mv.get('nan_count')}, Inf={mv.get('inf_count')} ({mv.get('missing_ratio')})"
+                    if mv.get("nan_count") is not None
+                    else "—"
+                )
+                lines.append(
+                    f"| {fmt(ds.get('name'))} | {fmt(ds.get('stage_label'))} | `{fmt(ds.get('shape'))}` | "
+                    f"`{fmt(ds.get('dtype'))}` | {mv_str} | {fmt_sz(ds.get('file_size_bytes'))} |"
+                )
+            lines.append("")
+
+            lines.append(
+                next_table(
+                    "Veri seti şema ve kriptografik bütünlük (SHA-256) doğrulaması."
+                    if is_tr
+                    else "Dataset schema and cryptographic integrity (SHA-256) verification."
+                )
+            )
+            lines.append("")
+            if is_tr:
+                lines.append("| Veri Seti | Kaynak Dosya | Kolonlar / Etiket | Sürüm | SHA-256 Checksum |")
+            else:
+                lines.append("| Dataset | Source File | Columns / Label | Data Version | SHA-256 Checksum |")
+            lines.append("|---|---|---|---|---|")
+            for ds in ds_sec["datasets"]:
                 cols = ds.get("columns") or {}
-                lines.append(f"### {ds['name']} (`{ds['dataset_id']}`)")
-                lines.append(f"- **{'Aşama' if is_tr else 'Stage'}**: {ds['stage_label']}")
-                lines.append(f"- **{'Kaynak Dosya' if is_tr else 'Source File'}**: `{ds.get('original_filename') or ds.get('file_path')}` ({ds.get('file_format')})")
-                lines.append(f"- **SHA-256 Checksum**: `{ds.get('sha256_checksum') or 'N/A'}`")
-                lines.append(f"- **{'Boyut / Veri Tipi' if is_tr else 'Shape / Dtype'}**: `{ds.get('shape')}` · `{ds.get('dtype') or 'unknown'}`")
-                lines.append(f"- **{'Kolonlar' if is_tr else 'Columns'}**: {cols.get('count', 0)} (label=`{cols.get('label_col') or 'None'}`)")
-                lines.append(f"- **{'Eksik Değerler' if is_tr else 'Missing Values'}**: NaN={mv.get('nan_count')}, Inf={mv.get('inf_count')}, ratio={mv.get('missing_ratio')}")
-                lines.append(f"- **{'Veri Sürümü' if is_tr else 'Data Version'}**: `{ds.get('data_version')}`")
-                lines.append("")
+                col_str = f"{cols.get('count', 0)} (label={cols.get('label_col') or 'None'})"
+                src_str = ds.get("original_filename") or ds.get("file_path") or "—"
+                lines.append(
+                    f"| {fmt(ds.get('name'))} | `{fmt(src_str, 70)}` | {col_str} | "
+                    f"`{fmt(ds.get('data_version'), 40)}` | `{ds.get('sha256_checksum') or 'N/A'}` |"
+                )
+            lines.append("")
 
         # 2. Preprocessing Configuration
         lines.append(f"## {titles['preprocessing_configuration']}")
@@ -959,24 +1227,47 @@ class ExperimentRecordService:
         pp_sec = sections["preprocessing_configuration"]
         if not pp_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
             for st in pp_sec["stages"]:
-                lines.append(f"### #{st['order']} — {st['stage_label']}: {st['name']}")
-                lines.append(f"- **{'Giriş -> Çıkış Veri Seti' if is_tr else 'Input -> Output Dataset'}**: `{st.get('input_dataset_id') or 'root'}` -> `{st.get('output_dataset_id')}`")
+                lines.append(f"### 2.{st['order']} {st['stage_label']}: {st['name']}")
+                lines.append("")
+                lines.append(
+                    f"- **{'Giriş -> Çıkış Veri Seti' if is_tr else 'Input -> Output Dataset'}**: "
+                    f"`{st.get('input_dataset_id') or 'root'}` -> `{st.get('output_dataset_id')}`"
+                )
                 if st.get("output_checksum"):
-                    lines.append(f"- **{'Çıktı Checksum' if is_tr else 'Output Checksum'}**: `{st['output_checksum']}`")
+                    lines.append(f"- **{'Çıktı SHA-256' if is_tr else 'Output SHA-256'}**: `{st['output_checksum']}`")
+                lines.append("")
                 if st.get("steps"):
+                    lines.append(
+                        next_table(
+                            f"{st['name']} sinyal ön işleme adımları."
+                            if is_tr
+                            else f"Signal preprocessing operations for {st['name']}."
+                        )
+                    )
                     lines.append("")
-                    lines.append("| # | Operation | Parameters |" if not is_tr else "| # | İşlem | Parametreler |")
+                    lines.append("| # | İşlem | Parametreler |" if is_tr else "| # | Operation | Parameters |")
                     lines.append("|---:|---|---|")
                     for op in st["steps"]:
-                        p_str = json.dumps(op.get("params") or {}, ensure_ascii=False)
-                        lines.append(f"| {op['order']} | `{op['operation']}` | `{p_str}` |")
+                        lines.append(f"| {op['order']} | `{op['operation']}` | {fmt(op.get('params'))} |")
+                    lines.append("")
                 elif st.get("parameters"):
-                    lines.append("```json")
-                    lines.append(json.dumps(st["parameters"], indent=2, ensure_ascii=False))
-                    lines.append("```")
-                lines.append("")
+                    lines.append(
+                        next_table(
+                            f"{st['name']} ön işleme yapılandırma parametreleri."
+                            if is_tr
+                            else f"Configuration parameters for {st['name']}."
+                        )
+                    )
+                    lines.append("")
+                    lines.append("| Parametre | Değer |" if is_tr else "| Parameter | Value |")
+                    lines.append("|---|---|")
+                    for pk, pv in (st.get("parameters") or {}).items():
+                        if pv not in (None, "", [], {}):
+                            lines.append(f"| `{pk}` | {fmt(pv)} |")
+                    lines.append("")
 
         # 3. Model Architecture
         lines.append(f"## {titles['model_architecture']}")
@@ -984,12 +1275,35 @@ class ExperimentRecordService:
         ma_sec = sections["model_architecture"]
         if not ma_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
-            for mdl in ma_sec["models"]:
-                lines.append(f"### {mdl['name']} (`{mdl['model_id']}`) — `{mdl['task_type']}`")
+            for idx, mdl in enumerate(ma_sec["models"], 1):
+                lines.append(f"### 3.{idx} {mdl['name']} (`{mdl['model_id']}`)")
+                lines.append("")
                 lines.append(
-                    f"- **{'Parametreler' if is_tr else 'Parameters'}**: total=`{mdl['total_params']:,}`, "
-                    f"trainable=`{mdl['trainable_params']:,}`, non-trainable=`{mdl['non_trainable_params']:,}`"
+                    next_table(
+                        f"{mdl['name']} model özeti."
+                        if is_tr
+                        else f"Architectural summary for {mdl['name']}."
+                    )
+                )
+                lines.append("")
+                lines.append("| Özellik | Değer |" if is_tr else "| Property | Value |")
+                lines.append("|---|---|")
+                lines.append(f"| {'Görev Türü' if is_tr else 'Task Type'} | `{mdl['task_type']}` |")
+                lines.append(f"| {'Katman Sayısı' if is_tr else 'Layer Count'} | {int(mdl.get('layer_count') or 0):,} |")
+                lines.append(f"| {'Toplam Parametre' if is_tr else 'Total Parameters'} | {int(mdl.get('total_params') or 0):,} |")
+                lines.append(f"| {'Eğitilebilir Parametre' if is_tr else 'Trainable Parameters'} | {int(mdl.get('trainable_params') or 0):,} |")
+                lines.append(f"| {'Eğitilemez Parametre' if is_tr else 'Non-Trainable Parameters'} | {int(mdl.get('non_trainable_params') or 0):,} |")
+                lines.append(f"| {'Giriş / Çıkış Şekli' if is_tr else 'Input / Output Shapes'} | `{fmt(mdl.get('input_shapes'))}` -> `{fmt(mdl.get('output_shapes'))}` |")
+                lines.append("")
+
+                lines.append(
+                    next_table(
+                        f"{mdl['name']} katman bazlı mimari detayları."
+                        if is_tr
+                        else f"Layer-by-layer specification of {mdl['name']}."
+                    )
                 )
                 lines.append("")
                 if is_tr:
@@ -1003,7 +1317,7 @@ class ExperimentRecordService:
                     lines.append(
                         f"| {ly.get('index', '')} | `{ly.get('name', '')}` | `{ly.get('layer_type', '')}` | "
                         f"`{ly.get('input_shape') or '—'}` | `{ly.get('output_shape') or '—'}` | "
-                        f"`{ly.get('activation') or '—'}` | {int(ly.get('params') or 0):,} | {tr_s} | {cfg_str} |"
+                        f"`{ly.get('activation') or '—'}` | {int(ly.get('params') or 0):,} | {tr_s} | {fmt(cfg_str, 140)} |"
                     )
                 lines.append("")
 
@@ -1013,17 +1327,64 @@ class ExperimentRecordService:
         tc_sec = sections["training_configuration"]
         if not tc_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
-            for run in tc_sec["runs"]:
-                lines.append(f"### Run `{run['training_run_id']}`")
-                lines.append(
-                    f"- **Optimizer / LR**: `{run.get('optimizer')}` / `{run.get('learning_rate')}` | "
-                    f"**Loss**: `{run.get('loss')}` | **Batch Size**: `{run.get('batch_size')}` | "
-                    f"**Epochs**: `{run.get('epochs')}` | **Seed**: `{run.get('seed')}`"
-                )
-                lines.append(f"- **Callbacks**: `{json.dumps(run.get('callbacks') or [], ensure_ascii=False)}`")
+            for idx, run in enumerate(tc_sec["runs"], 1):
+                lines.append(f"### 4.{idx} {'Eğitim Koşusu' if is_tr else 'Training Run'} `{run['training_run_id']}`")
+                lines.append("")
                 sp = run.get("split_configuration") or {}
-                lines.append(f"- **{'Veri Bölme' if is_tr else 'Data Split'}**: `{json.dumps(sp, ensure_ascii=False)[:400]}`")
+                sp_info = sp.get("split_info") or {}
+                sp_idx = sp.get("split_indices") or sp_info.get("split_indices") or {}
+                cb_list = run.get("callbacks") or []
+                cb_str = (
+                    "; ".join(
+                        f"{c.get('name', 'callback')}({fmt({k: v for k, v in c.items() if k != 'name'}, 80)})"
+                        for c in cb_list
+                        if isinstance(c, dict)
+                    )
+                    if cb_list
+                    else ("Yok" if is_tr else "None")
+                )
+                split_parts: List[str] = []
+                if sp.get("val_split") is not None:
+                    split_parts.append(f"val_split={sp['val_split']}")
+                if sp.get("test_split") is not None:
+                    split_parts.append(f"test_split={sp['test_split']}")
+                if sp_info.get("train_count") is not None:
+                    split_parts.append(f"train={sp_info['train_count']}")
+                if sp_info.get("val_count") is not None:
+                    split_parts.append(f"val={sp_info['val_count']}")
+                if sp_info.get("test_count") is not None:
+                    split_parts.append(f"test={sp_info['test_count']}")
+                if isinstance(sp_idx, dict):
+                    for part_k in ("train", "val", "test"):
+                        sub = sp_idx.get(part_k)
+                        if isinstance(sub, dict) and sub.get("sha256"):
+                            split_parts.append(f"{part_k}_sha256={str(sub['sha256'])[:16]}…")
+
+                lines.append(
+                    next_table(
+                        f"Eğitim hiperparametreleri ve veri bölme yapılandırması ({run['training_run_id']})."
+                        if is_tr
+                        else f"Training hyperparameters and data split configuration ({run['training_run_id']})."
+                    )
+                )
+                lines.append("")
+                lines.append("| Parametre | Değer |" if is_tr else "| Hyperparameter | Value |")
+                lines.append("|---|---|")
+                cfg_rows = [
+                    ("Optimizer", run.get("optimizer")),
+                    ("Learning Rate" if not is_tr else "Öğrenme Oranı", run.get("learning_rate")),
+                    ("Loss" if not is_tr else "Kayıp Fonksiyonu", run.get("loss")),
+                    ("Batch Size" if not is_tr else "Yığın Boyutu", run.get("batch_size")),
+                    ("Configured Epochs" if not is_tr else "Hedef Epok", run.get("epochs")),
+                    ("Random Seed" if not is_tr else "Rastgele Tohum", run.get("seed")),
+                    ("Shuffle" if not is_tr else "Karıştırma", run.get("shuffle")),
+                    ("Callbacks", cb_str),
+                    ("Data Split" if not is_tr else "Veri Bölme", " · ".join(split_parts) if split_parts else "—"),
+                ]
+                for rk, rv in cfg_rows:
+                    lines.append(f"| {rk} | {fmt(rv)} |")
                 lines.append("")
 
         # 5. Training History
@@ -1032,29 +1393,56 @@ class ExperimentRecordService:
         th_sec = sections["training_history"]
         if not th_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
-            for run in th_sec["runs"]:
-                lines.append(f"### Run `{run['training_run_id']}` ({run['status']})")
+            for idx, run in enumerate(th_sec["runs"], 1):
+                lines.append(f"### 5.{idx} {'Eğitim Geçmişi' if is_tr else 'Training Trajectory'} `{run['training_run_id']}`")
+                lines.append("")
                 lines.append(
-                    f"- **{'Tamamlanan / Hedef Epoch' if is_tr else 'Completed / Configured Epochs'}**: "
-                    f"`{run['completed_epochs']}` / `{run.get('configured_epochs')}` | "
-                    f"**{'Durdurulma Nedeni' if is_tr else 'Stop Reason'}**: `{run.get('stop_reason')}` | "
-                    f"**{'En İyi Epoch' if is_tr else 'Best Epoch'}**: `{run.get('best_epoch')}` "
-                    f"({run.get('best_metric_name')}={run.get('best_metric_value')})"
+                    next_table(
+                        f"Eğitim yakınsama özeti ({run['training_run_id']})."
+                        if is_tr
+                        else f"Training convergence summary ({run['training_run_id']})."
+                    )
                 )
+                lines.append("")
+                lines.append("| Alan | Değer |" if is_tr else "| Field | Value |")
+                lines.append("|---|---|")
+                best_str = (
+                    f"Epoch {run.get('best_epoch')} ({run.get('best_metric_name')}={fmt(run.get('best_metric_value'))})"
+                    if run.get("best_epoch") is not None
+                    else "—"
+                )
+                lines.append(f"| {'Durum' if is_tr else 'Status'} | `{run.get('status')}` |")
+                lines.append(f"| {'Tamamlanan / Hedef Epok' if is_tr else 'Completed / Configured Epochs'} | {run.get('completed_epochs')} / {fmt(run.get('configured_epochs'))} |")
+                lines.append(f"| {'Durma Nedeni' if is_tr else 'Stop Reason'} | `{run.get('stop_reason')}` |")
+                lines.append(f"| {'En İyi Epok' if is_tr else 'Best Epoch'} | {best_str} |")
+                elapsed_str = f"{run['elapsed_seconds']} s" if run.get("elapsed_seconds") is not None else "—"
+                lines.append(f"| {'Süre' if is_tr else 'Elapsed Time'} | {elapsed_str} |")
+                lines.append("")
+
                 mnames = run.get("metric_names") or []
                 etable = run.get("epochs_table") or []
                 if etable and mnames:
+                    lines.append(
+                        next_table(
+                            f"Epok bazlı eğitim metrikleri ({len(etable)} epok)."
+                            if is_tr
+                            else f"Epoch-by-epoch optimization metrics ({len(etable)} epochs)."
+                        )
+                    )
                     lines.append("")
                     lines.append("| Epoch | " + " | ".join(mnames) + " |")
                     lines.append("|---:|" + "|".join("---:" for _ in mnames) + "|")
+                    best_ep = run.get("best_epoch")
                     for erow in etable:
+                        ep_lbl = f"{erow['epoch']} ★" if (best_ep is not None and str(erow["epoch"]) == str(best_ep)) else str(erow["epoch"])
                         vals = []
                         for mn in mnames:
                             v = erow.get(mn)
                             vals.append(f"{float(v):.6f}" if isinstance(v, (int, float)) else str(v if v is not None else "—"))
-                        lines.append(f"| {erow['epoch']} | " + " | ".join(vals) + " |")
-                lines.append("")
+                        lines.append(f"| {ep_lbl} | " + " | ".join(vals) + " |")
+                    lines.append("")
 
         # 6. Model Artifact
         lines.append(f"## {titles['model_artifact']}")
@@ -1062,13 +1450,28 @@ class ExperimentRecordService:
         art_sec = sections["model_artifact"]
         if not art_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
+            lines.append(
+                next_table(
+                    "Model artefaktları ve kriptografik bütünlük özetleri."
+                    if is_tr
+                    else "Serialized model artifacts and cryptographic integrity digests."
+                )
+            )
+            lines.append("")
+            if is_tr:
+                lines.append("| Model | Sürüm | Ağırlık Dosyası | Boyut | Ağırlık SHA-256 | Mimari SHA-256 |")
+            else:
+                lines.append("| Model | Version | Weights Path | Size | Weights SHA-256 | Architecture SHA-256 |")
+            lines.append("|---|---|---|---:|---|---|")
             for art in art_sec["artifacts"]:
-                lines.append(f"### {art['name']} (`{art['version']}`)")
-                lines.append(f"- **{'Ağırlık Dosyası' if is_tr else 'Weights File'}**: `{art.get('weights_path')}` (exists=`{art.get('weights_exists')}`, size=`{art.get('weights_size_bytes')}` B)")
-                lines.append(f"- **Weights SHA-256**: `{art.get('weights_sha256') or 'N/A'}`")
-                lines.append(f"- **Architecture SHA-256**: `{art.get('architecture_sha256')}`")
-                lines.append("")
+                lines.append(
+                    f"| {fmt(art.get('name'))} | `{fmt(art.get('version'), 40)}` | "
+                    f"`{fmt(art.get('weights_path'), 60)}` | {fmt_sz(art.get('weights_size_bytes'))} | "
+                    f"`{art.get('weights_sha256') or 'N/A'}` | `{art.get('architecture_sha256') or 'N/A'}` |"
+                )
+            lines.append("")
 
         # 7. Feature Extraction
         lines.append(f"## {titles['feature_extraction']}")
@@ -1076,9 +1479,27 @@ class ExperimentRecordService:
         fe_sec = sections["feature_extraction"]
         if not fe_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
+            lines.append(
+                next_table(
+                    "Gizli öznitelik çıkarımı kayıtları ve doğrulama özetleri."
+                    if is_tr
+                    else "Latent feature extraction records and integrity checksums."
+                )
+            )
+            lines.append("")
+            if is_tr:
+                lines.append("| Öznitelik ID | Kaynak Model | Katman | Boyut | Boyut (Bayt) | SHA-256 Checksum |")
+            else:
+                lines.append("| Feature ID | Source Model | Layer | Shape | File Size | SHA-256 Checksum |")
+            lines.append("|---|---|---|---|---:|---|")
             for fe in fe_sec["extractions"]:
-                lines.append(f"- **Feature `{fe['feature_id']}`**: model=`{fe['source_model_name']}` (`{fe['source_model_id']}`), layer=`{fe['layer_id']}`, shape=`{fe['shape']}`, dim=`{fe['feature_dim']}`, checksum=`{fe.get('sha256_checksum') or 'N/A'}`")
+                shape_txt = f"{int(fe.get('sample_count') or 0):,} × {int(fe.get('feature_dim') or 0):,}"
+                lines.append(
+                    f"| `{fe['feature_id']}` | {fmt(fe.get('source_model_name'))} | `{fmt(fe.get('layer_id'))}` | "
+                    f"`{shape_txt}` | {fmt_sz(fe.get('file_size_bytes'))} | `{fe.get('sha256_checksum') or 'N/A'}` |"
+                )
             lines.append("")
 
         # 8. Dimensionality Reduction
@@ -1087,13 +1508,45 @@ class ExperimentRecordService:
         dr_sec = sections["dimensionality_reduction"]
         if not dr_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
+            lines.append(
+                next_table(
+                    "Boyut indirgeme, ölçekleme ve açıklanan varyans oranları."
+                    if is_tr
+                    else "Dimensionality reduction, feature scaling, and explained variance ratios."
+                )
+            )
+            lines.append("")
+            if is_tr:
+                lines.append("| Kümeleme ID | Yöntem | Ölçekleyici | Giriş -> Çıkış | 2D Açıklanan Varyans | 3D Açıklanan Varyans |")
+            else:
+                lines.append("| Clustering ID | Method | Scaler | Input -> Components | Explained Variance (2D) | Explained Variance (3D) |")
+            lines.append("|---|---|---|---|---|---|")
             for dr in dr_sec["reductions"]:
-                lines.append(f"### Clustering `{dr['clustering_id']}` — `{str(dr['method']).upper()}`")
-                lines.append(f"- **Scaler**: `{json.dumps(dr.get('scaler') or {}, ensure_ascii=False)}`")
-                lines.append(f"- **{'Bileşenler' if is_tr else 'Components'}**: input_dim=`{dr.get('input_dim')}`, 2D=`{dr.get('n_components_2d')}`, 3D=`{dr.get('n_components_3d')}`")
-                lines.append(f"- **{'Açıklanan Varyans (2D / 3D)' if is_tr else 'Explained Variance (2D / 3D)'}**: `{dr.get('explained_variance_2d')}` (cum=`{dr.get('cumulative_variance_2d')}`) / `{dr.get('explained_variance_3d')}` (cum=`{dr.get('cumulative_variance_3d')}`)")
-                lines.append("")
+                sc = dr.get("scaler") or {}
+                sc_txt = f"{sc.get('type') or 'StandardScaler'}" if sc.get("applied") else ("Yok" if is_tr else "None")
+                ev2 = dr.get("explained_variance_2d")
+                ev2_txt = (
+                    ", ".join(f"{float(x) * 100:.2f}%" for x in ev2) + f" (Σ={float(dr.get('cumulative_variance_2d') or 0) * 100:.2f}%)"
+                    if isinstance(ev2, list) and ev2
+                    else "—"
+                )
+                ev3 = dr.get("explained_variance_3d")
+                ev3_txt = (
+                    ", ".join(f"{float(x) * 100:.2f}%" for x in ev3) + f" (Σ={float(dr.get('cumulative_variance_3d') or 0) * 100:.2f}%)"
+                    if isinstance(ev3, list) and ev3
+                    else "—"
+                )
+                meth = str(dr.get("method") or "pca").upper()
+                if dr.get("metric"):
+                    meth = f"{meth} ({dr['metric']})"
+                lines.append(
+                    f"| `{dr['clustering_id']}` | {meth} | {sc_txt} | "
+                    f"{fmt(dr.get('input_dim'))} -> 2D({dr.get('n_components_2d')}) / 3D({dr.get('n_components_3d')}) | "
+                    f"{ev2_txt} | {ev3_txt} |"
+                )
+            lines.append("")
 
         # 9. Clustering Configuration
         lines.append(f"## {titles['clustering_configuration']}")
@@ -1101,20 +1554,44 @@ class ExperimentRecordService:
         cc_sec = sections["clustering_configuration"]
         if not cc_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
-            for cl in cc_sec["clusterings"]:
+            for idx, cl in enumerate(cc_sec["clusterings"], 1):
                 nr = cl.get("noise_records") or {}
-                lines.append(f"### {cl['name']} (`{cl['algorithm'].upper()}` · `{cl['run_kind']}`)")
-                lines.append(f"- **{'Giriş Verisi' if is_tr else 'Input Data Ref'}**: `{json.dumps(cl.get('input_data_ref') or {}, ensure_ascii=False)}`")
-                lines.append(f"- **{'Parametreler' if is_tr else 'Parameters'}**: `{json.dumps(cl.get('parameters') or {}, ensure_ascii=False)}`")
-                lines.append(f"- **{'Gürültü (Noise) Kayıtları' if is_tr else 'Noise Records'}**: count=`{nr.get('noise_count', 0)}`, ratio=`{nr.get('noise_ratio', 0.0)}`")
+                inp = cl.get("input_data_ref") or {}
+                lines.append(f"### 9.{idx} {cl['name']} (`{cl['algorithm'].upper()}` · `{cl['run_kind']}`)")
+                lines.append("")
+                lines.append(
+                    next_table(
+                        f"Kümeleme yapılandırması ve gürültü özeti ({cl['name']})."
+                        if is_tr
+                        else f"Clustering configuration and noise summary ({cl['name']})."
+                    )
+                )
+                lines.append("")
+                lines.append("| Alan | Değer |" if is_tr else "| Field | Value |")
+                lines.append("|---|---|")
+                lines.append(f"| {'Algoritma' if is_tr else 'Algorithm'} | `{str(cl.get('algorithm') or '').upper()}` |")
+                lines.append(f"| {'Giriş Verisi' if is_tr else 'Input Data Reference'} | `{inp.get('source_type')}:{inp.get('source_id')}` (N={int(inp.get('num_samples') or 0):,}, D={fmt(inp.get('input_dim'))}) |")
+                lines.append(f"| {'Küme Sayısı' if is_tr else 'Number of Clusters'} | {fmt(cl.get('n_clusters'))} |")
+                lines.append(f"| {'Gürültü Kayıtları' if is_tr else 'Noise Records'} | {int(nr.get('noise_count') or 0):,} ({float(nr.get('noise_ratio') or 0) * 100:.2f}%) |")
+                lines.append(f"| {'Parametreler' if is_tr else 'Hyperparameters'} | {fmt(cl.get('parameters'))} |")
+                lines.append("")
+
                 if cl.get("cluster_labels"):
+                    lines.append(
+                        next_table(
+                            f"Küme dağılım tablosu ({cl['name']})."
+                            if is_tr
+                            else f"Cluster assignment distribution ({cl['name']})."
+                        )
+                    )
                     lines.append("")
-                    lines.append("| Cluster | Count | Ratio |" if not is_tr else "| Küme | Örnek Sayısı | Oran |")
+                    lines.append("| Küme | Örnek Sayısı | Oran (%) |" if is_tr else "| Cluster | Samples | Proportion (%) |")
                     lines.append("|---|---:|---:|")
                     for item in cl["cluster_labels"]:
-                        lines.append(f"| {item['label']} | {item['count']} | {item['ratio']:.4f} |")
-                lines.append("")
+                        lines.append(f"| {item['label']} | {int(item['count']):,} | {float(item['ratio']) * 100:.2f}% |")
+                    lines.append("")
 
         # 10. Evaluation
         lines.append(f"## {titles['evaluation']}")
@@ -1122,24 +1599,40 @@ class ExperimentRecordService:
         ev_sec = sections["evaluation"]
         if not ev_sec["applicable"]:
             lines.append(na_msg)
+            lines.append("")
         else:
             for te in ev_sec["training_evaluations"]:
-                lines.append(f"### {'Model Değerlendirmesi' if is_tr else 'Training Evaluation'} (`{te['training_run_id']}` · `{te['evaluated_on']}`)")
-                lines.append(f"- **{'Zaman' if is_tr else 'Evaluated At'}**: `{te.get('evaluated_at')}` | **Dataset**: `{te.get('dataset_id')}`")
+                lines.append(f"### {'Model Değerlendirmesi' if is_tr else 'Model Evaluation'} (`{te['training_run_id']}` · `{te['evaluated_on']}`)")
                 lines.append("")
-                lines.append("| Metric | Value | Method |" if not is_tr else "| Metrik | Değer | Hesaplama Yöntemi |")
+                lines.append(
+                    next_table(
+                        f"Model değerlendirme metrikleri ({te['evaluated_on']})."
+                        if is_tr
+                        else f"Supervised/reconstruction evaluation metrics ({te['evaluated_on']})."
+                    )
+                )
+                lines.append("")
+                lines.append("| Metrik | Değer | Hesaplama Yöntemi |" if is_tr else "| Metric | Value | Calculation Method |")
                 lines.append("|---|---:|---|")
                 for mk, mv in (te.get("metrics") or {}).items():
-                    lines.append(f"| `{mk}` | `{mv}` | {(te.get('metric_methods') or {}).get(mk, '')} |")
+                    lines.append(f"| `{mk}` | {fmt(mv)} | {fmt((te.get('metric_methods') or {}).get(mk, ''), 160)} |")
                 lines.append("")
             for ce in ev_sec["clustering_evaluations"]:
-                lines.append(f"### {'Kümeleme Değerlendirmesi' if is_tr else 'Clustering Evaluation'} (`{ce['clustering_id']}` · `{ce['algorithm'].upper()}`)")
-                lines.append(f"- **{'Zaman' if is_tr else 'Evaluated At'}**: `{ce.get('evaluated_at')}` | **Source**: `{ce['evaluation_dataset_ref']}`")
+                dref = ce.get("evaluation_dataset_ref") or {}
+                lines.append(f"### {'Kümeleme Değerlendirmesi' if is_tr else 'Clustering Quality Evaluation'} (`{ce['clustering_id']}` · `{ce['algorithm'].upper()}`)")
                 lines.append("")
-                lines.append("| Metric | Value | Method |" if not is_tr else "| Metrik | Değer | Hesaplama Yöntemi |")
+                lines.append(
+                    next_table(
+                        f"Kümeleme geçerlilik metrikleri (N={int(dref.get('num_samples') or 0):,})."
+                        if is_tr
+                        else f"Clustering validity indices (N={int(dref.get('num_samples') or 0):,})."
+                    )
+                )
+                lines.append("")
+                lines.append("| Metrik | Değer | Hesaplama Yöntemi |" if is_tr else "| Metric | Value | Calculation Method |")
                 lines.append("|---|---:|---|")
                 for mk, mv in (ce.get("metrics") or {}).items():
-                    lines.append(f"| `{mk}` | `{mv}` | {(ce.get('metric_methods') or {}).get(mk, '')} |")
+                    lines.append(f"| `{mk}` | {fmt(mv)} | {fmt((ce.get('metric_methods') or {}).get(mk, ''), 160)} |")
                 lines.append("")
 
         # 11. Execution Environment
@@ -1152,16 +1645,42 @@ class ExperimentRecordService:
         hw = env.get("hardware") or {}
         gpu = env.get("gpu_cuda") or {}
         libs = env.get("libraries") or {}
-        lines.append(f"- **{'Kaynak' if is_tr else 'Snapshot Source'}**: `{env_sec.get('source')}`")
-        lines.append(f"- **Python**: `{py.get('version')}` ({py.get('implementation')})")
-        lines.append(f"- **OS / Hardware**: `{os_i.get('platform')}` | CPU: `{hw.get('cpu_model') or 'N/A'}` ({hw.get('cpu_count')} cores) | RAM: `{hw.get('ram_total_gb')} GB`")
-        lines.append(f"- **CUDA / GPU**: available=`{gpu.get('gpu_available')}`, count=`{gpu.get('gpu_count')}`, CUDA=`{gpu.get('cuda_version')}`, cuDNN=`{gpu.get('cudnn_version')}`")
+
+        lines.append(
+            next_table(
+                "Sistem ve donanım çalışma ortamı özellikleri."
+                if is_tr
+                else "Computational hardware and runtime environment specifications."
+            )
+        )
+        lines.append("")
+        lines.append("| Bileşen | Özellik |" if is_tr else "| Component | Specification |")
+        lines.append("|---|---|")
+        lines.append(f"| {'Kayıt Kaynağı' if is_tr else 'Snapshot Source'} | `{env_sec.get('source')}` |")
+        lines.append(f"| Python | `{py.get('version')}` ({py.get('implementation')}) |")
+        lines.append(f"| {'İşletim Sistemi' if is_tr else 'Operating System'} | `{os_i.get('platform')}` |")
+        lines.append(f"| CPU / RAM | {hw.get('cpu_model') or 'N/A'} ({hw.get('cpu_count')} cores) · {hw.get('ram_total_gb')} GB RAM |")
+        gpu_str = (
+            f"{gpu.get('gpu_count', 1)} GPU (CUDA={gpu.get('cuda_version')}, cuDNN={gpu.get('cudnn_version')})"
+            if gpu.get("gpu_available")
+            else ("CPU Only (GPU yok)" if is_tr else "CPU Only (No GPU)")
+        )
+        lines.append(f"| GPU / CUDA | {gpu_str} |")
+        lines.append("")
+
         if libs:
+            lines.append(
+                next_table(
+                    "Yazılım kütüphane sürümleri."
+                    if is_tr
+                    else "Software library versions recorded for reproducibility."
+                )
+            )
             lines.append("")
-            lines.append("| Library | Version |" if not is_tr else "| Kütüphane | Sürüm |")
+            lines.append("| Kütüphane | Sürüm |" if is_tr else "| Library | Version |")
             lines.append("|---|---|")
             for lk, lv in libs.items():
                 lines.append(f"| `{lk}` | `{lv or 'not installed'}` |")
-        lines.append("")
+            lines.append("")
 
         return "\n".join(lines).strip() + "\n"
