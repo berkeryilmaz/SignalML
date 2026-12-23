@@ -108,6 +108,33 @@
         font-size: 12px;
         line-height: 18px;
     }
+    .wf-subplot-grid {
+        display: grid;
+        gap: var(--space-3, 12px);
+        width: 100%;
+    }
+    .wf-subplot-card {
+        background: var(--surface-1);
+        border: 1px solid var(--border-subtle);
+        border-radius: var(--radius-md, 6px);
+        padding: var(--space-2, 8px) var(--space-3, 12px);
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+    }
+    .wf-subplot-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 4px;
+        font-size: 12px;
+    }
+    .wf-subplot-chart {
+        width: 100%;
+        height: 250px;
+    }
     .qm-card {
         padding: var(--space-3) var(--space-4);
     }
@@ -964,6 +991,32 @@
                     <button type="button" id="wf-mode-overlay" class="btn btn-primary btn-xs" aria-pressed="true">Per-Cluster (Overlay)</button>
                     <button type="button" id="wf-mode-pooled" class="btn btn-ghost btn-xs" aria-pressed="false">Combined (Pooled Mean)</button>
                 </div>
+                <span class="text-caption text-muted">Pulse Shape:</span>
+                <div class="wf-mode-group" role="group" aria-label="Pulse shape statistics">
+                    <button type="button" id="wf-stat-mean" class="btn btn-primary btn-xs" data-wf-stat="mean" aria-pressed="true" title="Toggle Mean pulse shape (Solid)">Mean</button>
+                    <button type="button" id="wf-stat-median" class="btn btn-ghost btn-xs" data-wf-stat="median" aria-pressed="false" title="Toggle Median pulse shape (Dashed)">Median</button>
+                    <button type="button" id="wf-stat-mode" class="btn btn-ghost btn-xs" data-wf-stat="mode" aria-pressed="false" title="Toggle Mode pulse shape (Dotted)">Mode</button>
+                </div>
+                <span class="text-caption text-muted">View:</span>
+                <div class="wf-mode-group" role="group" aria-label="Waveform chart layout">
+                    <button type="button" id="wf-view-overlay" class="btn btn-primary btn-xs" aria-pressed="true" title="Plot all selected clusters on a single chart">Overlay</button>
+                    <button type="button" id="wf-view-grid" class="btn btn-ghost btn-xs" aria-pressed="false" title="Plot each selected cluster in its own subplot grid cell">Grid</button>
+                </div>
+                <div id="wf-live-grid-controls" class="row gap-2 align-items-center flex-wrap" style="display: none;">
+                    <select id="wf-live-grid-cols" class="form-control form-control-sm text-xs w-auto" title="Number of columns in live subplot grid">
+                        <option value="auto" selected>Auto cols</option>
+                        <option value="2">2 cols</option>
+                        <option value="3">3 cols</option>
+                        <option value="4">4 cols</option>
+                    </select>
+                    <label class="check text-xs text-secondary" title="Share the same Y-axis range across all subplot cards">
+                        <input type="checkbox" id="wf-live-grid-shared-y" checked>
+                        <span>Shared Y</span>
+                    </label>
+                    <button type="button" id="wf-grid-academic-export-btn" class="btn btn-secondary btn-xs" title="Open Academic Figure Export directly in Grid (Subplots) mode">
+                        {{ icon('download', 'icon-xs') }} <span>Academic Grid Export</span>
+                    </button>
+                </div>
                 <button type="button" id="wf-select-all-clusters-btn" class="btn btn-secondary btn-xs">Select All</button>
             </div>
             <div class="text-caption text-muted">
@@ -1007,8 +1060,10 @@
     <!-- Group Stats Bar -->
     <div id="cluster-group-stats" class="tile cluster gap-4 mb-4 text-sm"></div>
 
-    <!-- The Single Highcharts Plot for this Group -->
+    <!-- The Single Highcharts Plot for Overlay Mode -->
     <div id="cluster-group-chart" class="chart-box chart-box-lg w-full"></div>
+    <!-- The Multi-Panel Subplot Grid for Grid Mode -->
+    <div id="cluster-group-grid" class="wf-subplot-grid w-full" style="display: none;"></div>
 </div>
 
 <!-- Signal Cluster Probability Inspector Card -->
@@ -1153,9 +1208,15 @@
     let currentMetrics = null;
     let activeClusterLabel = null;
     let clusterGroupChart = null;
+    let clusterGridCharts = [];
+    let lastOverlayChartSpec = null;
     let cachedGroupData = null;
     let selectedWaveformClusters = new Set();
     let wfClusterMode = "overlay";
+    let wfSelectedStats = new Set(["mean"]);
+    let wfViewLayout = "overlay";
+    let wfLiveGridCols = "auto";
+    let wfLiveGridSharedY = true;
     let wfSignalSource = "active";
     let wfTargetDatasetId = null;
     let wfFilters = {};
@@ -1974,10 +2035,101 @@
         }
     }
 
+    function getActiveWaveformStats() {
+        const ordered = ["mean", "median", "mode"].filter((s) => wfSelectedStats.has(s));
+        return ordered.length > 0 ? ordered : ["mean"];
+    }
+
+    function syncWaveformStatButtonsUI() {
+        ["mean", "median", "mode"].forEach((stat) => {
+            const btn = document.getElementById(`wf-stat-${stat}`);
+            if (!btn) return;
+            const active = wfSelectedStats.has(stat);
+            btn.classList.toggle("btn-primary", active);
+            btn.classList.toggle("btn-ghost", !active);
+            btn.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+    }
+
+    function toggleWaveformStat(stat) {
+        if (!["mean", "median", "mode"].includes(stat)) return;
+        if (wfSelectedStats.has(stat)) {
+            if (wfSelectedStats.size <= 1) {
+                SignalML.toast("At least one pulse shape statistic (Mean, Median, or Mode) must stay active", "info");
+                syncWaveformStatButtonsUI();
+                return;
+            }
+            wfSelectedStats.delete(stat);
+        } else {
+            wfSelectedStats.add(stat);
+        }
+        syncWaveformStatButtonsUI();
+        if (cachedGroupData) {
+            renderClusterWaveformChart(cachedGroupData);
+        }
+    }
+    window.toggleWaveformStat = toggleWaveformStat;
+
+    function destroyClusterGridCharts() {
+        if (Array.isArray(clusterGridCharts)) {
+            clusterGridCharts.forEach((ch) => {
+                if (ch && typeof ch.destroy === "function") {
+                    try { ch.destroy(); } catch (_) {}
+                }
+            });
+        }
+        clusterGridCharts = [];
+        const gridEl = document.getElementById("cluster-group-grid");
+        if (gridEl) gridEl.innerHTML = "";
+    }
+
+    function syncWfViewLayoutUI() {
+        const ovBtn = document.getElementById("wf-view-overlay");
+        const grBtn = document.getElementById("wf-view-grid");
+        const gridCtrl = document.getElementById("wf-live-grid-controls");
+        const isGrid = wfViewLayout === "grid";
+        if (ovBtn) {
+            ovBtn.classList.toggle("btn-primary", !isGrid);
+            ovBtn.classList.toggle("btn-ghost", isGrid);
+            ovBtn.setAttribute("aria-pressed", !isGrid ? "true" : "false");
+        }
+        if (grBtn) {
+            grBtn.classList.toggle("btn-primary", isGrid);
+            grBtn.classList.toggle("btn-ghost", !isGrid);
+            grBtn.setAttribute("aria-pressed", isGrid ? "true" : "false");
+        }
+        if (gridCtrl) {
+            gridCtrl.style.display = isGrid ? "inline-flex" : "none";
+        }
+    }
+
+    async function setWaveformViewLayout(layout) {
+        const nextLayout = layout === "grid" ? "grid" : "overlay";
+        if (nextLayout === "grid" && wfClusterMode === "pooled") {
+            wfClusterMode = "overlay";
+            syncWfModeButtonsUI();
+            wfViewLayout = "grid";
+            syncWfViewLayoutUI();
+            await fetchFilteredClusterWaveforms();
+            return;
+        }
+        if (wfViewLayout === nextLayout) return;
+        wfViewLayout = nextLayout;
+        syncWfViewLayoutUI();
+        if (cachedGroupData) {
+            renderClusterWaveformChart(cachedGroupData);
+        }
+    }
+    window.setWaveformViewLayout = setWaveformViewLayout;
+
     async function setWaveformClusterMode(mode) {
         const nextMode = mode === "pooled" ? "pooled" : "overlay";
         if (wfClusterMode === nextMode) return;
         wfClusterMode = nextMode;
+        if (wfClusterMode === "pooled" && wfViewLayout === "grid") {
+            wfViewLayout = "overlay";
+            syncWfViewLayoutUI();
+        }
         syncWfModeButtonsUI();
         await fetchFilteredClusterWaveforms();
     }
@@ -2302,7 +2454,12 @@
         wfSchemaLoadingPromise = null;
         wfQuerySeq += 1;
 
+        if (wfSelectedStats.size === 0) {
+            wfSelectedStats = new Set(["mean"]);
+        }
+
         syncWfModeButtonsUI();
+        syncWaveformStatButtonsUI();
         renderWfActiveFilterChips();
 
         const panel = document.getElementById("wf-filter-panel");
@@ -2425,7 +2582,8 @@
             smooth_window: smoothCfg.windowLength,
             smooth_polyorder: smoothCfg.polyOrder,
             signal_source: wfSignalSource,
-            target_dataset_id: wfTargetDatasetId
+            target_dataset_id: wfTargetDatasetId,
+            stat_types: getActiveWaveformStats()
         };
 
         try {
@@ -2504,7 +2662,8 @@
             smooth_window: smoothCfg.windowLength,
             smooth_polyorder: smoothCfg.polyOrder,
             signal_source: wfSignalSource,
-            target_dataset_id: wfTargetDatasetId
+            target_dataset_id: wfTargetDatasetId,
+            stat_types: getActiveWaveformStats()
         };
 
         const btn = document.getElementById("wf-export-csv-btn");
@@ -2674,6 +2833,68 @@
             modePooledBtn._wfBound = true;
             modePooledBtn.addEventListener("click", () => setWaveformClusterMode("pooled"));
         }
+
+        ["mean", "median", "mode"].forEach((stat) => {
+            const statBtn = document.getElementById(`wf-stat-${stat}`);
+            if (statBtn && !statBtn._wfBound) {
+                statBtn._wfBound = true;
+                statBtn.addEventListener("click", () => toggleWaveformStat(stat));
+            }
+        });
+        syncWaveformStatButtonsUI();
+
+        const viewOverlayBtn = document.getElementById("wf-view-overlay");
+        if (viewOverlayBtn && !viewOverlayBtn._wfBound) {
+            viewOverlayBtn._wfBound = true;
+            viewOverlayBtn.addEventListener("click", () => setWaveformViewLayout("overlay"));
+        }
+        const viewGridBtn = document.getElementById("wf-view-grid");
+        if (viewGridBtn && !viewGridBtn._wfBound) {
+            viewGridBtn._wfBound = true;
+            viewGridBtn.addEventListener("click", () => setWaveformViewLayout("grid"));
+        }
+        const gridColsSel = document.getElementById("wf-live-grid-cols");
+        if (gridColsSel && !gridColsSel._wfBound) {
+            gridColsSel._wfBound = true;
+            gridColsSel.addEventListener("change", (e) => {
+                wfLiveGridCols = e.target.value || "auto";
+                if (cachedGroupData && wfViewLayout === "grid") {
+                    renderClusterWaveformChart(cachedGroupData);
+                }
+            });
+        }
+        const gridSharedYCb = document.getElementById("wf-live-grid-shared-y");
+        if (gridSharedYCb && !gridSharedYCb._wfBound) {
+            gridSharedYCb._wfBound = true;
+            gridSharedYCb.addEventListener("change", (e) => {
+                wfLiveGridSharedY = Boolean(e.target.checked);
+                if (cachedGroupData && wfViewLayout === "grid") {
+                    renderClusterWaveformChart(cachedGroupData);
+                }
+            });
+        }
+        const gridAcadBtn = document.getElementById("wf-grid-academic-export-btn");
+        if (gridAcadBtn && !gridAcadBtn._wfBound) {
+            gridAcadBtn._wfBound = true;
+            gridAcadBtn.addEventListener("click", () => {
+                if (!lastOverlayChartSpec) {
+                    SignalML.toast("No waveform data loaded to export", "warning");
+                    return;
+                }
+                if (window.SignalML && SignalML.ChartExport && typeof SignalML.ChartExport.openAcademic === "function") {
+                    SignalML.ChartExport.openAcademic(lastOverlayChartSpec, {
+                        layout: "grid",
+                        gridCols: wfLiveGridCols,
+                        gridSharedY: wfLiveGridSharedY,
+                        gridPanelLabels: true,
+                        gridAutoSize: true
+                    });
+                } else {
+                    SignalML.toast("Academic Figure Export module is not available", "error");
+                }
+            });
+        }
+        syncWfViewLayoutUI();
 
         const selectAllBtn = document.getElementById("wf-select-all-clusters-btn");
         if (selectAllBtn && !selectAllBtn._wfBound) {
@@ -2933,6 +3154,7 @@
     function renderClusterWaveformChart(data) {
         const statsEl = document.getElementById("cluster-group-stats");
         const chartContainer = document.getElementById("cluster-group-chart");
+        const gridContainer = document.getElementById("cluster-group-grid");
 
         if (clusterGroupChart && typeof clusterGroupChart.destroy === "function") {
             try {
@@ -2940,9 +3162,13 @@
             } catch (_) {}
         }
         clusterGroupChart = null;
+        destroyClusterGridCharts();
+        lastOverlayChartSpec = null;
 
         const groups = Array.isArray(data && data.groups) ? data.groups : [];
         if (groups.length === 0) {
+            if (gridContainer) gridContainer.style.display = "none";
+            if (chartContainer) chartContainer.style.display = "";
             const totalSamples = (data && data.total_samples !== undefined && data.total_samples !== null)
                 ? Number(data.total_samples).toLocaleString("en-US")
                 : "0";
@@ -2966,6 +3192,8 @@
         }
 
         const isMultiGroup = groups.length > 1;
+        const activeStats = getActiveWaveformStats();
+        const statLabelMap = { mean: "Mean", median: "Median", mode: "Mode" };
         const seqLen = data.sequence_length !== undefined && data.sequence_length !== null
             ? Number(data.sequence_length).toLocaleString("en-US")
             : "—";
@@ -2986,15 +3214,27 @@
                 const filterSuffix = (totalN !== null && hasActiveWfFilters())
                     ? ` <span class="text-muted text-xs">(${escapeHtmlSafe(matchedN)} / ${escapeHtmlSafe(totalN)} filtered)</span>`
                     : "";
+                const statPeakTroughHtml = activeStats.map((stat) => {
+                    const lbl = statLabelMap[stat] || "Mean";
+                    const pkVal = st[`peak_${stat}`];
+                    const trVal = st[`trough_${stat}`];
+                    const pkStr = pkVal !== undefined && pkVal !== null ? Number(pkVal).toFixed(3) : "—";
+                    const trStr = trVal !== undefined && trVal !== null ? Number(trVal).toFixed(3) : "—";
+                    return `
+                        <div><span class="text-muted">${escapeHtmlSafe(lbl)} Peak:</span> <span class="mono">${escapeHtmlSafe(pkStr)}</span></div>
+                        <div><span class="text-muted">${escapeHtmlSafe(lbl)} Trough:</span> <span class="mono">${escapeHtmlSafe(trStr)}</span></div>
+                    `;
+                }).join("");
                 statsEl.innerHTML = `
                     <div><span class="text-muted">Group Samples:</span> <strong class="mono" style="color: ${escapeHtmlSafe(gColor)};">${Number(g.sample_count || 0)}</strong>${filterSuffix}</div>
                     <div><span class="text-muted">Overlay:</span> <span class="mono">${Number(g.rendered_count || 0)}</span></div>
                     <div><span class="text-muted">Length:</span> <span class="mono">${escapeHtmlSafe(seqLen)}</span></div>
-                    <div><span class="text-muted">Mean Peak:</span> <span class="mono">${st.peak_mean !== undefined && st.peak_mean !== null ? Number(st.peak_mean).toFixed(3) : "—"}</span></div>
-                    <div><span class="text-muted">Mean Trough:</span> <span class="mono">${st.trough_mean !== undefined && st.trough_mean !== null ? Number(st.trough_mean).toFixed(3) : "—"}</span></div>
+                    ${statPeakTroughHtml}
                     <div><span class="text-muted">Variance (Std):</span> <span class="mono">${st.overall_std !== undefined && st.overall_std !== null ? Number(st.overall_std).toFixed(3) : "—"}</span></div>
                 `;
             } else {
+                const primaryStat = activeStats[0];
+                const primaryStatPrefix = primaryStat === "mean" ? "" : `${statLabelMap[primaryStat] || "Mean"} `;
                 const chipsHtml = groups.map((g) => {
                     const gColor = (g.cluster_label !== null && g.cluster_label !== undefined && pcaVis)
                         ? pcaVis.getClusterColor(Number(g.cluster_label))
@@ -3003,15 +3243,17 @@
                         ? formatClusterDisplayName(Number(g.cluster_label))
                         : (g.label || g.group_key || "Group");
                     const gst = g.stats || {};
-                    const pk = gst.peak_mean !== undefined && gst.peak_mean !== null ? Number(gst.peak_mean).toFixed(3) : "—";
-                    const tr = gst.trough_mean !== undefined && gst.trough_mean !== null ? Number(gst.trough_mean).toFixed(3) : "—";
+                    const pkVal = gst[`peak_${primaryStat}`];
+                    const trVal = gst[`trough_${primaryStat}`];
+                    const pk = pkVal !== undefined && pkVal !== null ? Number(pkVal).toFixed(3) : "—";
+                    const tr = trVal !== undefined && trVal !== null ? Number(trVal).toFixed(3) : "—";
                     const sd = gst.overall_std !== undefined && gst.overall_std !== null ? Number(gst.overall_std).toFixed(3) : "—";
                     return `
                         <span class="wf-stat-chip" style="border-color: ${escapeHtmlSafe(gColor)};">
                             <span class="swatch" style="background: ${escapeHtmlSafe(gColor)};"></span>
                             <strong>${escapeHtmlSafe(gName)}</strong>
                             <span class="mono text-secondary">N=${Number(g.sample_count || 0)}</span>
-                            <span class="mono text-muted">Peak ${escapeHtmlSafe(pk)} · Trough ${escapeHtmlSafe(tr)} · &sigma; ${escapeHtmlSafe(sd)}</span>
+                            <span class="mono text-muted">${escapeHtmlSafe(primaryStatPrefix)}Peak ${escapeHtmlSafe(pk)} · Trough ${escapeHtmlSafe(tr)} · &sigma; ${escapeHtmlSafe(sd)}</span>
                         </span>
                     `;
                 }).join("");
@@ -3052,31 +3294,39 @@
                 : (g.label || "Pooled Mean");
 
             const rawMean = Array.isArray(g.mean) ? g.mean : [];
-            if (rawMean.length === 0) return;
+            const fallbackStatArr = activeStats
+                .map((s) => (s === "median" ? g.median : (s === "mode" ? g.mode : g.mean)))
+                .find((arr) => Array.isArray(arr) && arr.length > 0);
+            const refLen = rawMean.length > 0 ? rawMean.length : (fallbackStatArr ? fallbackStatArr.length : 0);
+            if (refLen === 0) return;
 
-            const xCoords = xVals.length === rawMean.length ? xVals : rawMean.map((_, idx) => idx);
-            const displayMean = isSmoothed
-                ? smoothArray1D(rawMean, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
-                : rawMean;
+            const xCoords = xVals.length === refLen ? xVals : Array.from({ length: refLen }, (_, idx) => idx);
+            const displayMean = rawMean.length > 0
+                ? (isSmoothed
+                    ? smoothArray1D(rawMean, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+                    : rawMean)
+                : [];
 
             let displayUpper = g.upper_std;
             let displayLower = g.lower_std;
-            if (isSmoothed) {
-                let rawStd = null;
-                if (Array.isArray(g.std) && g.std.length === rawMean.length) {
-                    rawStd = g.std.map((v) => Math.max(0, Number(v) || 0));
-                } else if (Array.isArray(g.upper_std) && Array.isArray(g.lower_std)) {
-                    rawStd = g.upper_std.map((u, idx) => Math.max(0, 0.5 * (Number(u) - Number(g.lower_std[idx]))));
+            if (rawMean.length > 0) {
+                if (isSmoothed) {
+                    let rawStd = null;
+                    if (Array.isArray(g.std) && g.std.length === rawMean.length) {
+                        rawStd = g.std.map((v) => Math.max(0, Number(v) || 0));
+                    } else if (Array.isArray(g.upper_std) && Array.isArray(g.lower_std)) {
+                        rawStd = g.upper_std.map((u, idx) => Math.max(0, 0.5 * (Number(u) - Number(g.lower_std[idx]))));
+                    }
+                    if (rawStd) {
+                        const smoothStd = smoothArray1D(rawStd, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+                            .map((v) => Math.max(0, v));
+                        displayUpper = displayMean.map((m, idx) => m + smoothStd[idx]);
+                        displayLower = displayMean.map((m, idx) => m - smoothStd[idx]);
+                    }
+                } else if ((!displayUpper || !displayLower) && Array.isArray(g.std) && g.std.length === rawMean.length) {
+                    displayUpper = rawMean.map((m, idx) => m + Math.max(0, Number(g.std[idx]) || 0));
+                    displayLower = rawMean.map((m, idx) => m - Math.max(0, Number(g.std[idx]) || 0));
                 }
-                if (rawStd) {
-                    const smoothStd = smoothArray1D(rawStd, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
-                        .map((v) => Math.max(0, v));
-                    displayUpper = displayMean.map((m, idx) => m + smoothStd[idx]);
-                    displayLower = displayMean.map((m, idx) => m - smoothStd[idx]);
-                }
-            } else if ((!displayUpper || !displayLower) && Array.isArray(g.std) && g.std.length === rawMean.length) {
-                displayUpper = rawMean.map((m, idx) => m + Math.max(0, Number(g.std[idx]) || 0));
-                displayLower = rawMean.map((m, idx) => m - Math.max(0, Number(g.std[idx]) || 0));
             }
 
             // 1. Faded / transparent individual waveforms
@@ -3101,7 +3351,7 @@
                 });
             }
 
-            // 2. Standard deviation confidence band (±1σ)
+            // 2. Standard deviation confidence band (±1σ around Mean)
             if (showStd && displayUpper && displayLower) {
                 const boundColor = isMultiGroup ? gColor : singleBoundColor;
                 const boundOpacity = isMultiGroup ? 0.45 : 0.6;
@@ -3133,42 +3383,224 @@
                 });
             }
 
-            // Optional faint raw mean ghost when smoothing is enabled
-            if (isSmoothed && smoothCfg.showRawGhost) {
-                seriesList.push({
-                    name: isMultiGroup ? `${gLabel} Raw Mean` : "Raw Mean (Unsmoothed)",
-                    type: "line",
-                    data: xCoords.map((xVal, idx) => [xVal, rawMean[idx]]),
-                    color: gColor,
-                    opacity: isMultiGroup ? 0.30 : 0.35,
-                    lineWidth: 1,
-                    enableMouseTracking: false,
-                    showInLegend: !isMultiGroup,
-                    zIndex: 50,
-                    marker: { enabled: false },
-                    custom: { academicRole: "faded_sample", academicGroupKey: groupKey }
-                });
-            }
+            // 3. Prominent Group Pulse Shape(s) (Mean / Median / Mode)
+            activeStats.forEach((stat) => {
+                const rawArr = stat === "median" ? g.median : (stat === "mode" ? g.mode : g.mean);
+                if (!Array.isArray(rawArr) || rawArr.length === 0) return;
 
-            // 3. Prominent Group Average
-            const meanPoints = xCoords.map((xVal, idx) => [xVal, displayMean[idx]]);
-            const meanName = isMultiGroup
-                ? `${gLabel} (N=${g.sample_count}${smoothTag})`
-                : (groupKey === "pooled"
-                    ? `${gLabel} (N=${g.sample_count}${smoothTag})`
-                    : `Group Mean (N=${g.sample_count}${smoothTag})`);
-            seriesList.push({
-                name: meanName,
-                type: "line",
-                data: meanPoints,
-                color: gColor,
-                dashStyle: "Solid",
-                lineWidth: 2.5,
-                zIndex: 100,
-                marker: { enabled: false },
-                custom: { academicRole: "mean", academicGroupKey: groupKey }
+                const statLabel = statLabelMap[stat] || "Mean";
+                const statXCoords = xVals.length === rawArr.length ? xVals : rawArr.map((_, idx) => idx);
+                const displayArr = (stat === "mean" && displayMean.length === rawArr.length)
+                    ? displayMean
+                    : (isSmoothed
+                        ? smoothArray1D(rawArr, smoothCfg.method, smoothCfg.windowLength, smoothCfg.polyOrder)
+                        : rawArr);
+
+                // Optional faint raw ghost when smoothing is enabled (primary active stat only)
+                if (isSmoothed && smoothCfg.showRawGhost && stat === activeStats[0]) {
+                    seriesList.push({
+                        name: isMultiGroup ? `${gLabel} Raw ${statLabel}` : `Raw ${statLabel} (Unsmoothed)`,
+                        type: "line",
+                        data: statXCoords.map((xVal, idx) => [xVal, rawArr[idx]]),
+                        color: gColor,
+                        opacity: isMultiGroup ? 0.30 : 0.35,
+                        lineWidth: 1,
+                        enableMouseTracking: false,
+                        showInLegend: !isMultiGroup,
+                        zIndex: 50,
+                        marker: { enabled: false },
+                        custom: { academicRole: "faded_sample", academicGroupKey: groupKey }
+                    });
+                }
+
+                let dashStyle = "Solid";
+                let lineWidth = 2.5;
+                let zIndex = 100;
+                if (activeStats.length > 1) {
+                    if (stat === "median") {
+                        dashStyle = "Dash";
+                        lineWidth = 2.2;
+                        zIndex = 98;
+                    } else if (stat === "mode") {
+                        dashStyle = "ShortDot";
+                        lineWidth = 2.2;
+                        zIndex = 96;
+                    }
+                }
+
+                let seriesName;
+                if (activeStats.length === 1 && stat === "mean") {
+                    seriesName = isMultiGroup
+                        ? `${gLabel} (N=${g.sample_count}${smoothTag})`
+                        : (groupKey === "pooled"
+                            ? `${gLabel} (N=${g.sample_count}${smoothTag})`
+                            : `Group Mean (N=${g.sample_count}${smoothTag})`);
+                } else {
+                    seriesName = !isMultiGroup
+                        ? `Group ${statLabel} (N=${g.sample_count}${smoothTag})`
+                        : `${gLabel} · ${statLabel} (N=${g.sample_count}${smoothTag})`;
+                }
+
+                seriesList.push({
+                    name: seriesName,
+                    type: "line",
+                    data: statXCoords.map((xVal, idx) => [xVal, displayArr[idx]]),
+                    color: gColor,
+                    dashStyle,
+                    lineWidth,
+                    zIndex,
+                    marker: { enabled: false },
+                    custom: {
+                        academicRole: stat,
+                        academicGroupKey: groupKey,
+                        academicGroupLabel: `${gLabel} (N=${g.sample_count})`,
+                        academicStat: stat
+                    }
+                });
             });
         });
+
+        // Store lightweight chart descriptor for 1-click Academic Grid Export
+        lastOverlayChartSpec = {
+            userOptions: {
+                chart: { type: "line" },
+                xAxis: { title: { text: "Time Points / Sequence Index" } },
+                yAxis: { title: { text: "Signal Amplitude" } }
+            },
+            title: { textStr: "" },
+            subtitle: { textStr: "" },
+            xAxis: [{ axisTitle: { textStr: "Time Points / Sequence Index" } }],
+            yAxis: [{ axisTitle: { textStr: "Signal Amplitude" } }],
+            legend: { options: { enabled: true } },
+            series: seriesList.map((s) => ({
+                name: s.name,
+                type: s.type || "line",
+                visible: true,
+                color: s.color,
+                options: s,
+                userOptions: s
+            }))
+        };
+
+        if (wfViewLayout === "grid" && wfClusterMode !== "pooled" && gridContainer) {
+            if (chartContainer) chartContainer.style.display = "none";
+            gridContainer.style.display = "grid";
+
+            const nGroups = groups.length;
+            let cols;
+            if (wfLiveGridCols === "auto" || !wfLiveGridCols) {
+                cols = nGroups <= 1 ? 1 : (nGroups <= 4 ? 2 : (nGroups <= 9 ? 3 : 4));
+            } else {
+                cols = Math.max(1, Math.min(nGroups, parseInt(wfLiveGridCols, 10) || 2));
+            }
+            gridContainer.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+
+            // Compute shared Y range if enabled
+            let sharedYMin = null;
+            let sharedYMax = null;
+            if (wfLiveGridSharedY) {
+                let lo = Infinity;
+                let hi = -Infinity;
+                seriesList.forEach((s) => {
+                    if (!Array.isArray(s.data)) return;
+                    s.data.forEach((pt) => {
+                        const yv = Array.isArray(pt) ? Number(pt[1]) : Number(pt && pt.y);
+                        if (Number.isFinite(yv)) {
+                            if (yv < lo) lo = yv;
+                            if (yv > hi) hi = yv;
+                        }
+                    });
+                });
+                if (Number.isFinite(lo) && Number.isFinite(hi)) {
+                    const span = hi - lo;
+                    const pad = span > 0 ? span * 0.05 : Math.max(0.1, Math.abs(hi) * 0.1 || 1);
+                    sharedYMin = lo - pad;
+                    sharedYMax = hi + pad;
+                }
+            }
+
+            // Group seriesList by academicGroupKey
+            const seriesByGroup = new Map();
+            seriesList.forEach((s) => {
+                const gk = (s.custom && s.custom.academicGroupKey) || "default";
+                if (!seriesByGroup.has(gk)) seriesByGroup.set(gk, []);
+                seriesByGroup.get(gk).push(s);
+            });
+
+            const letters = "abcdefghijklmnopqrstuvwxyz";
+            groups.forEach((g, idx) => {
+                const gk = g.group_key || (g.cluster_label !== null && g.cluster_label !== undefined ? `cluster_${g.cluster_label}` : "pooled");
+                const gColor = (g.cluster_label !== null && g.cluster_label !== undefined && pcaVis)
+                    ? pcaVis.getClusterColor(Number(g.cluster_label))
+                    : "#0090ff";
+                const gLabel = (g.cluster_label !== null && g.cluster_label !== undefined)
+                    ? formatClusterDisplayName(Number(g.cluster_label))
+                    : (g.label || "Group");
+                const panelTag = idx < 26 ? `(${letters[idx]})` : `(${letters[Math.floor(idx / 26) - 1]}${letters[idx % 26]})`;
+                const gst = g.stats || {};
+                const pStat = activeStats[0] || "mean";
+                const pkVal = pStat === "median" ? gst.peak_median : (pStat === "mode" ? gst.peak_mode : gst.peak_mean);
+                const sdVal = gst.overall_std;
+
+                const card = document.createElement("div");
+                card.className = "wf-subplot-card";
+                card.innerHTML = `
+                    <div class="wf-subplot-header">
+                        <div class="row gap-2 align-items-center">
+                            <span class="swatch" style="background: ${escapeHtmlSafe(gColor)};"></span>
+                            <strong>${escapeHtmlSafe(panelTag)} ${escapeHtmlSafe(gLabel)}</strong>
+                            <span class="badge mono">N=${Number(g.sample_count || 0)}</span>
+                        </div>
+                        <span class="text-xs text-muted mono">Peak ${pkVal != null ? Number(pkVal).toFixed(2) : "—"} · &sigma; ${sdVal != null ? Number(sdVal).toFixed(2) : "—"}</span>
+                    </div>
+                `;
+                const cellChartEl = document.createElement("div");
+                cellChartEl.className = "wf-subplot-chart";
+                card.appendChild(cellChartEl);
+                gridContainer.appendChild(card);
+
+                const cellSeries = (seriesByGroup.get(gk) || []).map((s) => ({
+                    ...s,
+                    showInLegend: activeStats.length > 1 && ["mean", "median", "mode"].includes(s.custom && s.custom.academicRole)
+                }));
+                const yAxisCfg = { title: { text: idx % cols === 0 ? "Amplitude" : null } };
+                if (sharedYMin !== null && sharedYMax !== null) {
+                    yAxisCfg.min = sharedYMin;
+                    yAxisCfg.max = sharedYMax;
+                }
+                const ch = Highcharts.chart(cellChartEl, {
+                    chart: {
+                        type: "line",
+                        zoomType: "x",
+                        panning: true,
+                        panKey: "shift",
+                        spacing: [6, 8, 6, 4]
+                    },
+                    title: { text: null },
+                    xAxis: { title: { text: null } },
+                    yAxis: yAxisCfg,
+                    legend: {
+                        enabled: activeStats.length > 1,
+                        itemStyle: { fontSize: "10px" }
+                    },
+                    tooltip: {
+                        valueDecimals: 4,
+                        shared: true
+                    },
+                    plotOptions: {
+                        series: {
+                            marker: { enabled: false }
+                        }
+                    },
+                    series: cellSeries
+                });
+                clusterGridCharts.push(ch);
+            });
+            return;
+        }
+
+        if (gridContainer) gridContainer.style.display = "none";
+        if (chartContainer) chartContainer.style.display = "";
 
         clusterGroupChart = Highcharts.chart("cluster-group-chart", {
             chart: {

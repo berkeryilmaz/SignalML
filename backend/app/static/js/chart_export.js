@@ -326,14 +326,20 @@
         });
     }
 
+    function isPrimaryStatRole(role) {
+        return role === "mean" || role === "median" || role === "mode";
+    }
+
     function resolveAcademicRole(so, s) {
         var role = (so && so.custom && so.custom.academicRole) ||
             (s && s.options && s.options.custom && s.options.custom.academicRole) || null;
         if (role) return role;
         var nm = String((so && so.name) || (s && s.name) || "");
-        if (/Group Mean/i.test(nm)) return "mean";
         if (/\+1\u03c3/.test(nm)) return "std_upper";
         if (/-1\u03c3/.test(nm)) return "std_lower";
+        if (/Group Median|\bMedian\b/i.test(nm)) return "median";
+        if (/Group Mode|\bMode\b/i.test(nm)) return "mode";
+        if (/Group Mean|\bMean\b/i.test(nm)) return "mean";
         return null;
     }
 
@@ -682,10 +688,10 @@
             plotShadow: false,
             shadow: false,
             animation: false,
-            spacingTop: 8,
-            spacingRight: 10,
-            spacingBottom: 6,
-            spacingLeft: 6,
+            spacingTop: o._isGridCell ? 4 : 8,
+            spacingRight: o._isGridCell ? 6 : 10,
+            spacingBottom: o._isGridCell ? 4 : 6,
+            spacingLeft: o._isGridCell ? 4 : 6,
             plotBorderWidth: o.frame ? 1 : 0,
             plotBorderColor: "#000000",
             style: { fontFamily: ff, fontSize: fpx + "px", color: "#000000" }
@@ -693,7 +699,7 @@
 
         base.title = H.merge(base.title || {}, {
             text: o.title || "",
-            style: H.merge(textStyle, { fontSize: (fpx * 1.15) + "px", fontWeight: "bold" })
+            style: H.merge(textStyle, { fontSize: (fpx * (o._isGridCell ? 1.02 : 1.15)) + "px", fontWeight: "bold" })
         });
         base.subtitle = H.merge(base.subtitle || {}, {
             text: o.subtitle || "",
@@ -728,6 +734,18 @@
             : toArray(u.yAxis);
         base.xAxis = liveX.map(function (a, i) { return axisOverride(a, o.xLabel, i === 0); });
         base.yAxis = liveY.map(function (a, i) { return axisOverride(a, o.yLabel, i === 0); });
+        if (o._sharedXRange && base.xAxis && base.xAxis[0] && !base.xAxis[0].categories) {
+            base.xAxis[0].min = o._sharedXRange[0];
+            base.xAxis[0].max = o._sharedXRange[1];
+            base.xAxis[0].startOnTick = false;
+            base.xAxis[0].endOnTick = false;
+        }
+        if (o._sharedYRange && base.yAxis && base.yAxis[0]) {
+            base.yAxis[0].min = o._sharedYRange[0];
+            base.yAxis[0].max = o._sharedYRange[1];
+            base.yAxis[0].startOnTick = false;
+            base.yAxis[0].endOnTick = false;
+        }
 
         var legendOpt = { itemStyle: textStyle, itemHoverStyle: textStyle, itemHiddenStyle: { color: "#999999" },
             backgroundColor: "#FFFFFF", borderWidth: 0, floating: false, x: 0, y: 0, shadow: false };
@@ -776,6 +794,7 @@
                     idx: groupKeys.length,
                     hasStdUpper: false,
                     hasStdLower: false,
+                    statRoles: [],
                     originalMeanColor: null,
                     fallbackColor: null,
                     stdUpperData: null,
@@ -786,8 +805,11 @@
             }
             if (r === "std_upper") info.hasStdUpper = true;
             else if (r === "std_lower") info.hasStdLower = true;
-            else if (r === "mean" && !info.originalMeanColor) {
-                info.originalMeanColor = uo.color || s.color || null;
+            else if (isPrimaryStatRole(r)) {
+                if (info.statRoles.indexOf(r) === -1) info.statRoles.push(r);
+                if (!info.originalMeanColor) {
+                    info.originalMeanColor = uo.color || s.color || null;
+                }
             } else if (!info.fallbackColor) {
                 info.fallbackColor = uo.color || s.color || null;
             }
@@ -881,7 +903,9 @@
                 so.marker = { enabled: false };
                 so.showInLegend = false;
                 so.zIndex = 1;
-                if (isMultiGroup) {
+                if (o._cellPaletteColor) {
+                    so.color = gray ? "#999999" : o._cellPaletteColor;
+                } else if (isMultiGroup) {
                     so.color = gray ? "#808080" : (pal ? pal[gIdx % pal.length] : groupOriginalColor);
                 } else {
                     so.color = gray ? "#999999" : (pal ? pal[0] : so.color);
@@ -904,28 +928,55 @@
                 return so;
             }
 
-            if (role === "mean") {
+            if (isPrimaryStatRole(role)) {
                 if (pal) {
                     data = stripPointColors(data);
                     ["negativeColor", "fillColor", "lineColor", "borderColor"].forEach(function (k) { delete so[k]; });
                     delete so.zones;
                 }
                 so.data = data;
-                so.dashStyle = (isMultiGroup && gray) ? GRAY_DASHES[gIdx % GRAY_DASHES.length] : "Solid";
                 so.marker = { enabled: false };
-                so.lineWidth = Math.max(Number(so.lineWidth) || 2, 2);
-                if (isMultiGroup) {
+                if (gInfo && gInfo.statRoles.length > 1) {
+                    if (role === "mean") {
+                        so.dashStyle = "Solid";
+                        so.lineWidth = Math.max(Number(so.lineWidth) || 2, 2);
+                        so.zIndex = 100;
+                    } else if (role === "median") {
+                        so.dashStyle = "Dash";
+                        so.lineWidth = Math.max(Number(so.lineWidth) || 1.8, 1.8);
+                        so.zIndex = 98;
+                    } else {
+                        so.dashStyle = "ShortDot";
+                        so.lineWidth = Math.max(Number(so.lineWidth) || 1.8, 1.8);
+                        so.zIndex = 96;
+                    }
+                } else {
+                    so.dashStyle = (isMultiGroup && gray && !o._isGridCell) ? GRAY_DASHES[gIdx % GRAY_DASHES.length] : "Solid";
+                    so.lineWidth = Math.max(Number(so.lineWidth) || 2, 2);
+                    so.zIndex = 100;
+                }
+                if (o._cellPaletteColor) {
+                    so.color = gray ? "#000000" : o._cellPaletteColor;
+                } else if (isMultiGroup) {
                     so.color = gray ? "#000000" : (pal ? pal[gIdx % pal.length] : groupOriginalColor);
                 } else {
                     so.color = gray ? "#000000" : (pal ? pal[0] : so.color);
                 }
-                so.zIndex = 100;
                 paletteIdx++;
                 return so;
             }
 
             var idx = paletteIdx++;
-            if (pal) {
+            if (o._cellPaletteColor) {
+                if (pal) {
+                    data = stripPointColors(data);
+                    ["negativeColor", "fillColor", "lineColor", "borderColor"].forEach(function (k) { delete so[k]; });
+                    delete so.zones;
+                    if (so.marker) { delete so.marker.fillColor; delete so.marker.lineColor; }
+                    if (/area/.test(s.type)) so.fillOpacity = 0.25;
+                }
+                so.color = gray ? "#000000" : o._cellPaletteColor;
+            } else if (pal) {
                 data = stripPointColors(data);
                 so.color = pal[idx % pal.length];
                 ["negativeColor", "fillColor", "lineColor", "borderColor"].forEach(function (k) { delete so[k]; });
@@ -979,7 +1030,9 @@
                 base._academicStdBands = bands;
             }
         } else if (singleHasStdPair && singleInfo && singleInfo.stdUpperData && singleInfo.stdLowerData) {
-            var bandColor = gray ? "#808080" : (pal ? pal[0] : (singleOriginalMeanColor || "#0072B2"));
+            var bandColor = gray
+                ? "#808080"
+                : (o._cellPaletteColor || (pal ? pal[0] : (singleOriginalMeanColor || "#0072B2")));
             base.series.push({
                 type: "area",
                 name: "\u00b11\u03c3",
@@ -1013,6 +1066,348 @@
         return base;
     }
 
+    var gridRenderSeq = 0;
+
+    function panelLetter(idx) {
+        var n = idx;
+        var out = "";
+        do {
+            out = String.fromCharCode(97 + (n % 26)) + out;
+            n = Math.floor(n / 26) - 1;
+        } while (n >= 0);
+        return out;
+    }
+
+    function detectExportGroups(chart) {
+        var liveSeries = (chart && chart.series ? chart.series : []).filter(function (s) {
+            return s && s.visible !== false && !(s.options && s.options.isInternal) &&
+                !(s.options && /navigator/i.test(String(s.options.id || "")));
+        });
+        if (!liveSeries.length) return [];
+
+        var hasAnyRole = false;
+        for (var i = 0; i < liveSeries.length; i++) {
+            var s = liveSeries[i];
+            var uo = s.userOptions || {};
+            var data = (s.options && s.options.data && s.options.data.length)
+                ? s.options.data : zipSeriesData(s);
+            if (isHeatmapSeries(uo, s, data)) return [];
+            if (resolveAcademicRole(uo, s)) hasAnyRole = true;
+        }
+
+        if (hasAnyRole) {
+            var ordered = [];
+            var map = {};
+            for (var j = 0; j < liveSeries.length; j++) {
+                var sr = liveSeries[j];
+                var suo = sr.userOptions || {};
+                var role = resolveAcademicRole(suo, sr);
+                var gk = resolveAcademicGroupKey(suo, sr);
+                var grp = map[gk];
+                if (!grp) {
+                    grp = {
+                        key: gk,
+                        label: "",
+                        series: [],
+                        hasStdUpper: false,
+                        hasStdLower: false,
+                        hasStdPair: false,
+                        _explicitLabel: null,
+                        _primaryName: null
+                    };
+                    map[gk] = grp;
+                    ordered.push(grp);
+                }
+                grp.series.push(sr);
+                if (role === "std_upper") grp.hasStdUpper = true;
+                else if (role === "std_lower") grp.hasStdLower = true;
+                var customLabel = (suo.custom && suo.custom.academicGroupLabel) ||
+                    (sr.options && sr.options.custom && sr.options.custom.academicGroupLabel) || null;
+                if (customLabel && !grp._explicitLabel) grp._explicitLabel = String(customLabel);
+                if (isPrimaryStatRole(role) && !grp._primaryName) {
+                    grp._primaryName = String(suo.name || sr.name || "");
+                }
+            }
+            return ordered.map(function (g, idx) {
+                var lbl = g._explicitLabel;
+                if (!lbl) {
+                    var rawName = g._primaryName || (g.series[0] && g.series[0].name) || ("Group " + (idx + 1));
+                    var stripped = String(rawName)
+                        .replace(/\s*\u00b7\s*(?:Mean|Median|Mode)(?:\s*\([^)]*\))?\s*$/i, "")
+                        .trim();
+                    lbl = stripped || String(rawName);
+                }
+                return {
+                    key: g.key,
+                    label: lbl,
+                    series: g.series,
+                    hasStdPair: !!(g.hasStdUpper && g.hasStdLower)
+                };
+            });
+        }
+
+        return liveSeries.map(function (s, idx) {
+            return {
+                key: "s_" + idx,
+                label: s.name || ("Series " + (idx + 1)),
+                series: [s],
+                hasStdPair: false
+            };
+        });
+    }
+
+    function extractSvgInner(svgEl) {
+        var clone = svgEl.cloneNode(true);
+        var junk = clone.querySelectorAll(
+            ".highcharts-tooltip, .highcharts-button, .highcharts-credits, .highcharts-crosshair, .highcharts-label-box.highcharts-tooltip-box"
+        );
+        for (var i = 0; i < junk.length; i++) {
+            if (junk[i].parentNode) junk[i].parentNode.removeChild(junk[i]);
+        }
+        var raw = (typeof XMLSerializer !== "undefined")
+            ? new XMLSerializer().serializeToString(clone)
+            : (clone.outerHTML || "");
+        return raw.replace(/^<svg\b[^>]*>/i, "").replace(/<\/svg>\s*$/i, "");
+    }
+
+    function namespaceSvgIds(svgFragment, prefix) {
+        return svgFragment
+            .replace(/\bid="([^"]+)"/g, 'id="' + prefix + '$1"')
+            .replace(/url\((['"]?)#([^)'"]+)\1\)/g, "url($1#" + prefix + "$2$1)")
+            .replace(/\b(xlink:href|href)="#([^"]+)"/g, '$1="#' + prefix + '$2"');
+    }
+
+    function renderHighchartsGridSvg(chart, o, dim) {
+        var groups = detectExportGroups(chart);
+        var n = groups.length;
+        var W = dim.widthPx;
+        var Hh = dim.heightPx;
+        var fpx = o.fontPt * CSS_DPI / 72;
+        var ff = FONT_STACKS[o.font] || FONT_STACKS.serif;
+        var gray = o.palette === "gray";
+        var pal = PALETTES[o.palette] && PALETTES[o.palette].colors;
+
+        var cols;
+        if (o.gridCols === "auto" || !o.gridCols) {
+            cols = (n <= 2 ? n : (n <= 4 ? 2 : (n <= 9 ? 3 : 4)));
+        } else {
+            cols = Math.max(1, Math.min(n, parseInt(o.gridCols, 10) || 2));
+        }
+        var rows = Math.ceil(n / cols);
+
+        var pad = 10;
+        var topY = pad;
+        var bottomY = Hh - pad;
+
+        var titleY = null;
+        var subtitleY = null;
+        if (o.title) {
+            topY += fpx * 1.15;
+            titleY = topY;
+            topY += fpx * 0.45;
+        }
+        if (o.subtitle) {
+            topY += fpx * 1.05;
+            subtitleY = topY;
+            topY += fpx * 0.4;
+        }
+
+        // Detect active stat line styles and ±1σ bands across all groups for shared legend
+        var hasMean = false, hasMedian = false, hasMode = false, hasAnyStdPair = false;
+        for (var gi0 = 0; gi0 < groups.length; gi0++) {
+            if (groups[gi0].hasStdPair) hasAnyStdPair = true;
+            var gs0 = groups[gi0].series;
+            for (var si0 = 0; si0 < gs0.length; si0++) {
+                var r0 = resolveAcademicRole(gs0[si0].userOptions || {}, gs0[si0]);
+                if (r0 === "mean") hasMean = true;
+                else if (r0 === "median") hasMedian = true;
+                else if (r0 === "mode") hasMode = true;
+            }
+        }
+        var statCount = (hasMean ? 1 : 0) + (hasMedian ? 1 : 0) + (hasMode ? 1 : 0);
+        var legendItems = [];
+        if (o.legend !== "hidden") {
+            if (hasMean) legendItems.push({ kind: "line", label: "Mean", dash: "" });
+            if (hasMedian) legendItems.push({ kind: "line", label: "Median", dash: statCount > 1 ? "5,3" : "" });
+            if (hasMode) legendItems.push({ kind: "line", label: "Mode", dash: statCount > 1 ? "2,2" : "" });
+            if (hasAnyStdPair) legendItems.push({ kind: "band", label: "\u00b11\u03c3" });
+        }
+
+        var legendBandY = null;
+        if (legendItems.length > 0) {
+            var legendH = fpx * 1.6 + 4;
+            if (o.legend === "top") {
+                legendBandY = topY;
+                topY += legendH;
+            } else {
+                bottomY -= legendH;
+                legendBandY = bottomY;
+            }
+        }
+
+        var gapX = 8;
+        var gapY = 8;
+        var availW = Math.max(60, W - 2 * pad);
+        var availH = Math.max(60, bottomY - topY);
+        var cellW = Math.max(40, (availW - gapX * (cols - 1)) / cols);
+        var cellH = Math.max(40, (availH - gapY * (rows - 1)) / rows);
+
+        // Shared Y (and X) scales across all subplot cells
+        var sharedYRange = null;
+        var sharedXRange = null;
+        if (o.gridSharedY !== false) {
+            var yMin = Infinity, yMax = -Infinity;
+            var xMin = Infinity, xMax = -Infinity;
+            for (var gi = 0; gi < groups.length; gi++) {
+                var gSeries = groups[gi].series;
+                for (var si = 0; si < gSeries.length; si++) {
+                    var s = gSeries[si];
+                    var rawData = (s.options && s.options.data && s.options.data.length)
+                        ? s.options.data : zipSeriesData(s);
+                    var pairs = extractXYPairs(rawData);
+                    for (var pi = 0; pi < pairs.length; pi++) {
+                        var px = pairs[pi][0], py = pairs[pi][1];
+                        if (isFinite(px)) {
+                            if (px < xMin) xMin = px;
+                            if (px > xMax) xMax = px;
+                        }
+                        if (isFinite(py)) {
+                            if (py < yMin) yMin = py;
+                            if (py > yMax) yMax = py;
+                        }
+                    }
+                }
+            }
+            if (isFinite(yMin) && isFinite(yMax)) {
+                var ySpan = yMax - yMin;
+                var yPad = ySpan > 0 ? ySpan * 0.05 : (Math.abs(yMin) * 0.05 || 1);
+                sharedYRange = [yMin - yPad, yMax + yPad];
+            }
+            if (isFinite(xMin) && isFinite(xMax) && xMax > xMin) {
+                sharedXRange = [xMin, xMax];
+            }
+        }
+
+        var gridSeq = ++gridRenderSeq;
+        var cellFontPt = Math.max(7, o.fontPt * (cols >= 3 ? 0.85 : 0.92));
+
+        var out = [];
+        out.push('<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n');
+        out.push('<svg xmlns="' + SVG_NS + '" xmlns:xlink="' + XLINK_NS + '" version="1.1" width="' + dim.widthAttr +
+            '" height="' + dim.heightAttr + '" viewBox="0 0 ' + num(W) + ' ' + num(Hh) + '">');
+        out.push('<rect x="0" y="0" width="' + num(W) + '" height="' + num(Hh) + '" fill="#FFFFFF"/>');
+
+        if (o.title && titleY != null) {
+            out.push('<text x="' + num(W / 2) + '" y="' + num(titleY) + '" text-anchor="middle" font-family="' +
+                escXml(ff) + '" font-size="' + num(fpx * 1.15) + 'px" font-weight="bold" fill="#000000">' +
+                escXml(o.title) + "</text>");
+        }
+        if (o.subtitle && subtitleY != null) {
+            out.push('<text x="' + num(W / 2) + '" y="' + num(subtitleY) + '" text-anchor="middle" font-family="' +
+                escXml(ff) + '" font-size="' + num(fpx) + 'px" fill="#000000">' +
+                escXml(o.subtitle) + "</text>");
+        }
+
+        if (legendItems.length > 0 && legendBandY != null) {
+            var lgFontPx = fpx * 0.92;
+            var itemGap = 14;
+            var swatchW = 18;
+            var swatchGap = 5;
+            var itemWidths = legendItems.map(function (it) {
+                return swatchW + swatchGap + it.label.length * lgFontPx * 0.58;
+            });
+            var totalW = 0;
+            for (var li = 0; li < itemWidths.length; li++) {
+                totalW += itemWidths[li] + (li > 0 ? itemGap : 0);
+            }
+            var curX = (W - totalW) / 2;
+            var midY = legendBandY + (fpx * 1.6) / 2;
+            out.push('<g class="cex-grid-legend">');
+            for (var lj = 0; lj < legendItems.length; lj++) {
+                var item = legendItems[lj];
+                if (item.kind === "line") {
+                    out.push('<line x1="' + num(curX) + '" y1="' + num(midY) + '" x2="' + num(curX + swatchW) +
+                        '" y2="' + num(midY) + '" stroke="#000000" stroke-width="2"' +
+                        (item.dash ? ' stroke-dasharray="' + item.dash + '"' : "") + "/>");
+                } else {
+                    var boxH = Math.max(8, lgFontPx * 0.85);
+                    var swCol = gray ? "#808080" : "#6b7280";
+                    out.push('<rect x="' + num(curX) + '" y="' + num(midY - boxH / 2) + '" width="' + num(swatchW) +
+                        '" height="' + num(boxH) + '" fill="' + swCol + '" fill-opacity="0.28" stroke="' + swCol +
+                        '" stroke-width="0.6"/>');
+                }
+                out.push('<text x="' + num(curX + swatchW + swatchGap) + '" y="' + num(midY) +
+                    '" dominant-baseline="central" font-family="' + escXml(ff) + '" font-size="' + num(lgFontPx) +
+                    'px" fill="#000000">' + escXml(item.label) + "</text>");
+                curX += itemWidths[lj] + itemGap;
+            }
+            out.push("</g>");
+        }
+
+        for (var pIdx = 0; pIdx < n; pIdx++) {
+            var grp = groups[pIdx];
+            var row = Math.floor(pIdx / cols);
+            var col = pIdx % cols;
+            var cellX = pad + col * (cellW + gapX);
+            var cellY = topY + row * (cellH + gapY);
+            var panelTitle = (o.gridPanelLabels !== false ? "(" + panelLetter(pIdx) + ") " : "") + grp.label;
+            var cellColor = gray ? "#000000" : (pal ? pal[pIdx % pal.length] : null);
+
+            var synthChart = {
+                userOptions: chart.userOptions,
+                series: grp.series,
+                xAxis: chart.xAxis,
+                yAxis: chart.yAxis,
+                title: chart.title,
+                subtitle: chart.subtitle,
+                legend: chart.legend
+            };
+            var cellOpts = Object.assign({}, o, {
+                title: panelTitle,
+                subtitle: "",
+                legend: "hidden",
+                xLabel: (pIdx + cols >= n) ? o.xLabel : "",
+                yLabel: (col === 0) ? o.yLabel : "",
+                fontPt: cellFontPt,
+                _isGridCell: true,
+                _cellPaletteColor: cellColor,
+                _sharedYRange: sharedYRange,
+                _sharedXRange: sharedXRange
+            });
+
+            var holder = document.createElement("div");
+            holder.setAttribute("data-chart-export-clone", "1");
+            holder.setAttribute("aria-hidden", "true");
+            holder.style.cssText = "position:fixed;left:-30000px;top:0;pointer-events:none;width:" +
+                Math.round(cellW) + "px;height:" + Math.round(cellH) + "px;";
+            document.body.appendChild(holder);
+            var clone = null;
+            var cellInner = "";
+            try {
+                var cloneOpts = buildCloneOptions(synthChart, cellOpts, cellW, cellH);
+                var stdBands = cloneOpts._academicStdBands || null;
+                delete cloneOpts._academicStdBands;
+                delete cloneOpts._academicHeatmap;
+                clone = Highcharts.chart(holder, cloneOpts);
+                var svgEl = chartSvgElement(clone);
+                if (!svgEl) throw new Error("Offscreen cell render failed");
+                if (stdBands && stdBands.length) {
+                    injectStdBandsIntoSvg(clone, svgEl, stdBands);
+                }
+                cellInner = namespaceSvgIds(extractSvgInner(svgEl), "cexg" + gridSeq + "_p" + pIdx + "_");
+            } finally {
+                try { if (clone) clone.destroy(); } catch (e) { /* ignore */ }
+                if (holder.parentNode) holder.parentNode.removeChild(holder);
+            }
+
+            out.push('<g class="cex-grid-cell" data-panel-index="' + pIdx + '" transform="translate(' +
+                num(cellX) + ", " + num(cellY) + ')">' + cellInner + "</g>");
+        }
+
+        out.push("</svg>");
+        return out.join("");
+    }
+
     function highchartsSource(chart) {
         function titleOf(x) { return x && x.textStr ? plainText(x.textStr) : ""; }
         function legendDefault() {
@@ -1026,6 +1421,7 @@
             kind: "highcharts",
             name: chartBaseName(chart),
             is3d: false,
+            groupCount: function () { return detectExportGroups(chart).length; },
             defaults: function () {
                 return {
                     title: titleOf(chart.title),
@@ -1036,6 +1432,9 @@
                 };
             },
             render: function (o, dim) {
+                if (o.layout === "grid" && detectExportGroups(chart).length > 1) {
+                    return renderHighchartsGridSvg(chart, o, dim);
+                }
                 var holder = document.createElement("div");
                 holder.setAttribute("data-chart-export-clone", "1");
                 holder.setAttribute("aria-hidden", "true");
@@ -1375,7 +1774,16 @@
         '<div class="cex-row2"><label class="cex-check"><input type="checkbox" id="cex-frame" checked> Plot box frame</label>' +
         '<label class="cex-check"><input type="checkbox" id="cex-grid"> Light dashed gridlines</label></div>' +
         '<label>Legend<select id="cex-legend"><option value="top">Top</option><option value="bottom">Bottom</option>' +
-        '<option value="right">Right</option><option value="hidden">Hidden</option></select></label></fieldset>' +
+        '<option value="right">Right</option><option value="hidden">Hidden</option></select></label>' +
+        '<label id="cex-layout-row">Layout<select id="cex-layout"><option value="overlay">Overlay (Single Plot)</option>' +
+        '<option value="grid">Grid (Subplots)</option></select></label>' +
+        '<div id="cex-grid-opts" style="display:none">' +
+        '<label>Grid columns<select id="cex-grid-cols"><option value="auto">Auto</option><option value="1">1 column</option>' +
+        '<option value="2">2 columns</option><option value="3">3 columns</option><option value="4">4 columns</option></select></label>' +
+        '<div class="cex-row2"><label class="cex-check"><input type="checkbox" id="cex-grid-shared-y" checked> Shared Y-axis</label>' +
+        '<label class="cex-check"><input type="checkbox" id="cex-grid-panel-labels" checked> Panel labels (a), (b)</label></div>' +
+        '<label class="cex-check"><input type="checkbox" id="cex-grid-auto-size" checked> Auto width &amp; height for subplots</label>' +
+        '</div></fieldset>' +
         '<fieldset class="cex-fs"><legend>Labels</legend>' +
         '<label>Title<input type="text" id="cex-ftitle"></label>' +
         '<label>Subtitle<input type="text" id="cex-fsub"></label>' +
@@ -1388,6 +1796,37 @@
         '<button type="button" class="btn btn-primary btn-sm" id="cex-go" data-cex="export">Export</button></div></div>';
 
     function $(id) { return document.getElementById(id); }
+
+    function computeAutoGridDimensions(groupCount, gridCols, opts) {
+        var n = Math.max(1, parseInt(groupCount, 10) || 1);
+        var cols;
+        if (!gridCols || gridCols === "auto") {
+            cols = n <= 2 ? n : (n <= 4 ? 2 : (n <= 9 ? 3 : 4));
+        } else {
+            cols = Math.max(1, Math.min(n, parseInt(gridCols, 10) || 2));
+        }
+        var rows = Math.ceil(n / cols);
+        var panelW = cols === 1 ? 4.2 : (cols === 2 ? 3.4 : (cols === 3 ? 2.75 : 2.35));
+        var panelH = rows === 1 ? 2.6 : (rows === 2 ? 2.25 : 2.0);
+        var headerExtra = ((opts && opts.title) ? 0.35 : 0) + ((opts && opts.subtitle) ? 0.22 : 0);
+        var legendExtra = (opts && opts.legend && opts.legend !== "hidden") ? 0.35 : 0;
+        var wIn = Math.round(Math.max(3.5, Math.min(16.0, cols * panelW + 0.35)) * 100) / 100;
+        var hIn = Math.round(Math.max(2.4, Math.min(18.0, rows * panelH + headerExtra + legendExtra + 0.25)) * 100) / 100;
+        return { cols: cols, rows: rows, wIn: wIn, hIn: hIn };
+    }
+
+    function applyAutoGridSizeIfEnabled() {
+        if (!state || state.layout !== "grid" || !state.gridAutoSize) return;
+        var gc = (typeof state.source.groupCount === "function")
+            ? state.source.groupCount()
+            : (Number(state.source.groupCount) || 0);
+        if (gc <= 1) return;
+        var auto = computeAutoGridDimensions(gc, state.gridCols, state);
+        state.wIn = auto.wIn;
+        state.hIn = auto.hIn;
+        state.presetKey = "custom";
+        syncSizeInputs();
+    }
 
     function ensureModal() {
         if (modal) return modal;
@@ -1433,6 +1872,10 @@
                 state.presetKey = this.value;
                 state.wIn = PRESETS[this.value].w;
                 state.hIn = PRESETS[this.value].h;
+                if (state.layout === "grid" && state.gridAutoSize) {
+                    state.gridAutoSize = false;
+                    if ($("cex-grid-auto-size")) $("cex-grid-auto-size").checked = false;
+                }
             } else {
                 state.presetKey = "custom";
             }
@@ -1447,6 +1890,10 @@
                 if (hv > 0) state.hIn = hv * mult;
                 state.presetKey = "custom";
                 $("cex-preset").value = "custom";
+                if (state.layout === "grid" && state.gridAutoSize) {
+                    state.gridAutoSize = false;
+                    if ($("cex-grid-auto-size")) $("cex-grid-auto-size").checked = false;
+                }
                 schedulePreview();
             });
         });
@@ -1461,9 +1908,46 @@
         $("cex-palette").addEventListener("change", function () { state.palette = this.value; schedulePreview(); });
         $("cex-frame").addEventListener("change", function () { state.frame = this.checked; schedulePreview(); });
         $("cex-grid").addEventListener("change", function () { state.grid = this.checked; schedulePreview(); });
-        $("cex-legend").addEventListener("change", function () { state.legend = this.value; schedulePreview(); });
+        $("cex-legend").addEventListener("change", function () {
+            state.legend = this.value;
+            applyAutoGridSizeIfEnabled();
+            schedulePreview();
+        });
+        $("cex-layout").addEventListener("change", function () {
+            var prevLayout = state.layout;
+            state.layout = this.value;
+            $("cex-grid-opts").style.display = state.layout === "grid" ? "" : "none";
+            if (state.layout === "grid" && prevLayout !== "grid") {
+                state.prevOverlaySize = { presetKey: state.presetKey, wIn: state.wIn, hIn: state.hIn };
+                applyAutoGridSizeIfEnabled();
+            } else if (state.layout === "overlay" && prevLayout === "grid" && state.prevOverlaySize) {
+                state.presetKey = state.prevOverlaySize.presetKey;
+                state.wIn = state.prevOverlaySize.wIn;
+                state.hIn = state.prevOverlaySize.hIn;
+                syncSizeInputs();
+            }
+            schedulePreview();
+        });
+        $("cex-grid-cols").addEventListener("change", function () {
+            state.gridCols = this.value;
+            applyAutoGridSizeIfEnabled();
+            schedulePreview();
+        });
+        $("cex-grid-shared-y").addEventListener("change", function () { state.gridSharedY = this.checked; schedulePreview(); });
+        $("cex-grid-panel-labels").addEventListener("change", function () { state.gridPanelLabels = this.checked; schedulePreview(); });
+        $("cex-grid-auto-size").addEventListener("change", function () {
+            state.gridAutoSize = this.checked;
+            applyAutoGridSizeIfEnabled();
+            schedulePreview();
+        });
         [["cex-ftitle", "title"], ["cex-fsub", "subtitle"], ["cex-fx", "xLabel"], ["cex-fy", "yLabel"], ["cex-fz", "zLabel"]].forEach(function (p) {
-            $(p[0]).addEventListener("input", function () { state[p[1]] = this.value; schedulePreview(); });
+            $(p[0]).addEventListener("input", function () {
+                state[p[1]] = this.value;
+                if (p[1] === "title" || p[1] === "subtitle") {
+                    applyAutoGridSizeIfEnabled();
+                }
+                schedulePreview();
+            });
         });
         return modal;
     }
@@ -1527,7 +2011,11 @@
             title: state.title, subtitle: state.subtitle,
             xLabel: state.xLabel, yLabel: state.yLabel, zLabel: state.zLabel,
             legend: state.legend, font: state.font, fontPt: state.fontPt,
-            palette: state.palette, frame: state.frame, grid: state.grid
+            palette: state.palette, frame: state.frame, grid: state.grid,
+            layout: state.layout || "overlay",
+            gridCols: state.gridCols || "auto",
+            gridSharedY: state.gridSharedY !== false,
+            gridPanelLabels: state.gridPanelLabels !== false
         };
     }
 
@@ -1549,19 +2037,32 @@
         }
     }
 
-    function openAcademic(source) {
+    function openAcademic(source, initialOverrides) {
         ensureModal();
         var d = source.defaults();
+        var ov = (initialOverrides && typeof initialOverrides === "object") ? initialOverrides : {};
         state = {
             source: source,
             format: "png", dpi: 300,
             presetKey: "ieee1", wIn: PRESETS.ieee1.w, hIn: PRESETS.ieee1.h, unit: "in",
             font: "serif", fontPt: 9, palette: "okabe", frame: true, grid: false,
+            layout: "overlay", gridCols: "auto", gridSharedY: true, gridPanelLabels: true,
+            gridAutoSize: true, prevOverlaySize: null,
             legend: d.legend || "bottom",
             title: d.title || "", subtitle: d.subtitle || "",
             xLabel: d.xLabel || "", yLabel: d.yLabel || "", zLabel: d.zLabel || "",
             lastSvg: null, opener: document.activeElement
         };
+        var gc = (typeof source.groupCount === "function") ? source.groupCount() : (Number(source.groupCount) || 0);
+        var canGrid = (source.kind === "highcharts" && gc > 1);
+        if (canGrid && ov.layout === "grid") {
+            state.prevOverlaySize = { presetKey: state.presetKey, wIn: state.wIn, hIn: state.hIn };
+            state.layout = "grid";
+            if (ov.gridCols) state.gridCols = String(ov.gridCols);
+            if (typeof ov.gridSharedY === "boolean") state.gridSharedY = ov.gridSharedY;
+            if (typeof ov.gridPanelLabels === "boolean") state.gridPanelLabels = ov.gridPanelLabels;
+            if (typeof ov.gridAutoSize === "boolean") state.gridAutoSize = ov.gridAutoSize;
+        }
         $("cex-format").value = "png";
         $("cex-dpi").value = "300";
         $("cex-font").value = "serif";
@@ -1570,6 +2071,13 @@
         $("cex-frame").checked = true;
         $("cex-grid").checked = false;
         $("cex-legend").value = state.legend;
+        $("cex-layout").value = state.layout;
+        $("cex-grid-cols").value = state.gridCols;
+        $("cex-grid-shared-y").checked = state.gridSharedY;
+        $("cex-grid-panel-labels").checked = state.gridPanelLabels;
+        $("cex-grid-auto-size").checked = state.gridAutoSize;
+        $("cex-layout-row").style.display = canGrid ? "" : "none";
+        $("cex-grid-opts").style.display = (canGrid && state.layout === "grid") ? "" : "none";
         $("cex-ftitle").value = state.title;
         $("cex-fsub").value = state.subtitle;
         $("cex-fx").value = state.xLabel;
@@ -1577,7 +2085,11 @@
         $("cex-fz").value = state.zLabel;
         $("cex-fz-row").style.display = source.is3d ? "" : "none";
         $("cex-title").textContent = "Academic Figure Export";
-        syncSizeInputs();
+        if (canGrid && state.layout === "grid" && state.gridAutoSize) {
+            applyAutoGridSizeIfEnabled();
+        } else {
+            syncSizeInputs();
+        }
         syncFormatUi();
         modal.hidden = false;
         document.documentElement.classList.add("cex-open");
@@ -1749,9 +2261,9 @@
         attachCanvas: attachCanvas,
         attachChart: ensureChartToolbar,
         sweep: sweep,
-        openAcademic: function (chartOrSource) {
-            if (chartOrSource && chartOrSource.render && chartOrSource.defaults) openAcademic(chartOrSource);
-            else openAcademic(highchartsSource(chartOrSource));
+        openAcademic: function (chartOrSource, initialOverrides) {
+            if (chartOrSource && chartOrSource.render && chartOrSource.defaults) openAcademic(chartOrSource, initialOverrides);
+            else openAcademic(highchartsSource(chartOrSource), initialOverrides);
         },
         quickSave: quickSaveChart,
         // exposed for tests / advanced use
@@ -1761,6 +2273,9 @@
         buildCloneOptions: buildCloneOptions,
         injectStdBandsIntoSvg: injectStdBandsIntoSvg,
         injectHeatmapIntoSvg: injectHeatmapIntoSvg,
+        detectExportGroups: detectExportGroups,
+        renderHighchartsGridSvg: renderHighchartsGridSvg,
+        computeAutoGridDimensions: computeAutoGridDimensions,
         PRESETS: PRESETS,
         PALETTES: PALETTES,
         FONT_STACKS: FONT_STACKS

@@ -4409,8 +4409,10 @@ class ClusteringService:
         group_count = len(dataset_indices)
         indices = dataset_indices
 
-        # Compute exact mean, std, min, max waveforms
+        # Compute exact mean, median, mode, std, min, max waveforms
         mean_wf = np.mean(group_signals, axis=0)
+        median_wf = np.median(group_signals, axis=0)
+        mode_wf = ClusteringService._compute_pointwise_mode(group_signals)
         std_wf = np.std(group_signals, axis=0)
         min_wf = np.min(group_signals, axis=0)
         max_wf = np.max(group_signals, axis=0)
@@ -4420,6 +4422,8 @@ class ClusteringService:
             step = int(np.ceil(seq_len / max_points))
             x_axis = list(range(0, seq_len, step))
             mean_y = [float(v) if np.isfinite(v) else 0.0 for v in mean_wf[::step]]
+            median_y = [float(v) if np.isfinite(v) else 0.0 for v in median_wf[::step]]
+            mode_y = [float(v) if np.isfinite(v) else 0.0 for v in mode_wf[::step]]
             std_y = [float(v) if np.isfinite(v) else 0.0 for v in std_wf[::step]]
             min_y = [float(v) if np.isfinite(v) else 0.0 for v in min_wf[::step]]
             max_y = [float(v) if np.isfinite(v) else 0.0 for v in max_wf[::step]]
@@ -4427,6 +4431,8 @@ class ClusteringService:
             step = 1
             x_axis = list(range(seq_len))
             mean_y = [float(v) if np.isfinite(v) else 0.0 for v in mean_wf]
+            median_y = [float(v) if np.isfinite(v) else 0.0 for v in median_wf]
+            mode_y = [float(v) if np.isfinite(v) else 0.0 for v in mode_wf]
             std_y = [float(v) if np.isfinite(v) else 0.0 for v in std_wf]
             min_y = [float(v) if np.isfinite(v) else 0.0 for v in min_wf]
             max_y = [float(v) if np.isfinite(v) else 0.0 for v in max_wf]
@@ -4463,6 +4469,8 @@ class ClusteringService:
             "sequence_length": seq_len,
             "x": x_axis,
             "mean": [float(v) for v in mean_y],
+            "median": [float(v) for v in median_y],
+            "mode": [float(v) for v in mode_y],
             "std": [float(v) for v in std_y],
             "upper_std": upper_std,
             "lower_std": lower_std,
@@ -4472,6 +4480,10 @@ class ClusteringService:
             "stats": {
                 "peak_mean": float(np.max(mean_wf)) if len(mean_wf) > 0 and np.isfinite(np.max(mean_wf)) else 0.0,
                 "trough_mean": float(np.min(mean_wf)) if len(mean_wf) > 0 and np.isfinite(np.min(mean_wf)) else 0.0,
+                "peak_median": float(np.max(median_wf)) if len(median_wf) > 0 and np.isfinite(np.max(median_wf)) else 0.0,
+                "trough_median": float(np.min(median_wf)) if len(median_wf) > 0 and np.isfinite(np.min(median_wf)) else 0.0,
+                "peak_mode": float(np.max(mode_wf)) if len(mode_wf) > 0 and np.isfinite(np.max(mode_wf)) else 0.0,
+                "trough_mode": float(np.min(mode_wf)) if len(mode_wf) > 0 and np.isfinite(np.min(mode_wf)) else 0.0,
                 "overall_std": float(np.mean(std_wf)) if len(std_wf) > 0 and np.isfinite(np.mean(std_wf)) else 0.0
             }
         })
@@ -4587,6 +4599,62 @@ class ClusteringService:
         return kept, kept.copy()
 
     @staticmethod
+    def _compute_pointwise_mode(signals: np.ndarray, bins: int = 50) -> np.ndarray:
+        """
+        Computes point-wise mode across waveforms (axis=0) using histogram peak mode
+        consistent with SignalML's signal_processing._estimate_mode_1d:
+          - Exact value mode when the column is constant, discrete/quantized, or small.
+          - Dominant histogram bin sample mean for continuous floating-point distributions.
+        """
+        arr = np.asarray(signals, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        n_rows, seq_len = arr.shape
+        if seq_len == 0:
+            return np.zeros(0, dtype=np.float64)
+        if n_rows == 0:
+            return np.zeros(seq_len, dtype=np.float64)
+        if n_rows == 1:
+            return np.nan_to_num(arr[0], copy=True, nan=0.0, posinf=0.0, neginf=0.0)
+
+        out = np.zeros(seq_len, dtype=np.float64)
+        max_bins = max(10, int(bins))
+        for t in range(seq_len):
+            col = arr[:, t]
+            col = col[np.isfinite(col)]
+            n_col = col.size
+            if n_col == 0:
+                out[t] = 0.0
+                continue
+            s_min = float(np.min(col))
+            s_max = float(np.max(col))
+            if s_max <= s_min:
+                out[t] = s_min
+                continue
+
+            vals, counts = np.unique(col, return_counts=True)
+            max_count = int(np.max(counts))
+
+            n_bins = min(max_bins, max(10, int(np.ceil(np.sqrt(n_col) * 2))))
+            hist, edges = np.histogram(col, bins=n_bins, range=(s_min, s_max))
+            k_max = int(np.argmax(hist))
+            max_bin_count = int(hist[k_max])
+
+            # Use exact discrete mode only when a single repeated value is at least as dense
+            # as the dominant histogram bin (e.g. quantized ADC / constant baseline / small discrete set)
+            if max_count >= 2 and max_count >= max_bin_count:
+                out[t] = float(vals[int(np.argmax(counts))])
+                continue
+
+            lo, hi = edges[k_max], edges[k_max + 1]
+            if k_max == n_bins - 1:
+                in_bin = col[(col >= lo) & (col <= hi)]
+            else:
+                in_bin = col[(col >= lo) & (col < hi)]
+            out[t] = float(np.mean(in_bin)) if in_bin.size > 0 else float(0.5 * (lo + hi))
+        return out
+
+    @staticmethod
     def _compute_waveform_group_summary(
         data: np.ndarray,
         dataset_indices: np.ndarray,
@@ -4598,8 +4666,8 @@ class ClusteringService:
         smooth_polyorder: int = 3,
     ) -> Dict[str, Any]:
         """
-        Computes full-resolution statistics, downsampled mean/std/min/max envelopes,
-        optional smoothed mean & std envelopes, and sampled individual overlay waveforms.
+        Computes full-resolution statistics, downsampled mean/median/mode/std/min/max envelopes,
+        optional smoothed curves & std envelopes, and sampled individual overlay waveforms.
         """
         smooth_method_norm = str(smooth_method or "none").strip().lower()
         if smooth_method_norm not in ("none", "savgol", "moving_avg", "gaussian"):
@@ -4613,23 +4681,33 @@ class ClusteringService:
         seq_len = int(data.shape[1]) if data.ndim >= 2 else 0
 
         mean_wf = np.mean(group_signals, axis=0)
+        median_wf = np.median(group_signals, axis=0)
+        mode_wf = ClusteringService._compute_pointwise_mode(group_signals)
         std_wf = np.std(group_signals, axis=0)
         min_wf = np.min(group_signals, axis=0)
         max_wf = np.max(group_signals, axis=0)
 
         peak_mean = float(np.max(mean_wf)) if len(mean_wf) > 0 and np.isfinite(np.max(mean_wf)) else 0.0
         trough_mean = float(np.min(mean_wf)) if len(mean_wf) > 0 and np.isfinite(np.min(mean_wf)) else 0.0
+        peak_median = float(np.max(median_wf)) if len(median_wf) > 0 and np.isfinite(np.max(median_wf)) else 0.0
+        trough_median = float(np.min(median_wf)) if len(median_wf) > 0 and np.isfinite(np.min(median_wf)) else 0.0
+        peak_mode = float(np.max(mode_wf)) if len(mode_wf) > 0 and np.isfinite(np.max(mode_wf)) else 0.0
+        trough_mode = float(np.min(mode_wf)) if len(mode_wf) > 0 and np.isfinite(np.min(mode_wf)) else 0.0
         overall_std = float(np.mean(std_wf)) if len(std_wf) > 0 and np.isfinite(np.mean(std_wf)) else 0.0
 
         step = int(np.ceil(seq_len / max_points)) if max_points > 0 and seq_len > max_points else 1
         x_axis = list(range(0, seq_len, step)) if step > 1 else list(range(seq_len))
 
         mean_slice = mean_wf[::step] if step > 1 else mean_wf
+        median_slice = median_wf[::step] if step > 1 else median_wf
+        mode_slice = mode_wf[::step] if step > 1 else mode_wf
         std_slice = std_wf[::step] if step > 1 else std_wf
         min_slice = min_wf[::step] if step > 1 else min_wf
         max_slice = max_wf[::step] if step > 1 else max_wf
 
         mean_y = [float(v) if np.isfinite(v) else 0.0 for v in mean_slice]
+        median_y = [float(v) if np.isfinite(v) else 0.0 for v in median_slice]
+        mode_y = [float(v) if np.isfinite(v) else 0.0 for v in mode_slice]
         std_y = [float(v) if np.isfinite(v) else 0.0 for v in std_slice]
         min_y = [float(v) if np.isfinite(v) else 0.0 for v in min_slice]
         max_y = [float(v) if np.isfinite(v) else 0.0 for v in max_slice]
@@ -4640,6 +4718,18 @@ class ClusteringService:
         if smooth_method_norm != "none":
             sm_mean_arr = ClusteringService._smooth_1d_waveform(
                 np.asarray(mean_y, dtype=np.float64),
+                method=smooth_method_norm,
+                window_length=smooth_window,
+                polyorder=smooth_polyorder,
+            )
+            sm_median_arr = ClusteringService._smooth_1d_waveform(
+                np.asarray(median_y, dtype=np.float64),
+                method=smooth_method_norm,
+                window_length=smooth_window,
+                polyorder=smooth_polyorder,
+            )
+            sm_mode_arr = ClusteringService._smooth_1d_waveform(
+                np.asarray(mode_y, dtype=np.float64),
                 method=smooth_method_norm,
                 window_length=smooth_window,
                 polyorder=smooth_polyorder,
@@ -4656,6 +4746,12 @@ class ClusteringService:
             smoothed_mean: Optional[List[float]] = [
                 float(v) if np.isfinite(v) else float(m) for v, m in zip(sm_mean_arr, mean_y)
             ]
+            smoothed_median: Optional[List[float]] = [
+                float(v) if np.isfinite(v) else float(m) for v, m in zip(sm_median_arr, median_y)
+            ]
+            smoothed_mode: Optional[List[float]] = [
+                float(v) if np.isfinite(v) else float(m) for v, m in zip(sm_mode_arr, mode_y)
+            ]
             smoothed_upper_std: Optional[List[float]] = [
                 float(m + s) if np.isfinite(m + s) else float(m)
                 for m, s in zip(smoothed_mean, sm_std_arr)
@@ -4666,6 +4762,8 @@ class ClusteringService:
             ]
         else:
             smoothed_mean = None
+            smoothed_median = None
+            smoothed_mode = None
             smoothed_upper_std = None
             smoothed_lower_std = None
 
@@ -4701,18 +4799,26 @@ class ClusteringService:
             "sequence_length": seq_len,
             "x": x_axis,
             "mean": mean_y,
+            "median": median_y,
+            "mode": mode_y,
             "std": std_y,
             "upper_std": upper_std,
             "lower_std": lower_std,
             "min": min_y,
             "max": max_y,
             "smoothed_mean": smoothed_mean,
+            "smoothed_median": smoothed_median,
+            "smoothed_mode": smoothed_mode,
             "smoothed_upper_std": smoothed_upper_std,
             "smoothed_lower_std": smoothed_lower_std,
             "waveforms": rendered_waveforms,
             "stats": {
                 "peak_mean": peak_mean,
                 "trough_mean": trough_mean,
+                "peak_median": peak_median,
+                "trough_median": trough_median,
+                "peak_mode": peak_mode,
+                "trough_mode": trough_mode,
                 "overall_std": overall_std,
             },
         }
@@ -5074,11 +5180,28 @@ class ClusteringService:
         smooth_polyorder: int = 3,
         signal_source: str = "active",
         target_dataset_id: Optional[str] = None,
+        stat_types: Optional[List[str]] = None,
     ) -> str:
         """
-        Exports pulse-shape mean/std/min/max (plus smoothed mean/std when smoothing is active)
+        Exports pulse-shape mean/median/mode/std/min/max (plus smoothed curves when smoothing is active)
         for filtered & multi-cluster waveform selections as a CSV string.
+        When `stat_types` is None, keeps legacy column schema (mean, std, upper_std, lower_std, min, max).
         """
+        valid_stats = ("mean", "median", "mode")
+        if stat_types is not None:
+            norm_stats: List[str] = []
+            for st in stat_types:
+                st_norm = str(st or "").strip().lower()
+                if st_norm not in valid_stats:
+                    raise ValueError(
+                        f"Unsupported pulse shape stat '{st}'. Expected subset of: {', '.join(valid_stats)}."
+                    )
+                if st_norm not in norm_stats:
+                    norm_stats.append(st_norm)
+            selected_stats = tuple(s for s in valid_stats if s in norm_stats) or ("mean",)
+        else:
+            selected_stats = ("mean",)
+
         res = ClusteringService.get_filtered_cluster_waveforms(
             clustering_id=clustering_id,
             cluster_labels=cluster_labels,
@@ -5103,8 +5226,8 @@ class ClusteringService:
         output = io.StringIO()
         writer = csv.writer(output, lineterminator="\n")
 
-        base_cols = ("mean", "std", "upper_std", "lower_std", "min", "max")
-        smooth_cols = ("smoothed_mean", "smoothed_upper_std", "smoothed_lower_std")
+        base_cols = selected_stats + ("std", "upper_std", "lower_std", "min", "max")
+        smooth_cols = tuple(f"smoothed_{s}" for s in selected_stats) + ("smoothed_upper_std", "smoothed_lower_std")
 
         if len(groups) == 1:
             headers = ["x"] + list(base_cols)

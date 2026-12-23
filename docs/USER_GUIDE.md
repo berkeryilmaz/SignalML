@@ -289,9 +289,10 @@ Performs unsupervised clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, or d
    - Click **Merge Sub-Clusters** to fold the child sub-clusters (`Cluster 0.0`, `Cluster 0.1`) back into the parent clustering (`Cluster 1`, `Cluster 2`), producing a unified 4-cluster solution with hierarchical path labels.
 4. **Cluster Waveform Inspector:**
    - Scroll to **Cluster Waveform Inspector (Group Overlay)** and click **Select All** to compare all clusters simultaneously.
-   - Toggle **Per-Cluster (Overlay)** vs. **Combined (Pooled Mean)**, and enable **Show ±1σ Std Dev Envelope** and **Show Faded Individual Signals**.
+   - Toggle **Per-Cluster (Overlay)** vs. **Combined (Pooled Mean)**, switch live **View: `Overlay` / `Grid`** (with configurable columns, **Shared Y-Axis**, and 1-click **Academic Grid Export**), choose any combination of **Pulse Shape** statistics (**Mean** solid, **Median** dashed, **Mode** dotted — point-wise histogram peak mode), and enable **Show ±1σ Std Dev Envelope** and **Show Faded Individual Signals**.
    - Switch the **Signal** dropdown from `Active Source` (`processed_waveforms`, Z-scored) to **`Root Raw: raw_sensor_waveforms`** to inspect true physical amplitudes and baseline offsets of each discovered cluster!
-   - Enable **Smooth: Savitzky-Golay** (`Win = 11`, `Order = 3`, optional **Raw Ghost**) for clean visual inspection, apply **Filters** on `source` or `label` if needed, or click **Export Raw + Labels** to download 1:1 aligned raw signals with cluster assignments.
+   - Enable **Smooth: Savitzky-Golay** (`Win = 11`, `Order = 3`, optional **Raw Ghost**) for clean visual inspection, apply **Filters** on `source` or `label` if needed, click **Export Pulse CSV** (exports the active Mean/Median/Mode curves), or click **Export Raw + Labels** to download 1:1 aligned raw signals with cluster assignments.
+   - Click **Academic Save** on the waveform chart to export publication-ready **300/600 DPI PNG, Vector SVG, or print-ready PDF** in either **Overlay (Single Plot)** or **Grid (Subplots)** layout (configurable columns `Auto / 1 / 2 / 3 / 4`, **Shared Y-Axis**, and **`(a), (b), ...` panel labels**).
 
 ### Key Parameters & Tips
 - **Overlay vs. Pooled Mean:** Use **Overlay** to compare morphologies across clusters; use **Pooled Mean** when combining multiple sub-clusters into one aggregate envelope.

@@ -117,8 +117,8 @@ Visual Keras Functional API architecture studio:
 
 ### 10. Clustering & PCA (`/clustering`)
 - **Algorithms**: `K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, and deep `IDEC` clustering.
-- **Metrics**: Silhouette Score, Davies-Bouldin Index, Calinski-Harabasz Index, cluster confidence, assignment entropy, and per-cluster waveform mean/std envelopes.
-- **Interactive 3D PCA Canvas**: Hardware-accelerated 3D/2D scatter plot with orbit/zoom controls, outlier highlighting, sample tooltips, and customizable CSV export.
+- **Metrics**: Silhouette Score, Davies-Bouldin Index, Calinski-Harabasz Index, DBCV, CDbw, S_Dbw, Dunn, Xie-Beni, PBM, cluster confidence, assignment entropy, and per-cluster **Mean / Median / Mode** waveform pulse shapes with ±1σ envelopes.
+- **Interactive 3D PCA Canvas, Live Waveform Grid & Academic Export**: Hardware-accelerated 3D/2D scatter plot with orbit/zoom controls, live **Overlay / Grid** subplot view in Cluster Waveform Inspector, customizable CSV export, and publication-ready **Academic Save** supporting both **Overlay** and **Subplot Grid** layouts (Auto width/height, configurable columns, Shared Y-axis, `(a), (b)` panel labels) across PNG (300/600 DPI), Vector SVG, and PDF.
 
 ### 11. Pivot & Charts (`/cluster-analysis`)
 - Sample-ID-aligned interactive pivot table and chart explorer across saved clustering runs and hierarchical subclusters.
