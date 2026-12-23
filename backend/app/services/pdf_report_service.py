@@ -897,17 +897,122 @@ def _build_manuscript_header(
 
 
 # ---------------------------------------------------------------------------
-# Vector Figure 1: Academic Lineage DAG Drawing
+# Vector Figure 1: Academic Lineage DAG Drawing (Balanced Multi-Row TikZ Style)
 # ---------------------------------------------------------------------------
+
+def _measure_text(text: str, font_name: str, font_size: float) -> float:
+    if not text:
+        return 0.0
+    try:
+        return float(pdfmetrics.stringWidth(text, font_name, font_size))
+    except Exception:
+        return len(text) * font_size * 0.6
+
+
+def _fit_text_to_width(text: Any, font_name: str, font_size: float, max_w: float) -> str:
+    """Truncate text with ellipsis so its exact measured width is <= max_w."""
+    s = _CTRL_RE.sub("", str(text or "")).strip()
+    if not s or max_w <= 6.0:
+        return ""
+    if _measure_text(s, font_name, font_size) <= max_w:
+        return s
+    ell = "…"
+    ell_w = _measure_text(ell, font_name, font_size)
+    lo, hi = 0, len(s)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _measure_text(s[:mid], font_name, font_size) + ell_w <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return (s[:lo].rstrip() + ell) if lo > 0 else ell
+
+
+def _wrap_text_to_width(
+    text: Any,
+    font_name: str,
+    font_size: float,
+    max_w: float,
+    max_lines: int = 2,
+) -> List[str]:
+    """
+    Wrap text into up to `max_lines` lines using exact pdfmetrics.stringWidth,
+    preferring natural boundaries (space, _, -, /, .) and never overflowing max_w.
+    """
+    s = _CTRL_RE.sub("", str(text or "")).strip()
+    if not s or max_w <= 6.0:
+        return []
+    if max_lines <= 1 or _measure_text(s, font_name, font_size) <= max_w:
+        return [_fit_text_to_width(s, font_name, font_size, max_w)]
+
+    # Split into tokens preserving separators like _, -, /, .
+    tokens = [tok for tok in re.split(r"(\s+|[_/\-.])", s) if tok]
+    lines: List[str] = []
+    curr = ""
+
+    idx = 0
+    while idx < len(tokens) and len(lines) < max_lines:
+        tok = tokens[idx]
+        if not curr and tok.isspace():
+            idx += 1
+            continue
+        cand = (curr + tok) if curr else tok.lstrip()
+        if _measure_text(cand.rstrip(), font_name, font_size) <= max_w:
+            curr = cand
+            idx += 1
+        else:
+            if curr:
+                lines.append(curr.rstrip())
+                curr = ""
+            else:
+                # Single token longer than max_w: hard-split at exact width
+                lo, hi = 1, len(tok)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if _measure_text(tok[:mid], font_name, font_size) <= max_w:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                lines.append(tok[:lo])
+                tokens[idx] = tok[lo:]
+                if not tokens[idx]:
+                    idx += 1
+
+    if curr and len(lines) < max_lines:
+        lines.append(curr.rstrip())
+    elif idx < len(tokens) and lines:
+        # Remaining text didn't fit in max_lines: re-fit last line with ellipsis
+        rem = (lines[-1] + "".join(tokens[idx:])).strip()
+        lines[-1] = _fit_text_to_width(rem, font_name, font_size, max_w)
+
+    return [ln for ln in lines[:max_lines] if ln]
+
+
+def _draw_arrowhead(d: Drawing, x: float, y: float, direction: str, size: float = 3.8) -> None:
+    """Draw a crisp filled arrowhead pointing right, left, down, or up at tip (x, y)."""
+    hw = size * 0.52
+    if direction == "right":
+        pts = [x, y, x - size, y + hw, x - size, y - hw]
+    elif direction == "left":
+        pts = [x, y, x + size, y + hw, x + size, y - hw]
+    elif direction == "down":
+        pts = [x, y, x - hw, y + size, x + hw, y + size]
+    else:  # up
+        pts = [x, y, x - hw, y - size, x + hw, y - size]
+    d.add(Polygon(pts, fillColor=COLOR_CHARCOAL, strokeColor=None))
+
 
 def _build_lineage_dag_drawing(
     subgraph: Dict[str, Any],
     max_width: float = CONTENT_WIDTH,
     lang: str = "en",
+    target_node_id: Optional[str] = None,
 ) -> Optional[Drawing]:
     """
-    Build a publication-grade vector Lineage DAG diagram grouped left-to-right
-    by `stage` with clean white canvas, understated stage headers, and crisp arrows.
+    Build a publication-grade vector Lineage DAG diagram (LaTeX/TikZ style):
+      - Balanced multi-row grid (max 4 stages per row) so cards stay wide & readable.
+      - Integrated top stage header strip per card + pixel-exact 2-line wrapped titles.
+      - Collision-free orthogonal routing with dedicated inter-row and under-row corridors.
     """
     _register_unicode_fonts()
     if not isinstance(subgraph, dict):
@@ -926,224 +1031,352 @@ def _build_lineage_dag_drawing(
         stage_groups.setdefault(st_num, []).append(nd)
 
     stage_keys = sorted(stage_groups.keys())
-    n_cols = len(stage_keys)
-    max_rows = max(len(stage_groups[k]) for k in stage_keys)
+    n_stages = len(stage_keys)
 
-    max_height = 215.0
-    pad_x = 10.0
-    pad_y = 10.0
-    hdr_h = 15.0
-    hdr_gap = 8.0
+    # Partition stages into balanced horizontal rows (max 4 per row)
+    if n_stages <= 4:
+        stage_rows: List[List[int]] = [stage_keys]
+    else:
+        n_rows_grid = int(math.ceil(n_stages / 4.0))
+        base_per_row, extra = divmod(n_stages, n_rows_grid)
+        stage_rows = []
+        cursor = 0
+        for r in range(n_rows_grid):
+            cnt = base_per_row + (1 if r < extra else 0)
+            stage_rows.append(stage_keys[cursor : cursor + cnt])
+            cursor += cnt
 
-    avail_w = max(120.0, float(max_width) - 2 * pad_x)
-    col_gap = 18.0 if n_cols <= 5 else (12.0 if n_cols <= 7 else 8.0)
-    card_w = (avail_w - max(0, n_cols - 1) * col_gap) / max(1, n_cols)
-    card_w = min(130.0, max(44.0, card_w))
+    stage_to_grid: Dict[int, Tuple[int, int]] = {}
+    for r_idx, row_stages in enumerate(stage_rows):
+        for c_idx, st_num in enumerate(row_stages):
+            stage_to_grid[st_num] = (r_idx, c_idx)
 
-    total_cols_w = n_cols * card_w + max(0, n_cols - 1) * col_gap
-    start_x = pad_x + max(0.0, (avail_w - total_cols_w) / 2.0)
+    # Pre-classify edges to size routing corridors accurately
+    node_stage: Dict[str, int] = {}
+    for st_num, nds in stage_groups.items():
+        for nd in nds:
+            node_stage[str(nd["id"])] = st_num
 
-    avail_h = max_height - 2 * pad_y - hdr_h - hdr_gap
-    row_gap = 8.0 if max_rows <= 3 else (5.0 if max_rows <= 5 else 3.5)
-    card_h = min(38.0, (avail_h - max(0, max_rows - 1) * row_gap) / max(1, max_rows))
-    card_h = max(22.0, card_h)
+    valid_edges: List[Tuple[str, str]] = []
+    for edge in edges:
+        s_id = str(edge.get("source") or "")
+        t_id = str(edge.get("target") or "")
+        if s_id in node_stage and t_id in node_stage and s_id != t_id:
+            valid_edges.append((s_id, t_id))
 
-    content_h = max_rows * card_h + max(0, max_rows - 1) * row_gap
-    draw_h = min(max_height, 2 * pad_y + hdr_h + hdr_gap + content_h)
+    cross_edges_between: Dict[int, List[Tuple[str, str]]] = {}  # row_idx -> edges leaving row_idx to row_idx+1..
+    same_row_skip_edges: Dict[int, List[Tuple[str, str]]] = {}  # row_idx -> same-row edges skipping >= 1 col
+    for s_id, t_id in valid_edges:
+        sr, sc = stage_to_grid[node_stage[s_id]]
+        tr, tc = stage_to_grid[node_stage[t_id]]
+        if tr > sr:
+            cross_edges_between.setdefault(sr, []).append((s_id, t_id))
+        elif tr == sr and abs(tc - sc) >= 2:
+            same_row_skip_edges.setdefault(sr, []).append((s_id, t_id))
+
+    # Geometry parameters
     draw_w = float(max_width)
+    pad_x = 12.0
+    pad_y = 12.0
+    col_gap = 20.0
+    avail_w = max(160.0, draw_w - 2 * pad_x)
+    max_cols_in_any_row = max(len(r) for r in stage_rows)
+    card_w = min(145.0, max(78.0, (avail_w - max(0, max_cols_in_any_row - 1) * col_gap) / max(1, max_cols_in_any_row)))
+
+    max_stack_overall = max(len(nds) for nds in stage_groups.values())
+    card_h = 44.0 if max_stack_overall <= 3 else 36.0
+    v_gap = 12.0 if max_stack_overall <= 3 else 9.0
+    track_step = 5.5
+
+    def _compute_vertical_layout(ch: float, vg: float) -> Tuple[float, List[float], List[float], List[float]]:
+        row_heights: List[float] = []
+        corridor_heights: List[float] = []
+        skip_heights: List[float] = []
+        for r_idx, row_stages in enumerate(stage_rows):
+            max_stack = max(len(stage_groups[st]) for st in row_stages)
+            rh = max_stack * ch + max(0, max_stack - 1) * vg
+            row_heights.append(rh)
+
+            n_skip = len(same_row_skip_edges.get(r_idx, []))
+            sh = (10.0 + n_skip * track_step) if n_skip > 0 else 0.0
+            skip_heights.append(sh)
+
+            if r_idx < len(stage_rows) - 1:
+                n_cross = len(cross_edges_between.get(r_idx, []))
+                corr_h = max(26.0, 14.0 + max(1, n_cross) * track_step)
+                corridor_heights.append(corr_h)
+            else:
+                corridor_heights.append(0.0)
+
+        total_h = 2 * pad_y + sum(row_heights) + sum(skip_heights) + sum(corridor_heights)
+        return total_h, row_heights, skip_heights, corridor_heights
+
+    draw_h, row_heights, skip_heights, corridor_heights = _compute_vertical_layout(card_h, v_gap)
+    # Safely cap height to <= 410pt so KeepTogether never overflows an A4 page
+    if draw_h > 410.0:
+        scale_v = max(0.68, (410.0 - 2 * pad_y) / max(1.0, draw_h - 2 * pad_y))
+        card_h = max(30.0, card_h * scale_v)
+        v_gap = max(7.0, v_gap * scale_v)
+        draw_h, row_heights, skip_heights, corridor_heights = _compute_vertical_layout(card_h, v_gap)
 
     d = Drawing(draw_w, draw_h)
-
-    # Clean white figure frame
+    # Crisp white academic figure frame
     d.add(
         Rect(
             0,
             0,
             draw_w,
             draw_h,
-            rx=2,
-            ry=2,
+            rx=2.5,
+            ry=2.5,
             fillColor=COLOR_WHITE,
             strokeColor=COLOR_RULE_LIGHT,
-            strokeWidth=0.7,
+            strokeWidth=0.75,
         )
     )
 
-    cards_top_y = draw_h - pad_y - hdr_h - hdr_gap
-    cards_area_h = max(content_h, cards_top_y - pad_y)
-    node_pos: Dict[str, Tuple[float, float, float, float, int]] = {}
+    # Compute node rectangles (ReportLab y=0 is at bottom)
+    # node_pos[id] = (x, y, w, h, row_idx, col_idx, stack_idx)
+    node_pos: Dict[str, Tuple[float, float, float, float, int, int, int]] = {}
+    row_bottom_y: List[float] = []
+    corridor_top_y: List[float] = []
+    corridor_bot_y: List[float] = []
 
-    for col_idx, st_num in enumerate(stage_keys):
-        col_x = start_x + col_idx * (card_w + col_gap)
-        col_nodes = stage_groups[st_num]
-        col_total_h = len(col_nodes) * card_h + max(0, len(col_nodes) - 1) * row_gap
-        col_top_y = cards_top_y - max(0.0, (cards_area_h - col_total_h) / 2.0)
+    curr_top_y = draw_h - pad_y
+    for r_idx, row_stages in enumerate(stage_rows):
+        rh = row_heights[r_idx]
+        n_rcols = len(row_stages)
+        row_total_w = n_rcols * card_w + max(0, n_rcols - 1) * col_gap
+        row_start_x = pad_x + max(0.0, (avail_w - row_total_w) / 2.0)
 
-        # Understated academic stage header with thin Oxford-navy underline
-        hdr_y = draw_h - pad_y - hdr_h
-        hdr_fs = 6.4 if card_w >= 65 else 5.4
-        hdr_max_chars = max(4, int((card_w - 4) / (hdr_fs * 0.56)))
-        hdr_txt = _truncate(_stage_short_label(st_num, lang), hdr_max_chars)
-        d.add(
-            String(
-                col_x + card_w / 2.0,
-                hdr_y + 4.5,
-                hdr_txt,
-                fontName=FONT_SANS_BOLD,
-                fontSize=hdr_fs,
-                fillColor=COLOR_INK,
-                textAnchor="middle",
-            )
-        )
-        d.add(Line(col_x + 2.0, hdr_y + 1.0, col_x + card_w - 2.0, hdr_y + 1.0, strokeColor=COLOR_NAVY, strokeWidth=0.8))
+        for c_idx, st_num in enumerate(row_stages):
+            col_x = row_start_x + c_idx * (card_w + col_gap)
+            col_nodes = stage_groups[st_num]
+            col_h = len(col_nodes) * card_h + max(0, len(col_nodes) - 1) * v_gap
+            col_top = curr_top_y - max(0.0, (rh - col_h) / 2.0)
+            for s_idx, nd in enumerate(col_nodes):
+                ny = col_top - (s_idx + 1) * card_h - s_idx * v_gap
+                node_pos[str(nd["id"])] = (col_x, ny, card_w, card_h, r_idx, c_idx, s_idx)
 
-        for r_idx, nd in enumerate(col_nodes):
-            ny = col_top_y - (r_idx + 1) * card_h - r_idx * row_gap
-            node_pos[str(nd["id"])] = (col_x, ny, card_w, card_h, col_idx)
+        r_bot = curr_top_y - rh
+        row_bottom_y.append(r_bot)
+        after_skip_y = r_bot - skip_heights[r_idx]
+        corridor_top_y.append(after_skip_y)
+        next_top_y = after_skip_y - corridor_heights[r_idx]
+        corridor_bot_y.append(next_top_y)
+        curr_top_y = next_top_y
 
-    # Edges (crisp stepped connectors)
-    arrow_len = 4.0
-    arrow_half_w = 2.0
-    for edge in edges:
-        src_id = str(edge.get("source") or "")
-        tgt_id = str(edge.get("target") or "")
-        if src_id not in node_pos or tgt_id not in node_pos or src_id == tgt_id:
+    # Pre-compute horizontal port fan-outs for cross-row edges sharing a source or target
+    cross_out_by_src: Dict[str, List[Tuple[str, str]]] = {}
+    cross_in_by_tgt: Dict[str, List[Tuple[str, str]]] = {}
+    for r_idx, elist in cross_edges_between.items():
+        # Deterministic ordering left-to-right by (src_col, tgt_col)
+        elist.sort(key=lambda pair: (node_pos[pair[0]][5], node_pos[pair[1]][5], pair[0], pair[1]))
+        for pair in elist:
+            cross_out_by_src.setdefault(pair[0], []).append(pair)
+            cross_in_by_tgt.setdefault(pair[1], []).append(pair)
+
+    def _port_x(nx: float, nw: float, idx: int, count: int) -> float:
+        if count <= 1:
+            return nx + nw / 2.0
+        span = min(nw * 0.56, (count - 1) * 14.0)
+        start = nx + (nw - span) / 2.0
+        return start + (idx / float(count - 1)) * span
+
+    arrow_sz = 3.8
+    edge_stroke = COLOR_MUTED
+    edge_w = 0.75
+
+    # Draw edges (behind cards)
+    skip_counter_by_row: Dict[int, int] = {}
+    cross_counter_by_row: Dict[int, int] = {}
+
+    for s_id, t_id in valid_edges:
+        sx, sy, sw, sh, sr, sc, s_stack = node_pos[s_id]
+        tx, ty, tw, th, tr, tc, t_stack = node_pos[t_id]
+
+        # Case 1: Same row, same column (vertical chain inside a stage, e.g. Stage 2)
+        if sr == tr and sc == tc:
+            cx = sx + sw / 2.0
+            if sy > ty:
+                # Downward
+                if abs(t_stack - s_stack) == 1:
+                    d.add(Line(cx, sy, cx, ty + th + arrow_sz, strokeColor=edge_stroke, strokeWidth=edge_w))
+                    _draw_arrowhead(d, cx, ty + th, "down", arrow_sz)
+                else:
+                    # Skip an intermediate node in the same column via a narrow right offset
+                    ox = sx + sw + min(8.0, col_gap * 0.4)
+                    pts = [sx + sw, sy + sh * 0.45, ox, sy + sh * 0.45, ox, ty + th * 0.55, tx + tw + arrow_sz, ty + th * 0.55]
+                    d.add(PolyLine(pts, strokeColor=edge_stroke, strokeWidth=edge_w))
+                    _draw_arrowhead(d, tx + tw, ty + th * 0.55, "left", arrow_sz)
+            else:
+                d.add(Line(cx, sy + sh, cx, ty - arrow_sz, strokeColor=edge_stroke, strokeWidth=edge_w))
+                _draw_arrowhead(d, cx, ty, "up", arrow_sz)
             continue
-        sx, sy, sw, sh, scol = node_pos[src_id]
-        tx, ty, tw, th, tcol = node_pos[tgt_id]
 
-        if tcol > scol:
+        # Case 2: Same row, adjacent column (sc + 1 == tc)
+        if sr == tr and tc == sc + 1:
             x1, y1 = sx + sw, sy + sh / 2.0
             x2, y2 = tx, ty + th / 2.0
-            if tcol - scol == 1:
+            if abs(y1 - y2) < 0.5:
+                d.add(Line(x1, y1, x2 - arrow_sz, y2, strokeColor=edge_stroke, strokeWidth=edge_w))
+            else:
                 mid_x = (x1 + x2) / 2.0
-                pts = [x1, y1, mid_x, y1, mid_x, y2, x2 - arrow_len, y2]
-            else:
-                mid_x1 = x1 + col_gap * 0.45
-                mid_x2 = x2 - col_gap * 0.45
-                lift_y = min(cards_top_y + 3.0, max(y1, y2) + card_h * 0.48)
-                pts = [x1, y1, mid_x1, y1, mid_x1, lift_y, mid_x2, lift_y, mid_x2, y2, x2 - arrow_len, y2]
-            d.add(PolyLine(pts, strokeColor=COLOR_MUTED, strokeWidth=0.7))
-            d.add(
-                Polygon(
-                    [x2, y2, x2 - arrow_len, y2 + arrow_half_w, x2 - arrow_len, y2 - arrow_half_w],
-                    fillColor=COLOR_CHARCOAL,
-                    strokeColor=None,
-                )
-            )
-        elif tcol == scol:
-            x1 = sx + sw / 2.0
-            if sy > ty:
-                y1, y2 = sy, ty + th
-                d.add(Line(x1, y1, x1, y2 + arrow_len, strokeColor=COLOR_MUTED, strokeWidth=0.7))
-                d.add(
-                    Polygon(
-                        [x1, y2, x1 - arrow_half_w, y2 + arrow_len, x1 + arrow_half_w, y2 + arrow_len],
-                        fillColor=COLOR_CHARCOAL,
-                        strokeColor=None,
-                    )
-                )
-            else:
-                y1, y2 = sy + sh, ty
-                d.add(Line(x1, y1, x1, y2 - arrow_len, strokeColor=COLOR_MUTED, strokeWidth=0.7))
-                d.add(
-                    Polygon(
-                        [x1, y2, x1 - arrow_half_w, y2 - arrow_len, x1 + arrow_half_w, y2 - arrow_len],
-                        fillColor=COLOR_CHARCOAL,
-                        strokeColor=None,
-                    )
-                )
-        else:
-            x1, y1 = sx, sy + sh / 2.0
-            x2, y2 = tx + tw, ty + th / 2.0
-            d.add(Line(x1, y1, x2 + arrow_len, y2, strokeColor=COLOR_MUTED, strokeWidth=0.7))
-            d.add(
-                Polygon(
-                    [x2, y2, x2 + arrow_len, y2 + arrow_half_w, x2 + arrow_len, y2 - arrow_half_w],
-                    fillColor=COLOR_CHARCOAL,
-                    strokeColor=None,
-                )
-            )
+                pts = [x1, y1, mid_x, y1, mid_x, y2, x2 - arrow_sz, y2]
+                d.add(PolyLine(pts, strokeColor=edge_stroke, strokeWidth=edge_w))
+            _draw_arrowhead(d, x2, y2, "right", arrow_sz)
+            continue
 
-    # Node cards
-    title_fs = 6.6 if card_w >= 80 else (5.8 if card_w >= 58 else 5.0)
-    sub_fs = 5.4 if card_w >= 80 else (4.8 if card_w >= 58 else 4.4)
-    stripe_w = 2.6
+        # Case 3: Same row, skip column (|tc - sc| >= 2) -> dedicated under-row bypass lane
+        if sr == tr and abs(tc - sc) >= 2:
+            k_idx = skip_counter_by_row.get(sr, 0)
+            skip_counter_by_row[sr] = k_idx + 1
+            lane_y = row_bottom_y[sr] - 6.5 - k_idx * track_step
+            x1 = sx + sw / 2.0
+            x2 = tx + tw / 2.0
+            pts = [x1, sy, x1, lane_y, x2, lane_y, x2, ty - arrow_sz]
+            d.add(PolyLine(pts, strokeColor=edge_stroke, strokeWidth=edge_w))
+            _draw_arrowhead(d, x2, ty, "up", arrow_sz)
+            continue
+
+        # Case 4: Cross-row forward (tr > sr) -> dedicated inter-row corridor
+        if tr > sr:
+            out_list = cross_out_by_src.get(s_id, [(s_id, t_id)])
+            in_list = cross_in_by_tgt.get(t_id, [(s_id, t_id)])
+            out_i = out_list.index((s_id, t_id)) if (s_id, t_id) in out_list else 0
+            in_i = in_list.index((s_id, t_id)) if (s_id, t_id) in in_list else 0
+
+            sx_p = _port_x(sx, sw, out_i, len(out_list))
+            tx_p = _port_x(tx, tw, in_i, len(in_list))
+
+            track_i = cross_counter_by_row.get(sr, 0)
+            cross_counter_by_row[sr] = track_i + 1
+            corr_t = corridor_top_y[sr]
+            corr_b = corridor_bot_y[sr]
+            n_c = max(1, len(cross_edges_between.get(sr, [])))
+            lane_y = corr_t - ((track_i + 1.0) / float(n_c + 1.0)) * max(10.0, corr_t - corr_b)
+
+            if tr == sr + 1:
+                pts = [sx_p, sy, sx_p, lane_y, tx_p, lane_y, tx_p, ty + th + arrow_sz]
+                d.add(PolyLine(pts, strokeColor=edge_stroke, strokeWidth=edge_w))
+                _draw_arrowhead(d, tx_p, ty + th, "down", arrow_sz)
+            else:
+                # Spans >= 2 rows: route via right margin into target row's top corridor
+                margin_x = draw_w - pad_x * 0.45 - (track_i % 3) * 3.0
+                tgt_corr_y = (corridor_top_y[tr - 1] + corridor_bot_y[tr - 1]) / 2.0
+                pts = [sx_p, sy, sx_p, lane_y, margin_x, lane_y, margin_x, tgt_corr_y, tx_p, tgt_corr_y, tx_p, ty + th + arrow_sz]
+                d.add(PolyLine(pts, strokeColor=edge_stroke, strokeWidth=edge_w))
+                _draw_arrowhead(d, tx_p, ty + th, "down", arrow_sz)
+            continue
+
+        # Fallback: backward edge (rare)
+        x1, y1 = sx, sy + sh / 2.0
+        x2, y2 = tx + tw, ty + th / 2.0
+        d.add(Line(x1, y1, x2 + arrow_sz, y2, strokeColor=edge_stroke, strokeWidth=edge_w))
+        _draw_arrowhead(d, x2, y2, "left", arrow_sz)
+
+    # Draw scholarly node cards (top accent bar + integrated stage header strip + wrapped title + subtitle)
+    hdr_strip_h = 11.2 if card_h >= 38.0 else 9.6
+    accent_bar_h = 2.2
+    stage_fs = 5.3 if card_h >= 38.0 else 4.8
+    title_fs = 6.7 if card_w >= 98.0 else 6.1
+    sub_fs = 5.5 if card_w >= 98.0 else 5.0
+    inner_pad_x = 5.0
 
     for nd in nodes:
         nid = str(nd["id"])
         if nid not in node_pos:
             continue
-        nx, ny, nw, nh, _ = node_pos[nid]
+        nx, ny, nw, nh, _, _, _ = node_pos[nid]
         nk = str(nd.get("node_kind") or "")
+        st_num = node_stage[nid]
         accent_col = colors.HexColor(NODE_KIND_COLORS.get(nk, "#475569"))
+        is_target = bool(target_node_id and nid == target_node_id)
 
+        # Card container
         d.add(
             Rect(
                 nx,
                 ny,
                 nw,
                 nh,
-                rx=2.0,
-                ry=2.0,
-                fillColor=COLOR_WHITE,
-                strokeColor=COLOR_RULE,
-                strokeWidth=0.6,
+                rx=2.4,
+                ry=2.4,
+                fillColor=COLOR_NAVY_SOFT if is_target else COLOR_WHITE,
+                strokeColor=COLOR_INK if is_target else COLOR_RULE,
+                strokeWidth=1.15 if is_target else 0.65,
             )
         )
+        # Integrated stage header tint strip
+        hdr_y = ny + nh - hdr_strip_h
         d.add(
             Rect(
-                nx,
-                ny,
-                stripe_w,
-                nh,
-                rx=0.8,
-                ry=0.8,
+                nx + 0.4,
+                hdr_y,
+                nw - 0.8,
+                hdr_strip_h - 0.4,
+                rx=1.5,
+                ry=1.5,
+                fillColor=COLOR_TINT,
+                strokeColor=None,
+            )
+        )
+        # Top colored accent bar
+        d.add(
+            Rect(
+                nx + 0.4,
+                ny + nh - accent_bar_h,
+                nw - 0.8,
+                accent_bar_h,
+                rx=1.0,
+                ry=1.0,
                 fillColor=accent_col,
                 strokeColor=None,
             )
         )
+        # Hairline divider under stage header strip
+        d.add(Line(nx + 0.4, hdr_y, nx + nw - 0.4, hdr_y, strokeColor=COLOR_RULE_LIGHT, strokeWidth=0.5))
 
-        text_x = nx + stripe_w + 3.8
-        text_avail_w = max(14.0, nw - stripe_w - 6.5)
-        title_max_c = max(4, int(text_avail_w / (title_fs * 0.56)))
-        sub_max_c = max(4, int(text_avail_w / (sub_fs * 0.54)))
-
-        title_str = _truncate(nd.get("label") or nd.get("entity_id") or nid, title_max_c)
-        sub_str = _truncate(nd.get("subtitle") or nd.get("shape") or _stage_label(nk, lang), sub_max_c)
-
-        if nh >= 27.0:
-            d.add(
-                String(
-                    text_x,
-                    ny + nh * 0.58,
-                    title_str,
-                    fontName=FONT_SANS_BOLD,
-                    fontSize=title_fs,
-                    fillColor=COLOR_INK,
-                )
+        text_avail_w = max(20.0, nw - 2 * inner_pad_x)
+        stage_tag = f"S{st_num} · {_stage_short_label(st_num, lang).upper()}"
+        stage_tag_fit = _fit_text_to_width(stage_tag, FONT_SANS_BOLD, stage_fs, text_avail_w)
+        d.add(
+            String(
+                nx + inner_pad_x,
+                hdr_y + (hdr_strip_h - accent_bar_h - stage_fs) / 2.0 + 0.6,
+                stage_tag_fit,
+                fontName=FONT_SANS_BOLD,
+                fontSize=stage_fs,
+                fillColor=accent_col,
             )
-            d.add(
-                String(
-                    text_x,
-                    ny + nh * 0.24,
-                    sub_str,
-                    fontName=FONT_SANS,
-                    fontSize=sub_fs,
-                    fillColor=COLOR_MUTED,
-                )
-            )
+        )
+
+        # Card body: 1- or 2-line exact-width wrapped title + subtitle/shape
+        body_h = nh - hdr_strip_h
+        raw_title = nd.get("label") or nd.get("entity_id") or nid
+        raw_sub = nd.get("shape") or nd.get("subtitle") or _stage_label(nk, lang)
+        if nd.get("subtitle") and nd.get("shape") and str(nd["subtitle"]) != str(nd["shape"]):
+            cand_sub = f"{nd['subtitle']} · {nd['shape']}"
+            raw_sub = cand_sub if _measure_text(cand_sub, FONT_SANS, sub_fs) <= text_avail_w else nd["shape"]
+
+        title_lines = _wrap_text_to_width(raw_title, FONT_SANS_BOLD, title_fs, text_avail_w, max_lines=2 if body_h >= 28.0 else 1)
+        sub_fit = _fit_text_to_width(raw_sub, FONT_SANS, sub_fs, text_avail_w)
+
+        if len(title_lines) >= 2:
+            line_lead = title_fs + 1.5
+            y_line1 = ny + body_h - title_fs - 3.2
+            y_line2 = y_line1 - line_lead
+            d.add(String(nx + inner_pad_x, y_line1, title_lines[0], fontName=FONT_SANS_BOLD, fontSize=title_fs, fillColor=COLOR_INK))
+            d.add(String(nx + inner_pad_x, y_line2, title_lines[1], fontName=FONT_SANS_BOLD, fontSize=title_fs, fillColor=COLOR_INK))
+            if sub_fit and (y_line2 - sub_fs - 2.5) >= ny + 2.0:
+                d.add(String(nx + inner_pad_x, ny + 3.2, sub_fit, fontName=FONT_SANS, fontSize=sub_fs, fillColor=COLOR_MUTED))
         else:
-            d.add(
-                String(
-                    text_x,
-                    ny + (nh - title_fs) / 2.0 + 1.0,
-                    title_str,
-                    fontName=FONT_SANS_BOLD,
-                    fontSize=title_fs,
-                    fillColor=COLOR_INK,
-                )
-            )
+            t_str = title_lines[0] if title_lines else _fit_text_to_width(raw_title, FONT_SANS_BOLD, title_fs, text_avail_w)
+            if sub_fit and body_h >= 22.0:
+                d.add(String(nx + inner_pad_x, ny + body_h * 0.56, t_str, fontName=FONT_SANS_BOLD, fontSize=title_fs, fillColor=COLOR_INK))
+                d.add(String(nx + inner_pad_x, ny + body_h * 0.20, sub_fit, fontName=FONT_SANS, fontSize=sub_fs, fillColor=COLOR_MUTED))
+            else:
+                d.add(String(nx + inner_pad_x, ny + (body_h - title_fs) / 2.0 + 0.8, t_str, fontName=FONT_SANS_BOLD, fontSize=title_fs, fillColor=COLOR_INK))
 
     return d
 
@@ -1779,12 +2012,14 @@ def render_methods_pdf(lineage: Dict[str, Any], lang: str = "en") -> bytes:
     # 2. Vector Lineage DAG Figure
     dag_heading = "1. Köken Akış Diyagramı (Lineage DAG)" if is_tr else "1. Provenance Lineage Graph (DAG)"
     story.extend(_make_section_header(dag_heading, styles))
-    dag_drawing = _build_lineage_dag_drawing(subgraph, max_width=CONTENT_WIDTH, lang=norm_lang)
+    target_nid = str(target_node.get("id") or f"{entity_type}:{entity_id}")
+    dag_drawing = _build_lineage_dag_drawing(subgraph, max_width=CONTENT_WIDTH, lang=norm_lang, target_node_id=target_nid)
     if dag_drawing is not None:
+        n_count = len(steps) if steps else len(subgraph.get("nodes") or [])
         fig_cap = (
-            f"'{entity_label}' varlığına ulaşan üst akış hesaplama köken grafiği ({len(steps)} aşama)."
+            f"'{entity_label}' varlığına ulaşan üst akış hesaplama köken grafiği ({n_count} düğüm)."
             if is_tr
-            else f"Upstream computational provenance DAG leading to '{entity_label}' ({len(steps)} steps)."
+            else f"Upstream computational provenance DAG leading to '{entity_label}' ({n_count} nodes)."
         )
         story.append(_make_figure_block(counters, fig_cap, dag_drawing, styles=styles, lang=norm_lang))
     else:
@@ -2733,7 +2968,8 @@ def render_experiment_record_pdf(
     # 2. Vector Lineage DAG Figure
     dag_heading = "Köken Akış Diyagramı (Provenance DAG)" if is_tr else "Provenance Lineage Graph (DAG)"
     story.extend(_make_section_header(dag_heading, styles))
-    dag_drawing = _build_lineage_dag_drawing(subgraph, max_width=CONTENT_WIDTH, lang=norm_lang)
+    target_nid = str(target_node.get("id") or f"{entity_type}:{entity_id}")
+    dag_drawing = _build_lineage_dag_drawing(subgraph, max_width=CONTENT_WIDTH, lang=norm_lang, target_node_id=target_nid)
     if dag_drawing is not None:
         fig_cap = (
             f"'{entity_label}' deneyine ait uçtan uca hesaplamalı köken grafiği."

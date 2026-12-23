@@ -696,15 +696,11 @@
                     y,
                     w: NODE_W,
                     h: NODE_H,
+                    colIdx,
+                    rowIdx,
                 });
             });
         });
-
-        const totalWidth = Math.max(
-            640,
-            PAD_X * 2 + sortedStages.length * NODE_W + Math.max(0, sortedStages.length - 1) * COL_GAP
-        );
-        const totalHeight = Math.max(360, PAD_TOP + HEADER_H + maxColHeight + PAD_BOTTOM);
 
         const layoutNodes = Array.from(positionedById.values());
         const layoutEdges = edges
@@ -715,6 +711,15 @@
                 return { ...e, src, tgt };
             })
             .filter(Boolean);
+
+        const skipEdgeCount = layoutEdges.filter((e) => Math.abs(e.tgt.colIdx - e.src.colIdx) >= 2).length;
+        const extraBottomPad = skipEdgeCount > 0 ? Math.min(120, 26 + skipEdgeCount * 16) : 0;
+
+        const totalWidth = Math.max(
+            640,
+            PAD_X * 2 + sortedStages.length * NODE_W + Math.max(0, sortedStages.length - 1) * COL_GAP
+        );
+        const totalHeight = Math.max(360, PAD_TOP + HEADER_H + maxColHeight + PAD_BOTTOM + extraBottomPad);
 
         return {
             width: totalWidth,
@@ -869,8 +874,9 @@
         });
         viewport.appendChild(colsGroup);
 
-        // 2. Edges (cubic Bézier curves)
+        // 2. Edges (obstacle-aware cubic Bézier & clean vertical connectors)
         const edgesGroup = createSvgEl("g", { class: "rf-edges-layer" });
+        let skipLaneIdx = 0;
         layout.edges.forEach((e) => {
             const isHighlighted = highlight ? highlight.edges.has(e.id) : false;
             const isDimmed = highlight ? !isHighlighted : false;
@@ -879,28 +885,74 @@
             let midX;
             let midY;
 
-            if (e.src.x === e.tgt.x) {
-                // Same-stage vertical connection (e.g., training_run -> model in Stage 3)
-                const x1 = e.src.x + e.src.w;
-                const y1 = e.src.y + e.src.h / 2;
-                const x2 = e.tgt.x + e.tgt.w;
-                const y2 = e.tgt.y + e.tgt.h / 2;
-                const loopX = x1 + 38;
-                pathD = `M ${x1} ${y1} C ${loopX} ${y1}, ${loopX} ${y2}, ${x2} ${y2}`;
-                midX = loopX - 6;
-                midY = (y1 + y2) / 2;
+            if (e.src.colIdx === e.tgt.colIdx) {
+                // Same-stage vertical connection
+                if (e.tgt.rowIdx === e.src.rowIdx + 1) {
+                    const cx = e.src.x + e.src.w / 2;
+                    const y1 = e.src.y + e.src.h;
+                    const y2 = e.tgt.y - 2;
+                    pathD = `M ${cx} ${y1} L ${cx} ${y2}`;
+                    midX = cx;
+                    midY = (y1 + y2) / 2;
+                } else if (e.src.rowIdx === e.tgt.rowIdx + 1) {
+                    const cx = e.src.x + e.src.w / 2;
+                    const y1 = e.src.y;
+                    const y2 = e.tgt.y + e.tgt.h + 2;
+                    pathD = `M ${cx} ${y1} L ${cx} ${y2}`;
+                    midX = cx;
+                    midY = (y1 + y2) / 2;
+                } else {
+                    const x1 = e.src.x + e.src.w;
+                    const y1 = e.src.y + e.src.h / 2;
+                    const x2 = e.tgt.x + e.tgt.w;
+                    const y2 = e.tgt.y + e.tgt.h / 2;
+                    const loopX = x1 + 32;
+                    pathD = `M ${x1} ${y1} C ${loopX} ${y1}, ${loopX} ${y2}, ${x2} ${y2}`;
+                    midX = loopX - 4;
+                    midY = (y1 + y2) / 2;
+                }
             } else {
                 const forward = e.tgt.x >= e.src.x;
                 const x1 = forward ? e.src.x + e.src.w : e.src.x;
                 const y1 = e.src.y + e.src.h / 2;
                 const x2 = forward ? e.tgt.x : e.tgt.x + e.tgt.w;
                 const y2 = e.tgt.y + e.tgt.h / 2;
-                const dx = Math.max(40, Math.abs(x2 - x1) * 0.48);
-                const c1x = forward ? x1 + dx : x1 - dx;
-                const c2x = forward ? x2 - dx : x2 + dx;
-                pathD = `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
-                midX = (x1 + x2) / 2;
-                midY = (y1 + y2) / 2;
+                const colSpan = Math.abs(e.tgt.colIdx - e.src.colIdx);
+
+                // Check if intermediate stage cards obstruct a direct horizontal path
+                let obstructedMaxY = null;
+                if (colSpan >= 2) {
+                    const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
+                    const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
+                    const bandTop = Math.min(y1, y2) - 18;
+                    const bandBot = Math.max(y1, y2) + 18;
+                    const midNodes = layout.nodes.filter((nd) => nd.colIdx > minCol && nd.colIdx < maxCol);
+                    const hits = midNodes.some((nd) => nd.y <= bandBot && nd.y + nd.h >= bandTop);
+                    if (hits && midNodes.length > 0) {
+                        obstructedMaxY = Math.max(...midNodes.map((nd) => nd.y + nd.h));
+                    }
+                }
+
+                if (obstructedMaxY !== null) {
+                    const laneY = Math.max(obstructedMaxY, Math.max(e.src.y + e.src.h, e.tgt.y + e.tgt.h)) + 20 + skipLaneIdx * 16;
+                    skipLaneIdx += 1;
+                    const sx = e.src.x + e.src.w / 2;
+                    const sy = e.src.y + e.src.h;
+                    const tx = e.tgt.x + e.tgt.w / 2;
+                    const ty = e.tgt.y + e.tgt.h + 2;
+                    const c1y = laneY;
+                    const c2y = laneY;
+                    pathD = `M ${sx} ${sy} C ${sx} ${c1y}, ${tx} ${c2y}, ${tx} ${ty}`;
+                    midX = (sx + tx) / 2;
+                    midY = laneY - 6;
+                } else {
+                    const dx = Math.max(40, Math.abs(x2 - x1) * 0.48);
+                    const c1x = forward ? x1 + dx : x1 - dx;
+                    const c2x = forward ? x2 - dx : x2 + dx;
+                    pathD = `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
+                    midX = (x1 + x2) / 2;
+                    midY = (y1 + y2) / 2;
+                }
             }
 
             const strokeColor = isHighlighted ? pal.accent : isDimmed ? pal.borderSubtle : pal.borderStrong;
