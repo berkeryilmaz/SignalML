@@ -4,6 +4,7 @@ import copy
 import time
 import json
 import uuid
+import hashlib
 import logging
 import threading
 from pathlib import Path
@@ -38,6 +39,7 @@ from app.services.keras_model_builder import (
     PositionalEncoding,
     CustomSignalLayer,
 )
+from app.services.environment_info import collect_execution_environment
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -78,6 +80,45 @@ def _sanitize_json_floats(obj: Any) -> Any:
     elif isinstance(obj, (list, tuple)):
         return [_sanitize_json_floats(v) for v in obj]
     return obj
+
+
+def _summarize_split_indices(
+    train_idx: Optional[Any],
+    val_idx: Optional[Any],
+    test_idx: Optional[Any],
+) -> Dict[str, Any]:
+    """Summarize train/val/test split indices with counts, SHA-256 digests, and previews."""
+    summary: Dict[str, Any] = {}
+    for name, idx in (("train", train_idx), ("val", val_idx), ("test", test_idx)):
+        if idx is None:
+            summary[name] = {
+                "count": 0,
+                "sha256": None,
+                "preview_head": [],
+                "preview_tail": [],
+                "indices": None,
+            }
+            continue
+        int_list = [int(i) for i in idx]
+        count = len(int_list)
+        if count == 0:
+            summary[name] = {
+                "count": 0,
+                "sha256": None,
+                "preview_head": [],
+                "preview_tail": [],
+                "indices": None,
+            }
+        else:
+            digest = hashlib.sha256(",".join(str(i) for i in int_list).encode("utf-8")).hexdigest()
+            summary[name] = {
+                "count": count,
+                "sha256": digest,
+                "preview_head": int_list[:15],
+                "preview_tail": int_list[-5:],
+                "indices": int_list if 0 < count <= 2000 else None,
+            }
+    return summary
 
 
 def _build_custom_objects(model_record: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1240,6 +1281,7 @@ class TrainingService:
                     seed=seed,
                     stratify=False,
                 )
+                split_info["split_indices"] = _summarize_split_indices(idx_train, idx_val, idx_test)
                 X_train = _slice_data(X, idx_train)
                 if val_dataset_id:
                     X_val, _ = cls._load_external_split_dataset(
@@ -1492,6 +1534,7 @@ class TrainingService:
                     stratify=stratify,
                     labels=strat_labels,
                 )
+                split_info["split_indices"] = _summarize_split_indices(train_idx, val_idx, test_idx)
 
                 X_train = _slice_data(X, train_idx)
                 y_train = _slice_data(y, train_idx)
@@ -1698,6 +1741,57 @@ class TrainingService:
                 final_history = copy.deepcopy(job.history)
                 final_eval = copy.deepcopy(job.evaluation or {})
                 final_error = job.error_message
+                elapsed_seconds = round(float(job.elapsed_seconds or 0.0), 3)
+
+            completed_epochs = (
+                max((len(v) for v in final_history.values() if isinstance(v, list)), default=0)
+                if isinstance(final_history, dict)
+                else 0
+            )
+            configured_epochs = job.config.get("epochs")
+            if final_status == "stopped":
+                stop_reason = "user_cancelled"
+            elif final_status == "failed":
+                stop_reason = "failed"
+            elif (
+                bool(job.config.get("early_stopping"))
+                and configured_epochs is not None
+                and completed_epochs < int(configured_epochs)
+            ):
+                stop_reason = "early_stopping"
+            else:
+                stop_reason = "completed_all_epochs"
+
+            best_metric_name: Optional[str] = None
+            best_epoch: Optional[int] = None
+            best_metric_value: Optional[float] = None
+            if isinstance(final_history, dict):
+                if isinstance(final_history.get("val_loss"), list) and len(final_history["val_loss"]) > 0:
+                    best_metric_name = "val_loss"
+                elif isinstance(final_history.get("loss"), list) and len(final_history["loss"]) > 0:
+                    best_metric_name = "loss"
+                if best_metric_name is not None:
+                    for ep_idx, raw_val in enumerate(final_history[best_metric_name], start=1):
+                        try:
+                            val = float(raw_val)
+                        except (TypeError, ValueError):
+                            continue
+                        if np.isfinite(val) and (best_metric_value is None or val < best_metric_value):
+                            best_metric_value = val
+                            best_epoch = ep_idx
+
+            final_eval["training_summary"] = {
+                "stop_reason": stop_reason,
+                "completed_epochs": int(completed_epochs),
+                "configured_epochs": configured_epochs,
+                "best_epoch": best_epoch,
+                "best_metric_name": best_metric_name,
+                "best_metric_value": best_metric_value,
+                "elapsed_seconds": elapsed_seconds,
+            }
+            final_eval["execution_environment"] = collect_execution_environment()
+            with job._lock:
+                job.evaluation = copy.deepcopy(final_eval)
 
             with cls._lock:
                 cls._prune_finished_jobs_locked()

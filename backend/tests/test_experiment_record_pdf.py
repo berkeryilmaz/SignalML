@@ -1,0 +1,428 @@
+"""
+Comprehensive tests for:
+  1. Research Flow DAG stage ordering (Stage 3 Model Architecture -> Stage 4 Model Training -> Stage 5 Features -> Stage 6 Clustering)
+  2. Full layer-by-layer Model Architecture extraction in DAG nodes, Methods Markdown, and PDF
+  3. Academic Methods PDF export (EN & TR, Unicode Turkish characters, pypdf text verification)
+  4. 11-Section ML Experiment Record (JSON, Markdown, PDF in EN & TR, including DBSCAN noise records & earlier-stage N/A fallback)
+  5. Persistence of training split_indices, training_summary (stop_reason, best_epoch), scaler_info, and execution_environment
+  6. Read-only MCP tool `get_experiment_record`
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict
+
+import anyio
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from pypdf import PdfReader
+
+from app.core.database import ensure_default_project, get_db_connection, init_database
+from app.main import app
+from app.mcp.server import create_mcp_server
+from app.services.clustering_service import ClusteringService
+from app.services.data_manager import DataManager
+from app.services.environment_info import collect_execution_environment
+from app.services.experiment_record_service import SECTION_KEYS
+from app.services.training_service import _summarize_split_indices
+from tests.test_research_flow_lineage import _build_full_multistage_pipeline, _call_mcp_tool
+
+
+@pytest.fixture(autouse=True)
+def setup_db():
+    init_database()
+    ensure_default_project()
+
+
+def _extract_pdf_text(pdf_bytes: bytes) -> str:
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    assert len(reader.pages) >= 1
+    return "\n".join((p.extract_text() or "") for p in reader.pages)
+
+
+def test_model_precedes_training_and_architecture_exposed(tmp_path):
+    ctx = _build_full_multistage_pipeline(tmp_path)
+    proj_id = ctx["project_id"]
+    sub_id = ctx["sub_id"]
+    client = TestClient(app)
+
+    r_flow = client.get(f"/api/lineage/project/{proj_id}")
+    assert r_flow.status_code == 200
+    flow = r_flow.json()
+
+    nodes_by_id = {n["id"]: n for n in flow["nodes"]}
+    model_node = nodes_by_id[f"model:{ctx['model_id']}"]
+    run_node = nodes_by_id[f"training_run:{ctx['run_id']}"]
+    feat_node = nodes_by_id[f"feature:{ctx['feat_id']}"]
+    clust_node = nodes_by_id[f"clustering:{ctx['clust_id']}"]
+    sub_node = nodes_by_id[f"clustering:{ctx['sub_id']}"]
+
+    # Stage hierarchy: Model (3) < Training (4) < Feature (5) < Clustering (6) < Sub-clustering (7)
+    assert model_node["stage"] == 3
+    assert run_node["stage"] == 4
+    assert feat_node["stage"] == 5
+    assert clust_node["stage"] == 6
+    assert sub_node["stage"] >= 7
+
+    # Edge direction: model -> training_run -> feature
+    assert any(
+        e["source"] == f"model:{ctx['model_id']}" and e["target"] == f"training_run:{ctx['run_id']}"
+        for e in flow["edges"]
+    )
+    assert any(
+        e["source"] == f"training_run:{ctx['run_id']}" and e["target"] == f"feature:{ctx['feat_id']}"
+        for e in flow["edges"]
+    )
+
+    # Full layer-by-layer architecture in model node params
+    arch_layers = model_node["params"].get("architecture_layers")
+    assert isinstance(arch_layers, list) and len(arch_layers) >= 3
+    layer_names = [l["name"] for l in arch_layers]
+    assert ctx["layer_name"] in layer_names
+    for ly in arch_layers:
+        assert "layer_type" in ly
+        assert "output_shape" in ly
+        assert "params" in ly
+        assert "trainable" in ly
+
+    # Entity lineage chronological steps: model BEFORE training_run BEFORE feature_extraction
+    r_ent = client.get(f"/api/lineage/entity/clustering/{sub_id}")
+    assert r_ent.status_code == 200
+    ent = r_ent.json()
+    step_kinds = [s["node_kind"] for s in ent["steps"]]
+    assert "model" in step_kinds and "training_run" in step_kinds
+    assert step_kinds.index("model") < step_kinds.index("training_run") < step_kinds.index("feature_extraction")
+    assert step_kinds.index("feature_extraction") < step_kinds.index("clustering") < step_kinds.index("subclustering")
+
+    # Model architecture table appears in Methods Markdown
+    md = ent["methods_markdown"]
+    assert "| # | Layer | Type | Input Shape | Output Shape | Activation | Params | Trainable | Config |" in md
+    assert ctx["layer_name"] in md
+    assert "relu" in md.lower()
+
+
+def test_academic_methods_pdf_en_and_tr(tmp_path):
+    ctx = _build_full_multistage_pipeline(tmp_path)
+    sub_id = ctx["sub_id"]
+    client = TestClient(app)
+
+    r_en = client.get(f"/api/lineage/entity/clustering/{sub_id}/report?format=pdf&lang=en")
+    assert r_en.status_code == 200
+    assert "application/pdf" in r_en.headers["content-type"]
+    assert r_en.content.startswith(b"%PDF-")
+    text_en = _extract_pdf_text(r_en.content)
+    assert "LineageEncoderNet" in text_en
+    assert ctx["layer_name"] in text_en
+    assert "normalize_zscore" in text_en
+
+    r_tr = client.get(f"/api/lineage/entity/clustering/{sub_id}/report?format=pdf&lang=tr")
+    assert r_tr.status_code == 200
+    assert "application/pdf" in r_tr.headers["content-type"]
+    assert r_tr.content.startswith(b"%PDF-")
+    text_tr = _extract_pdf_text(r_tr.content)
+    assert "LineageEncoderNet" in text_tr
+    assert any(tok in text_tr for tok in ("Köken", "Yöntem", "Süreç", "Mimari"))
+
+
+def test_experiment_record_11_sections_json_md_pdf_en_tr(tmp_path):
+    ctx = _build_full_multistage_pipeline(tmp_path)
+    sub_id = ctx["sub_id"]
+    client = TestClient(app)
+
+    # 1. JSON API (EN)
+    r_rec = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record?lang=en")
+    assert r_rec.status_code == 200
+    rec = r_rec.json()
+    assert rec["lang"] == "en"
+    assert set(rec["sections"].keys()) == set(SECTION_KEYS)
+
+    secs = rec["sections"]
+    # 1. Dataset Provenance
+    assert secs["dataset_provenance"]["applicable"] is True
+    ds0 = secs["dataset_provenance"]["datasets"][0]
+    assert ds0["sha256_checksum"] and len(ds0["sha256_checksum"]) == 64
+    assert ds0["dtype"] is not None
+    assert ds0["missing_values"]["nan_count"] == 0
+
+    # 2. Preprocessing Configuration
+    assert secs["preprocessing_configuration"]["applicable"] is True
+    assert len(secs["preprocessing_configuration"]["stages"]) >= 2
+
+    # 3. Model Architecture
+    assert secs["model_architecture"]["applicable"] is True
+    mdl = secs["model_architecture"]["models"][0]
+    assert mdl["layer_count"] >= 3
+    assert any(l["name"] == ctx["layer_name"] for l in mdl["layers"])
+
+    # 4. Training Configuration
+    assert secs["training_configuration"]["applicable"] is True
+    tr_cfg = secs["training_configuration"]["runs"][0]
+    assert tr_cfg["optimizer"] == "adam"
+    assert tr_cfg["batch_size"] == 8
+
+    # 5. Training History
+    assert secs["training_history"]["applicable"] is True
+    tr_hist = secs["training_history"]["runs"][0]
+    assert tr_hist["completed_epochs"] == 2
+    assert tr_hist["best_epoch"] == 2
+    assert tr_hist["stop_reason"] == "completed_all_epochs"
+    assert len(tr_hist["epochs_table"]) == 2
+
+    # 6. Model Artifact
+    assert secs["model_artifact"]["applicable"] is True
+    art = secs["model_artifact"]["artifacts"][0]
+    assert art["weights_exists"] is True
+    assert art["weights_sha256"] and len(art["weights_sha256"]) == 64
+    assert art["architecture_sha256"] and len(art["architecture_sha256"]) == 64
+
+    # 7. Feature Extraction
+    assert secs["feature_extraction"]["applicable"] is True
+    fe = secs["feature_extraction"]["extractions"][0]
+    assert fe["layer_id"] == ctx["layer_name"]
+    assert fe["sha256_checksum"] and len(fe["sha256_checksum"]) == 64
+
+    # 8. Dimensionality Reduction
+    assert secs["dimensionality_reduction"]["applicable"] is True
+    dr = secs["dimensionality_reduction"]["reductions"][0]
+    assert dr["method"] == "pca"
+    assert isinstance(dr["explained_variance_2d"], list) and len(dr["explained_variance_2d"]) == 2
+    assert "scaler" in dr
+
+    # 9. Clustering Configuration
+    assert secs["clustering_configuration"]["applicable"] is True
+    cl = secs["clustering_configuration"]["clusterings"][-1]
+    assert cl["algorithm"] == "kmeans"
+    assert len(cl["cluster_labels"]) >= 1
+    assert "noise_count" in cl["noise_records"]
+
+    # 10. Evaluation
+    assert secs["evaluation"]["applicable"] is True
+    assert len(secs["evaluation"]["training_evaluations"]) >= 1
+    assert len(secs["evaluation"]["clustering_evaluations"]) >= 1
+
+    # 11. Execution Environment
+    assert secs["execution_environment"]["applicable"] is True
+    env = secs["execution_environment"]["effective_environment"]
+    assert env["python"]["version"]
+    assert "libraries" in env
+
+    # 2. Download formats: Markdown, JSON, PDF (EN & TR)
+    r_md = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report?format=markdown&lang=en")
+    assert r_md.status_code == 200
+    assert "1. Dataset Provenance" in r_md.text
+    assert "11. Execution Environment" in r_md.text
+
+    r_json = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report?format=json&lang=en")
+    assert r_json.status_code == 200
+    assert "sections" in r_json.json()
+
+    r_pdf_en = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report?format=pdf&lang=en")
+    assert r_pdf_en.status_code == 200
+    assert "application/pdf" in r_pdf_en.headers["content-type"]
+    pdf_text_en = _extract_pdf_text(r_pdf_en.content)
+    for heading in (
+        "Dataset Provenance",
+        "Preprocessing Configuration",
+        "Model Architecture",
+        "Training Configuration",
+        "Training History",
+        "Model Artifact",
+        "Feature Extraction",
+        "Dimensionality Reduction",
+        "Clustering Configuration",
+        "Evaluation",
+        "Execution Environment",
+    ):
+        assert heading in pdf_text_en, f"Missing '{heading}' in EN Experiment Record PDF"
+
+    r_pdf_tr = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report?format=pdf&lang=tr")
+    assert r_pdf_tr.status_code == 200
+    assert "application/pdf" in r_pdf_tr.headers["content-type"]
+    pdf_text_tr = _extract_pdf_text(r_pdf_tr.content)
+    for tr_tok in ("Veri Seti Kökeni", "Model Mimarisi", "Eğitim Geçmişi", "Kümeleme Yapılandırması", "Çalışma Ortamı"):
+        assert tr_tok in pdf_text_tr, f"Missing Turkish heading '{tr_tok}' in TR Experiment Record PDF"
+
+    # 3. Earlier-stage entity (raw dataset): downstream sections 3-9 gracefully N/A
+    r_ds = client.get(f"/api/lineage/entity/dataset/{ctx['raw_ds_id']}/experiment-record?lang=en")
+    assert r_ds.status_code == 200
+    ds_secs = r_ds.json()["sections"]
+    assert ds_secs["dataset_provenance"]["applicable"] is True
+    assert ds_secs["clustering_configuration"]["applicable"] is False
+    assert ds_secs["execution_environment"]["applicable"] is True
+
+
+def test_dbscan_noise_scaler_and_environment_persistence(tmp_path):
+    """Verify DBSCAN noise records, StandardScaler info, and execution_environment snapshot are captured."""
+    proj_id = f"proj-dbscan-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (proj_id, "DBSCANNoiseTest", "test", now, now),
+        )
+        conn.commit()
+
+    csv_path = tmp_path / "dbscan_noise.csv"
+    sig_cols = [f"s{i}" for i in range(6)]
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["id"] + sig_cols)
+        # Tight cluster 0
+        for i in range(12):
+            w.writerow([f"C0_{i}"] + [f"{1.0 + 0.01 * i:.4f}" for _ in sig_cols])
+        # Tight cluster 1
+        for i in range(12):
+            w.writerow([f"C1_{i}"] + [f"{10.0 + 0.01 * i:.4f}" for _ in sig_cols])
+        # Far outliers -> DBSCAN noise (-1)
+        for i in range(4):
+            w.writerow([f"OUTLIER_{i}"] + [f"{100.0 + 50.0 * i:.4f}" for _ in sig_cols])
+
+    schema_config = {
+        "columns": {
+            "id": {"role": "id", "type": "categorical"},
+            **{c: {"role": "input", "type": "sequence"} for c in sig_cols},
+        },
+        "sequence_groups": [{"name": "ch0", "columns": sig_cols, "normalization": "none"}],
+        "sequence_normalization": "none",
+    }
+    ds = DataManager.register_dataset(proj_id, "NoiseSignals", csv_path, has_header=True, schema_config=schema_config)
+    res = ClusteringService.run_clustering(
+        project_id=proj_id,
+        source_type="dataset",
+        source_id=ds["id"],
+        algorithm="dbscan",
+        eps=0.5,
+        min_samples=4,
+        standardize=True,
+        reduction_method="pca",
+    )
+    cid = res["clustering_id"]
+
+    client = TestClient(app)
+    r = client.get(f"/api/lineage/entity/clustering/{cid}/experiment-record?lang=en")
+    assert r.status_code == 200
+    secs = r.json()["sections"]
+
+    dr = secs["dimensionality_reduction"]["reductions"][0]
+    assert dr["scaler"]["applied"] is True
+    assert dr["scaler"]["type"] == "StandardScaler"
+
+    cl = secs["clustering_configuration"]["clusterings"][0]
+    assert cl["algorithm"] == "dbscan"
+    assert cl["noise_records"]["has_noise"] is True
+    assert cl["noise_records"]["noise_count"] >= 1
+    assert any(sid.startswith("OUTLIER_") for sid in cl["noise_records"]["noise_sample_ids_preview"])
+
+    assert secs["execution_environment"]["source"] == "recorded_at_run"
+    assert len(secs["execution_environment"]["recorded_snapshots"]) >= 1
+
+
+def test_split_indices_summary_and_env_collector():
+    small = _summarize_split_indices(np.array([0, 1, 2]), np.array([3]), None)
+    assert small["train"]["count"] == 3
+    assert small["train"]["indices"] == [0, 1, 2]
+    assert len(small["train"]["sha256"]) == 64
+    assert small["test"]["count"] == 0
+    assert small["test"]["sha256"] is None
+
+    large = _summarize_split_indices(np.arange(2500), None, None)
+    assert large["train"]["count"] == 2500
+    assert large["train"]["indices"] is None
+    assert len(large["train"]["preview_head"]) == 15
+    assert len(large["train"]["preview_tail"]) == 5
+
+    env = collect_execution_environment()
+    assert env["python"]["version"]
+    assert env["libraries"].get("reportlab") is not None
+
+
+def test_mcp_get_experiment_record_tool(tmp_path):
+    ctx = _build_full_multistage_pipeline(tmp_path)
+
+    async def _run():
+        mcp = create_mcp_server()
+        rec = await _call_mcp_tool(
+            mcp,
+            "get_experiment_record",
+            {"entity_type": "clustering", "entity_id": ctx["sub_id"], "lang": "tr", "include_markdown": True},
+        )
+        assert rec["lang"] == "tr"
+        assert set(rec["sections"].keys()) == set(SECTION_KEYS)
+        assert "1. Veri Seti Kökeni" in rec["markdown"]
+
+        rec_nomd = await _call_mcp_tool(
+            mcp,
+            "get_experiment_record",
+            {"entity_type": "clustering", "entity_id": ctx["sub_id"], "lang": "en", "include_markdown": False},
+        )
+        assert "markdown" not in rec_nomd
+
+        exp_pdf = await _call_mcp_tool(
+            mcp,
+            "export_lineage_report",
+            {
+                "entity_type": "clustering",
+                "entity_id": ctx["sub_id"],
+                "report_kind": "experiment_record",
+                "output_format": "pdf",
+                "lang": "tr",
+                "filename": "mcp_exp_record_tr.pdf",
+            },
+        )
+        assert exp_pdf["status"] == "success"
+        assert exp_pdf["size_bytes"] > 1000
+        pdf_path = Path(exp_pdf["export_path"])
+        assert pdf_path.exists()
+        txt = _extract_pdf_text(pdf_path.read_bytes())
+        assert "Model Mimarisi" in txt
+        pdf_path.unlink(missing_ok=True)
+
+        exp_methods = await _call_mcp_tool(
+            mcp,
+            "export_lineage_report",
+            {
+                "entity_type": "clustering",
+                "entity_id": ctx["sub_id"],
+                "report_kind": "methods",
+                "output_format": "pdf",
+                "lang": "en",
+                "filename": "mcp_methods_en.pdf",
+            },
+        )
+        assert exp_methods["status"] == "success"
+        m_path = Path(exp_methods["export_path"])
+        assert m_path.exists()
+        assert "LineageEncoderNet" in _extract_pdf_text(m_path.read_bytes())
+        m_path.unlink(missing_ok=True)
+
+    anyio.run(_run)
+
+
+def test_pdf_fallback_when_reportlab_unavailable(tmp_path, monkeypatch):
+    """Verify PDF endpoints still produce valid PDFs even when reportlab is not installed in an older container."""
+    from app.services import pdf_report_service
+
+    ctx = _build_full_multistage_pipeline(tmp_path)
+    sub_id = ctx["sub_id"]
+    monkeypatch.setattr(pdf_report_service, "REPORTLAB_AVAILABLE", False)
+
+    client = TestClient(app)
+    r_m = client.get(f"/api/lineage/entity/clustering/{sub_id}/report?format=pdf&lang=en")
+    assert r_m.status_code == 200
+    assert r_m.content.startswith(b"%PDF-1.4")
+    assert "LineageEncoderNet" in _extract_pdf_text(r_m.content)
+
+    r_e = client.get(f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report?format=pdf&lang=tr")
+    assert r_e.status_code == 200
+    assert r_e.content.startswith(b"%PDF-1.4")
+    txt = _extract_pdf_text(r_e.content)
+    assert "Dataset Provenance" in txt
+    assert "Execution Environment" in txt
+

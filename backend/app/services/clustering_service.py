@@ -26,6 +26,7 @@ from app.core.config import CLUSTERS_DIR, DATASETS_DIR, resolve_storage_path
 from app.core.database import get_db_connection
 from app.services.data_manager import DataManager
 from app.services.feature_extraction import FeatureExtractor
+from app.services.environment_info import collect_execution_environment
 from datetime import datetime, timezone
 
 
@@ -1478,8 +1479,16 @@ class ClusteringService:
             X_proc = scaler.fit_transform(X)
             if np.isnan(X_proc).any() or np.isinf(X_proc).any():
                 X_proc = np.nan_to_num(X_proc, nan=0.0, posinf=0.0, neginf=0.0)
+            scaler_info: Dict[str, Any] = {
+                "type": "StandardScaler",
+                "applied": True,
+                "n_features": int(X.shape[1]),
+                "mean_preview": [round(float(v), 6) for v in scaler.mean_[:10]],
+                "scale_preview": [round(float(v), 6) for v in scaler.scale_[:10]],
+            }
         else:
             X_proc = np.asarray(X, dtype=np.float64)
+            scaler_info = {"type": None, "applied": False}
 
         Z: Optional[np.ndarray] = None
         probabilities: Optional[np.ndarray] = None
@@ -1955,6 +1964,9 @@ class ClusteringService:
         dest_dir = CLUSTERS_DIR / project_id
         dest_dir.mkdir(parents=True, exist_ok=True)
         result_file = dest_dir / f"{clustering_id}.npz"
+
+        reduction_info["scaler"] = scaler_info
+        reduction_info["execution_environment"] = collect_execution_environment()
 
         save_dict: Dict[str, Any] = {
             "cluster_labels": cluster_labels,

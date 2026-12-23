@@ -12,7 +12,9 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.core.responses import SafeJSONResponse, sanitize_for_json
-from app.services.lineage_service import LineageService
+from app.services.experiment_record_service import ExperimentRecordService
+from app.services.lineage_service import LineageService, _normalize_lang
+from app.services.pdf_report_service import render_experiment_record_pdf, render_methods_pdf
 
 
 router = APIRouter(
@@ -55,10 +57,14 @@ def get_project_research_flow(project_id: str):
 
 
 @router.get("/entity/{entity_type}/{entity_id}", response_model=Dict[str, Any], response_class=SafeJSONResponse)
-def get_entity_lineage(entity_type: str, entity_id: str):
+def get_entity_lineage(
+    entity_type: str,
+    entity_id: str,
+    lang: str = Query(default="en"),
+):
     """Returns upstream provenance subgraph, chronological steps, ancestor datasets, and Methods report."""
     try:
-        return LineageService.get_entity_lineage(entity_type, entity_id)
+        return LineageService.get_entity_lineage(entity_type, entity_id, lang=_normalize_lang(lang))
     except Exception as exc:
         raise _to_http_exception(exc) from exc
 
@@ -68,13 +74,18 @@ def get_entity_lineage_report(
     entity_type: str,
     entity_id: str,
     format: str = Query(default="markdown"),
+    lang: str = Query(default="en"),
 ):
-    """Downloads the academic Methods & Provenance report as Markdown or JSON."""
+    """Downloads the academic Methods & Provenance report as Markdown, PDF, or JSON."""
     fmt = str(format or "markdown").strip().lower()
-    if fmt not in ("markdown", "md", "json"):
-        raise HTTPException(status_code=400, detail=f"Unsupported report format '{format}'. Expected 'markdown' or 'json'.")
+    norm_lang = _normalize_lang(lang)
+    if fmt not in ("markdown", "md", "json", "pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported report format '{format}'. Expected 'markdown', 'pdf', or 'json'.",
+        )
     try:
-        lineage = LineageService.get_entity_lineage(entity_type, entity_id)
+        lineage = LineageService.get_entity_lineage(entity_type, entity_id, lang=norm_lang)
     except Exception as exc:
         raise _to_http_exception(exc) from exc
 
@@ -84,7 +95,20 @@ def get_entity_lineage_report(
             content=payload,
             media_type="application/json; charset=utf-8",
             headers={
-                "Content-Disposition": f'attachment; filename="provenance_{entity_type}_{entity_id[:8]}.json"'
+                "Content-Disposition": f'attachment; filename="provenance_{entity_type}_{entity_id[:8]}_{norm_lang}.json"'
+            },
+        )
+
+    if fmt == "pdf":
+        try:
+            pdf_bytes = render_methods_pdf(lineage, lang=norm_lang)
+        except Exception as exc:
+            raise _to_http_exception(exc) from exc
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="methods_provenance_{entity_type}_{entity_id[:8]}_{norm_lang}.pdf"'
             },
         )
 
@@ -93,7 +117,83 @@ def get_entity_lineage_report(
         content=md_bytes,
         media_type="text/markdown; charset=utf-8",
         headers={
-            "Content-Disposition": f'attachment; filename="methods_provenance_{entity_type}_{entity_id[:8]}.md"'
+            "Content-Disposition": f'attachment; filename="methods_provenance_{entity_type}_{entity_id[:8]}_{norm_lang}.md"'
+        },
+    )
+
+
+@router.get("/entity/{entity_type}/{entity_id}/experiment-record", response_model=Dict[str, Any], response_class=SafeJSONResponse)
+def get_entity_experiment_record(
+    entity_type: str,
+    entity_id: str,
+    lang: str = Query(default="en"),
+):
+    """Returns the detailed 11-section academic ML Experiment Record (JSON + Markdown)."""
+    try:
+        return ExperimentRecordService.build_experiment_record(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            lang=_normalize_lang(lang),
+        )
+    except Exception as exc:
+        raise _to_http_exception(exc) from exc
+
+
+@router.get("/entity/{entity_type}/{entity_id}/experiment-record/report")
+def get_entity_experiment_record_report(
+    entity_type: str,
+    entity_id: str,
+    format: str = Query(default="pdf"),
+    lang: str = Query(default="en"),
+):
+    """Downloads the 11-section academic ML Experiment Record as PDF, Markdown, or JSON."""
+    fmt = str(format or "pdf").strip().lower()
+    norm_lang = _normalize_lang(lang)
+    if fmt not in ("pdf", "markdown", "md", "json"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported report format '{format}'. Expected 'pdf', 'markdown', or 'json'.",
+        )
+    try:
+        record = ExperimentRecordService.build_experiment_record(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            lang=norm_lang,
+        )
+    except Exception as exc:
+        raise _to_http_exception(exc) from exc
+
+    if fmt == "json":
+        payload_obj = {k: v for k, v in record.items() if k != "markdown"}
+        payload = json.dumps(sanitize_for_json(payload_obj), indent=2, ensure_ascii=False).encode("utf-8")
+        return Response(
+            content=payload,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="ml_experiment_record_{entity_type}_{entity_id[:8]}_{norm_lang}.json"'
+            },
+        )
+
+    if fmt in ("markdown", "md"):
+        md_bytes = str(record.get("markdown") or "").encode("utf-8")
+        return Response(
+            content=md_bytes,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="ml_experiment_record_{entity_type}_{entity_id[:8]}_{norm_lang}.md"'
+            },
+        )
+
+    try:
+        lineage = LineageService.get_entity_lineage(entity_type, entity_id, lang=norm_lang)
+        pdf_bytes = render_experiment_record_pdf(record, lineage, lang=norm_lang)
+    except Exception as exc:
+        raise _to_http_exception(exc) from exc
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="ml_experiment_record_{entity_type}_{entity_id[:8]}_{norm_lang}.pdf"'
         },
     )
 

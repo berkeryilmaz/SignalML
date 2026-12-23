@@ -343,19 +343,20 @@ Performs unsupervised clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, or d
 ## 11. Research Flow & Signal Lineage (`/research-flow`)
 
 ### What It Does
-**Research Flow & Signal Lineage** visualizes the entire project provenance as an interactive multi-stage SVG DAG (Stage 0 Raw File → Stage 1 Raw Dataset → Stage 2 Processing/Split/Balance/Shuffle → Stage 3 Model & Training → Stage 4 Feature Extraction → Stage 5 Clustering → Stage 6 Sub-Cluster/Merge), generates reproducible **Academic Methods (Markdown/JSON)** reports, and exports **1:1 Aligned Raw Signals + Cluster Labels (CSV/NPZ)**.
+**Research Flow & Signal Lineage** visualizes the entire project provenance as an interactive multi-stage SVG DAG (Stage 0 Raw File → Stage 1 Raw Dataset → Stage 2 Processing/Split/Balance/Shuffle → Stage 3 Model Architecture → Stage 4 Model Training → Stage 5 Feature Extraction → Stage 6 Clustering → Stage 7+ Sub-Cluster/Merge), displays full layer-by-layer **Model Architecture** tables, generates reproducible **Academic Methods (Markdown / PDF / JSON)** reports, builds a comprehensive **11-Section ML Experiment Record (UI / Markdown / JSON / PDF)** with selectable **EN / TR** language support, and exports **1:1 Aligned Raw Signals + Cluster Labels (CSV/NPZ)**.
 
 ### Step-by-Step Instructions
 1. Open **Analysis → Research Flow & Lineage** (`/research-flow`).
-2. Inspect the **Project Overview (Full DAG)** showing every dataset, model, feature set, and clustering run in `Acoustic Transient Study`.
-3. Select the merged clustering run from the entity dropdown (or click its node directly on the canvas) to highlight its exact upstream path and inspect step-by-step **Parameters & Metrics** in the right-hand panel.
+2. Inspect the **Project Overview (Full DAG)** showing every dataset, model architecture, training run, feature set, and clustering run in `Acoustic Transient Study`.
+3. Select the merged clustering run from the entity dropdown (or click its node directly on the canvas) to highlight its exact upstream path and inspect step-by-step **Parameters & Metrics** (including the layer-by-layer **Model Architecture** table) in the right-hand panel.
 4. Click **Isolated Experiment Lineage** to filter the DAG strictly to the selected experiment's ancestors, or click **Export SVG** / **Export PNG (2x)** to save the provenance diagram.
-5. Switch to the **Academic Methods (Markdown / JSON)** tab to preview, copy, or download a structured Methods & Provenance report detailing every preprocessing step, neural architecture, training seed, and clustering metric.
-6. Switch to **Raw Signal Traceability** to verify 1:1 alignment statistics (matched count, synthetic count, unmatched count) and export **Raw Signal + Cluster Labels** as **CSV** or compressed **NPZ**.
+5. Switch to the **Academic Methods (MD / PDF / JSON)** tab to choose **EN / TR**, preview, copy, or download a structured Methods & Provenance report (including vector Lineage DAG in `.pdf`) detailing every preprocessing step, neural architecture layer table, training seed, and clustering metric.
+6. Switch to the **ML Experiment Record (11-Section)** tab to inspect all 11 academic reproducibility sections (*1. Dataset Provenance, 2. Preprocessing Configuration, 3. Model Architecture, 4. Training Configuration, 5. Training History, 6. Model Artifact, 7. Feature Extraction, 8. Dimensionality Reduction, 9. Clustering Configuration, 10. Evaluation, 11. Execution Environment*) in structured or Markdown view, switch between **EN / TR**, and download `.pdf` (with embedded vector Lineage DAG and Training History loss curves), `.md`, or `.json`.
+7. Switch to **Raw Signal Trace & Export** to verify 1:1 alignment statistics (matched count, synthetic count, unmatched count) and export **Raw Signal + Cluster Labels** as **CSV** or compressed **NPZ**.
 
 ### Key Parameters & Tips
 - **Deep Links:** Both **Clustering** and **Pivot & Charts** include a **Research Flow** button that jumps directly to `/research-flow` with that specific clustering pre-selected.
-- **Manuscript Readiness:** The generated Markdown Methods report includes exact parameter values (window lengths, learning rates, seeds, Silhouette/ARI/NMI scores) ready to paste into a paper's *Methods* section or supplementary material.
+- **Manuscript Readiness:** Both the **Academic Methods** and **11-Section ML Experiment Record** exports include exact checksums (SHA-256), layer-by-layer model architecture tables, split indices summaries, epoch-by-epoch training history, PCA explained variance, clustering/noise counts, metric computation methods, and execution environment specs (Python, TensorFlow/Keras, scikit-learn, CUDA/GPU, hardware) ready for papers and lab notebooks.
 
 ### Screenshots
 

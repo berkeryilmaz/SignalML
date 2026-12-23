@@ -56,6 +56,36 @@ _STAGE_LABELS = {
     "merged_clustering": "Merged Clustering",
 }
 
+_STAGE_LABELS_TR = {
+    "raw_file": "Ham Kaynak Dosya",
+    "raw_dataset": "Ham Veri Seti",
+    "signal_processing": "Sinyal İşleme",
+    "signal_processed": "Sinyal İşleme",
+    "split": "Veri Seti Bölme",
+    "balance": "Veri Seti Dengeleme",
+    "balanced": "Veri Seti Dengeleme",
+    "shuffle": "Veri Seti Karıştırma",
+    "shuffled": "Veri Seti Karıştırma",
+    "workflow_dataset": "İş Akışı Veri Seti",
+    "model": "Model Mimarisi",
+    "training_run": "Model Eğitimi",
+    "feature_extraction": "Özellik Çıkarımı",
+    "feature_dataset": "Özellik Veri Seti",
+    "clustering": "Kümeleme",
+    "subclustering": "Alt Kümeleme",
+    "merged_clustering": "Birleştirilmiş Kümeleme",
+}
+
+
+def _normalize_lang(lang: Optional[str]) -> str:
+    val = str(lang or "en").strip().lower()
+    return "tr" if val.startswith("tr") else "en"
+
+
+def _stage_label(kind: str, lang: str = "en") -> str:
+    table = _STAGE_LABELS_TR if _normalize_lang(lang) == "tr" else _STAGE_LABELS
+    return table.get(kind, kind.replace("_", " ").title())
+
 
 def _safe_json_loads(raw: Any, default: Any = None) -> Any:
     if raw is None:
@@ -146,6 +176,188 @@ class LineageService:
     """Builds project research flow DAGs, entity lineage reports, and raw signal alignments."""
 
     @staticmethod
+    def _extract_model_architecture(model_row: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Extracts full layer-by-layer architecture metadata (shapes, activations,
+        parameter counts, trainability, inbound links, and layer config) by merging
+        `summary_json` and `graph_json` safely for both modern and legacy model records.
+        """
+        graph = _safe_json_loads(model_row.get("graph_json"), {})
+        summary = _safe_json_loads(model_row.get("summary_json"), {})
+        if not isinstance(graph, dict):
+            graph = {}
+        if not isinstance(summary, dict):
+            summary = {}
+
+        graph_nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, dict)]
+        graph_links = graph.get("links") or []
+        summary_layers = [l for l in (summary.get("layers") or []) if isinstance(l, dict)]
+
+        node_by_id: Dict[str, Dict[str, Any]] = {}
+        for gn in graph_nodes:
+            nid = str(gn.get("id", "")).strip()
+            if nid:
+                node_by_id[nid] = gn
+
+        # Reconstruct directed node connections from LiteGraph links or dict links
+        inbound_node_ids: Dict[str, List[str]] = {}
+        connections: List[Dict[str, str]] = []
+        for lnk in graph_links:
+            src_id: Optional[str] = None
+            tgt_id: Optional[str] = None
+            if isinstance(lnk, (list, tuple)) and len(lnk) >= 5:
+                src_id = str(lnk[1])
+                tgt_id = str(lnk[3])
+            elif isinstance(lnk, dict):
+                if lnk.get("source") is not None and lnk.get("target") is not None:
+                    src_id = str(lnk["source"])
+                    tgt_id = str(lnk["target"])
+                elif lnk.get("origin_id") is not None and lnk.get("target_id") is not None:
+                    src_id = str(lnk["origin_id"])
+                    tgt_id = str(lnk["target_id"])
+            if src_id and tgt_id:
+                inbound_node_ids.setdefault(tgt_id, [])
+                if src_id not in inbound_node_ids[tgt_id]:
+                    inbound_node_ids[tgt_id].append(src_id)
+                connections.append({"source_node_id": src_id, "target_node_id": tgt_id})
+
+        def _clean_layer_props(props: Dict[str, Any]) -> Dict[str, Any]:
+            cleaned: Dict[str, Any] = {}
+            skip_keys = {"code", "custom_name"}
+            for k, v in (props or {}).items():
+                if k in skip_keys or v is None or v == "" or v == []:
+                    continue
+                if isinstance(v, (dict, list)) and len(json.dumps(sanitize_for_json(v))) > 240:
+                    continue
+                cleaned[str(k)] = v
+            return cleaned
+
+        def _format_shape_val(shp: Any) -> Optional[str]:
+            if shp is None:
+                return None
+            if isinstance(shp, str):
+                return shp.strip() or None
+            if isinstance(shp, (list, tuple)):
+                if not shp:
+                    return None
+                if all(isinstance(x, (list, tuple)) for x in shp):
+                    return ", ".join(
+                        "(" + ", ".join("None" if d in (None, -1) else str(d) for d in sub) + ")"
+                        for sub in shp
+                    )
+                return "(" + ", ".join("None" if d in (None, -1) else str(d) for d in shp) + ")"
+            return str(shp)
+
+        # First pass: collect output shapes & names by node_id
+        output_shape_by_node: Dict[str, Any] = {}
+        name_by_node: Dict[str, str] = {}
+        for sl in summary_layers:
+            nid = str(sl.get("node_id") or "").strip()
+            lname = str(sl.get("layer_name") or sl.get("name") or sl.get("custom_name") or nid)
+            if nid:
+                name_by_node[nid] = lname
+                if sl.get("output_shape") is not None:
+                    output_shape_by_node[nid] = sl.get("output_shape")
+
+        for gn in graph_nodes:
+            nid = str(gn.get("id", "")).strip()
+            if not nid:
+                continue
+            props = gn.get("properties") if isinstance(gn.get("properties"), dict) else {}
+            if nid not in name_by_node:
+                name_by_node[nid] = str(props.get("custom_name") or gn.get("title") or gn.get("type") or nid)
+            if nid not in output_shape_by_node and props.get("shape"):
+                output_shape_by_node[nid] = str(props.get("shape"))
+
+        architecture_layers: List[Dict[str, Any]] = []
+        if summary_layers:
+            for idx, sl in enumerate(summary_layers, 1):
+                nid = str(sl.get("node_id") or "").strip()
+                gn = node_by_id.get(nid, {})
+                props = gn.get("properties") if isinstance(gn.get("properties"), dict) else {}
+                raw_type = str(sl.get("layer_type") or gn.get("type") or "Layer")
+                clean_type = raw_type.split("/", 1)[-1] if "/" in raw_type else raw_type
+                in_nids = inbound_node_ids.get(nid, [])
+                inbound_names = [name_by_node.get(i_nid, i_nid) for i_nid in in_nids]
+
+                if sl.get("input_shape") is not None:
+                    in_shape = sl.get("input_shape")
+                elif in_nids:
+                    in_shapes = [output_shape_by_node.get(i_nid) for i_nid in in_nids if output_shape_by_node.get(i_nid) is not None]
+                    in_shape = in_shapes[0] if len(in_shapes) == 1 else (in_shapes if in_shapes else None)
+                elif clean_type.lower() == "input":
+                    in_shape = sl.get("output_shape")
+                else:
+                    in_shape = None
+
+                activation = sl.get("activation") or props.get("activation")
+                cfg = _clean_layer_props(props)
+                if sl.get("input_source"):
+                    cfg.setdefault("input_source", sl.get("input_source"))
+                if sl.get("channels"):
+                    cfg.setdefault("channels", sl.get("channels"))
+
+                architecture_layers.append({
+                    "index": idx,
+                    "node_id": nid or str(idx),
+                    "name": str(sl.get("layer_name") or sl.get("name") or f"layer_{idx}"),
+                    "custom_name": str(sl.get("custom_name") or props.get("custom_name") or ""),
+                    "layer_type": clean_type,
+                    "input_shape": _format_shape_val(in_shape),
+                    "output_shape": _format_shape_val(sl.get("output_shape")),
+                    "activation": str(activation) if activation not in (None, "") else None,
+                    "params": int(sl.get("params") or 0),
+                    "trainable": bool(sl.get("trainable", True)),
+                    "inbound_layers": inbound_names,
+                    "config": cfg,
+                })
+        else:
+            for idx, gn in enumerate(graph_nodes, 1):
+                nid = str(gn.get("id", idx))
+                props = gn.get("properties") if isinstance(gn.get("properties"), dict) else {}
+                raw_type = str(gn.get("type") or "Layer")
+                clean_type = raw_type.split("/", 1)[-1] if "/" in raw_type else raw_type
+                in_nids = inbound_node_ids.get(nid, [])
+                inbound_names = [name_by_node.get(i_nid, i_nid) for i_nid in in_nids]
+                architecture_layers.append({
+                    "index": idx,
+                    "node_id": nid,
+                    "name": str(props.get("custom_name") or gn.get("title") or f"{clean_type}_{nid}"),
+                    "custom_name": str(props.get("custom_name") or ""),
+                    "layer_type": clean_type,
+                    "input_shape": _format_shape_val(props.get("shape")) if clean_type.lower() == "input" else None,
+                    "output_shape": _format_shape_val(props.get("shape")) if clean_type.lower() == "input" else None,
+                    "activation": str(props.get("activation")) if props.get("activation") not in (None, "") else None,
+                    "params": 0,
+                    "trainable": clean_type.lower() != "input",
+                    "inbound_layers": inbound_names,
+                    "config": _clean_layer_props(props),
+                })
+
+        trainable_params = int(model_row.get("trainable_params") or summary.get("trainable_params") or 0)
+        non_trainable_params = int(model_row.get("non_trainable_params") or summary.get("non_trainable_params") or 0)
+        total_params = int(summary.get("total_params") or (trainable_params + non_trainable_params))
+
+        input_shapes = summary.get("input_shapes")
+        if input_shapes is None and summary.get("input_shape") is not None:
+            input_shapes = [summary.get("input_shape")]
+        output_shapes = summary.get("output_shapes")
+        if output_shapes is None and summary.get("output_shape") is not None:
+            output_shapes = [summary.get("output_shape")]
+
+        return {
+            "layer_count": len(architecture_layers),
+            "layer_types": [l["layer_type"] for l in architecture_layers],
+            "architecture_layers": architecture_layers,
+            "connections": connections,
+            "input_shapes": input_shapes or [],
+            "output_shapes": output_shapes or [],
+            "total_params": total_params,
+            "trainable_params": trainable_params,
+            "non_trainable_params": non_trainable_params,
+        }
+
+    @staticmethod
     def get_project_research_flow(project_id: str) -> Dict[str, Any]:
         """
         Queries all artifacts in a project and builds a typed, staged DAG
@@ -230,7 +442,7 @@ class LineageService:
             if node_kind == "raw_dataset":
                 stage = 1
             elif node_kind == "feature_dataset":
-                stage = 4
+                stage = 5
             else:
                 stage = 2
 
@@ -356,40 +568,61 @@ class LineageService:
                     "created_at": d.get("created_at"),
                 })
 
-        # 2. Models (Stage 3)
+        # 2. Models (Stage 3 — Model Architecture precedes Model Training)
         for m in model_rows:
             mid = str(m["id"])
-            graph = _safe_json_loads(m.get("graph_json"), {})
-            summary = _safe_json_loads(m.get("summary_json"), {})
-            layer_nodes = graph.get("nodes") if isinstance(graph, dict) else []
-            layer_types = [str(n.get("type", "")) for n in (layer_nodes or []) if isinstance(n, dict)]
-            total_params = int(m.get("trainable_params") or 0) + int(m.get("non_trainable_params") or 0)
+            arch = LineageService._extract_model_architecture(m)
+            total_params = arch["total_params"]
             _add_node({
                 "id": f"model:{mid}",
                 "entity_id": mid,
                 "entity_type": "model",
                 "node_kind": "model",
                 "label": str(m.get("name") or mid),
-                "subtitle": f"{m.get('task_type') or 'model'} · {len(layer_types)} layers",
+                "subtitle": f"{m.get('task_type') or 'model'} · {arch['layer_count']} layers",
                 "stage": 3,
                 "created_at": m.get("created_at"),
                 "params": {
                     "task_type": m.get("task_type"),
-                    "layer_count": len(layer_types),
-                    "layer_types": layer_types,
-                    "trainable_params": int(m.get("trainable_params") or 0),
-                    "non_trainable_params": int(m.get("non_trainable_params") or 0),
+                    "layer_count": arch["layer_count"],
+                    "layer_types": arch["layer_types"],
+                    "trainable_params": arch["trainable_params"],
+                    "non_trainable_params": arch["non_trainable_params"],
+                    "input_shapes": arch["input_shapes"],
+                    "output_shapes": arch["output_shapes"],
+                    "architecture_layers": arch["architecture_layers"],
+                    "connections": arch["connections"],
                 },
                 "metrics": {
                     "total_params": total_params,
-                    "input_shape": summary.get("input_shape") if isinstance(summary, dict) else None,
-                    "output_shape": summary.get("output_shape") if isinstance(summary, dict) else None,
+                    "trainable_params": arch["trainable_params"],
+                    "non_trainable_params": arch["non_trainable_params"],
+                    "input_shape": arch["input_shapes"][0] if len(arch["input_shapes"]) == 1 else (arch["input_shapes"] or None),
+                    "output_shape": arch["output_shapes"][0] if len(arch["output_shapes"]) == 1 else (arch["output_shapes"] or None),
                 },
                 "badges": [str(m.get("task_type") or "model")],
                 "shape": f"{total_params:,} params" if total_params else None,
             })
 
-        # 3. Training Runs (Stage 3)
+        # Index training runs by model_id for downstream feature/IDEC linking
+        runs_by_model: Dict[str, List[Dict[str, Any]]] = {}
+        for tr in run_rows:
+            runs_by_model.setdefault(str(tr.get("model_id") or ""), []).append(tr)
+
+        def _select_model_runs_for_downstream(mid: str, downstream_created_at: Optional[str]) -> List[Dict[str, Any]]:
+            model_runs = runs_by_model.get(mid) or []
+            if not model_runs:
+                return []
+            ds_ts = str(downstream_created_at or "")
+            if ds_ts:
+                eligible = [r for r in model_runs if str(r.get("created_at") or "") <= ds_ts]
+                if eligible:
+                    preferred = [r for r in eligible if str(r.get("status") or "").lower() in ("completed", "stopped")]
+                    return preferred or eligible
+            preferred_all = [r for r in model_runs if str(r.get("status") or "").lower() in ("completed", "stopped")]
+            return preferred_all or model_runs
+
+        # 3. Training Runs (Stage 4 — Model Training comes after Model Architecture)
         for tr in run_rows:
             tid = str(tr["id"])
             mid = str(tr.get("model_id") or "")
@@ -424,7 +657,7 @@ class LineageService:
                 "node_kind": "training_run",
                 "label": f"Train: {model_name}",
                 "subtitle": " · ".join(sub_parts),
-                "stage": 3,
+                "stage": 4,
                 "created_at": tr.get("created_at"),
                 "params": cfg,
                 "metrics": final_metrics,
@@ -434,9 +667,9 @@ class LineageService:
             if ds_id and ds_id in ds_by_id:
                 _add_edge(f"dataset:{ds_id}", f"training_run:{tid}", "trained_on", "train data")
             if mid and mid in model_by_id:
-                _add_edge(f"training_run:{tid}", f"model:{mid}", "trains_model", "updates weights")
+                _add_edge(f"model:{mid}", f"training_run:{tid}", "trains_model", "architecture")
 
-        # 4. Feature Extractions (Stage 4)
+        # 4. Feature Extractions (Stage 5)
         for f in feat_rows:
             fid = str(f["id"])
             mid = str(f.get("model_id") or "")
@@ -454,7 +687,7 @@ class LineageService:
                 "node_kind": "feature_extraction",
                 "label": f"Features ({layer_id or 'layer'})",
                 "subtitle": f"{model_name} · dim={feat_dim}",
-                "stage": 4,
+                "stage": 5,
                 "created_at": f.get("created_at"),
                 "params": {
                     "model_id": mid,
@@ -470,11 +703,16 @@ class LineageService:
                 "shape": _format_shape(sample_cnt, feat_dim),
             })
             if mid and mid in model_by_id:
-                _add_edge(f"model:{mid}", f"feature:{fid}", "extracts_features", "model")
+                linked_runs = _select_model_runs_for_downstream(mid, f.get("created_at"))
+                if linked_runs:
+                    for lr_row in linked_runs:
+                        _add_edge(f"training_run:{lr_row['id']}", f"feature:{fid}", "extracts_features", "trained model")
+                else:
+                    _add_edge(f"model:{mid}", f"feature:{fid}", "extracts_features", "model")
             if ds_id and ds_id in ds_by_id:
                 _add_edge(f"dataset:{ds_id}", f"feature:{fid}", "feature_input_dataset", "input signals")
 
-        # 5. Clusterings, Sub-clusterings, Merged Clusterings (Stage 5 & 6+)
+        # 5. Clusterings, Sub-clusterings, Merged Clusterings (Stage 6 & 7+)
         clustering_targets: List[Dict[str, Any]] = []
         for c in clust_rows:
             cid = str(c["id"])
@@ -488,13 +726,13 @@ class LineageService:
 
             if run_kind == "subcluster":
                 node_kind = "subclustering"
-                stage = 5 + max(1, h_depth)
+                stage = 6 + max(1, h_depth)
             elif run_kind in ("merged", "merge", "cluster_merge", "subcluster_merge"):
                 node_kind = "merged_clustering"
-                stage = 5 + max(1, h_depth)
+                stage = 6 + max(1, h_depth)
             else:
                 node_kind = "clustering"
-                stage = 5
+                stage = 6
 
             n_clusters = metrics.get("n_clusters") or params.get("n_clusters")
             sil = metrics.get("silhouette_score")
@@ -553,7 +791,12 @@ class LineageService:
             # Also link IDEC model if specified
             idec_model_id = str(params.get("model_id") or "").strip()
             if idec_model_id and idec_model_id in model_by_id:
-                _add_edge(f"model:{idec_model_id}", f"clustering:{cid}", "idec_model", "IDEC model")
+                idec_runs = _select_model_runs_for_downstream(idec_model_id, c.get("created_at"))
+                if idec_runs:
+                    for ir in idec_runs:
+                        _add_edge(f"training_run:{ir['id']}", f"clustering:{cid}", "idec_model", "IDEC trained")
+                else:
+                    _add_edge(f"model:{idec_model_id}", f"clustering:{cid}", "idec_model", "IDEC model")
 
             clustering_targets.append({
                 "entity_type": "clustering",
@@ -707,51 +950,91 @@ class LineageService:
         steps: List[Dict[str, Any]],
         ancestor_datasets: List[Dict[str, Any]],
         project_id: str,
+        lang: str = "en",
     ) -> str:
+        is_tr = _normalize_lang(lang) == "tr"
+        title_prefix = "Yöntemler ve Köken Raporu" if is_tr else "Methods & Provenance Report"
+        lbl_proj = "Proje ID" if is_tr else "Project ID"
+        lbl_target = "Hedef Varlık" if is_tr else "Target Entity"
+        lbl_stage = "Aşama" if is_tr else "Stage"
+        lbl_gen = "Oluşturulma (UTC)" if is_tr else "Generated (UTC)"
+        lbl_ds_sec = "## Sinyal Veri Seti Kökeni" if is_tr else "## Signal Dataset Lineage"
+        lbl_steps_sec = "## Kronolojik Süreç Adımları" if is_tr else "## Chronological Pipeline Steps"
+        lbl_step = "Adım" if is_tr else "Step"
+        lbl_shape = "Boyut (Shape)" if is_tr else "Shape"
+        lbl_created = "Oluşturulma" if is_tr else "Created"
+        lbl_arch = "Model Mimarisi (Katman Detayları)" if is_tr else "Model Architecture (Layer Details)"
+        lbl_params = "Parametreler" if is_tr else "Parameters"
+        lbl_metrics = "Metrikler" if is_tr else "Metrics"
+
         lines: List[str] = [
-            f"# Methods & Provenance Report: {target_node.get('label')}",
+            f"# {title_prefix}: {target_node.get('label')}",
             "",
-            f"- **Project ID**: `{project_id}`",
-            f"- **Target Entity**: `{target_node.get('entity_type')}` (`{target_node.get('entity_id')}`)",
-            f"- **Stage**: {_STAGE_LABELS.get(target_node.get('node_kind', ''), target_node.get('node_kind', ''))}",
-            f"- **Generated (UTC)**: `{datetime.now(timezone.utc).isoformat()}`",
+            f"- **{lbl_proj}**: `{project_id}`",
+            f"- **{lbl_target}**: `{target_node.get('entity_type')}` (`{target_node.get('entity_id')}`)",
+            f"- **{lbl_stage}**: {_stage_label(target_node.get('node_kind', ''), lang)}",
+            f"- **{lbl_gen}**: `{datetime.now(timezone.utc).isoformat()}`",
             "",
         ]
         if ancestor_datasets:
-            lines.append("## Signal Dataset Lineage")
+            lines.append(lbl_ds_sec)
             lines.append("")
             for idx, ds in enumerate(ancestor_datasets, 1):
                 tags = []
                 if ds.get("is_root_raw"):
-                    tags.append("Root Raw")
+                    tags.append("Kök Ham" if is_tr else "Root Raw")
                 if ds.get("is_active_source"):
-                    tags.append("Active Source")
+                    tags.append("Aktif Kaynak" if is_tr else "Active Source")
                 tag_str = f" _({', '.join(tags)})_" if tags else ""
+                shape_lbl = "boyut" if is_tr else "shape"
                 lines.append(
                     f"{idx}. **{ds['name']}** (`{ds['dataset_id']}`){tag_str} — "
-                    f"{ds.get('stage_label', 'Dataset')}, shape `{ds.get('row_count', 0)} × {ds.get('col_count', 0)}`"
+                    f"{_stage_label(ds.get('kind', 'raw_dataset'), lang)}, {shape_lbl} `{ds.get('row_count', 0)} × {ds.get('col_count', 0)}`"
                 )
             lines.append("")
 
-        lines.append("## Chronological Pipeline Steps")
+        lines.append(lbl_steps_sec)
         lines.append("")
         for st in steps:
-            lines.append(f"### Step {st['step_number']}: {st['stage_label']} — {st['title']}")
+            stage_lbl = _stage_label(st.get("node_kind", ""), lang)
+            lines.append(f"### {lbl_step} {st['step_number']}: {stage_lbl} — {st['title']}")
             lines.append("")
             lines.append(st["summary_text"])
             if st.get("shape"):
-                lines.append(f"- **Shape**: `{st['shape']}`")
+                lines.append(f"- **{lbl_shape}**: `{st['shape']}`")
             if st.get("created_at"):
-                lines.append(f"- **Created**: `{st['created_at']}`")
-            params = st.get("parameters") or {}
+                lines.append(f"- **{lbl_created}**: `{st['created_at']}`")
+            params = dict(st.get("parameters") or {})
+            arch_layers = params.pop("architecture_layers", None) if st.get("node_kind") == "model" else None
+            params.pop("connections", None) if st.get("node_kind") == "model" else None
+
+            if isinstance(arch_layers, list) and arch_layers:
+                lines.append(f"- **{lbl_arch}**:")
+                lines.append("")
+                if is_tr:
+                    lines.append("| # | Katman | Tip | Giriş Şekli | Çıkış Şekli | Aktivasyon | Parametre | Eğitilebilir | Yapılandırma |")
+                else:
+                    lines.append("| # | Layer | Type | Input Shape | Output Shape | Activation | Params | Trainable | Config |")
+                lines.append("|---:|---|---|---|---|---|---:|---|---|")
+                for layer in arch_layers:
+                    cfg = layer.get("config") or {}
+                    cfg_str = ", ".join(f"{k}={v}" for k, v in list(cfg.items())[:6]) if cfg else "—"
+                    tr_val = ("Evet" if layer.get("trainable") else "Hayır") if is_tr else ("Yes" if layer.get("trainable") else "No")
+                    lines.append(
+                        f"| {layer.get('index', '')} | `{layer.get('name', '')}` | `{layer.get('layer_type', '')}` | "
+                        f"`{layer.get('input_shape') or '—'}` | `{layer.get('output_shape') or '—'}` | "
+                        f"`{layer.get('activation') or '—'}` | {int(layer.get('params') or 0):,} | {tr_val} | {cfg_str} |"
+                    )
+                lines.append("")
+
             if params:
-                lines.append("- **Parameters**:")
+                lines.append(f"- **{lbl_params}**:")
                 lines.append("```json")
                 lines.append(json.dumps(sanitize_for_json(params), indent=2))
                 lines.append("```")
             metrics = st.get("metrics") or {}
             if metrics:
-                lines.append("- **Metrics**:")
+                lines.append(f"- **{lbl_metrics}**:")
                 lines.append("```json")
                 lines.append(json.dumps(sanitize_for_json(metrics), indent=2))
                 lines.append("```")
@@ -760,7 +1043,7 @@ class LineageService:
         return "\n".join(lines).strip() + "\n"
 
     @staticmethod
-    def get_entity_lineage(entity_type: str, entity_id: str) -> Dict[str, Any]:
+    def get_entity_lineage(entity_type: str, entity_id: str, lang: str = "en") -> Dict[str, Any]:
         """
         Extracts the upstream provenance subgraph, chronological step list,
         ancestor signal datasets, and academic Methods report (Markdown + JSON)
@@ -864,15 +1147,18 @@ class LineageService:
                     "original_filename": item.get("original_filename"),
                 })
 
+        norm_lang = _normalize_lang(lang)
         root_raw_dataset = ancestor_datasets[0] if ancestor_datasets else None
         methods_markdown = LineageService._build_methods_markdown(
             target_node=target_node,
             steps=steps,
             ancestor_datasets=ancestor_datasets,
             project_id=project_id,
+            lang=norm_lang,
         )
         methods_json = {
             "project_id": project_id,
+            "lang": norm_lang,
             "entity_type": et,
             "entity_id": entity_id,
             "target_label": target_node.get("label"),
@@ -886,6 +1172,7 @@ class LineageService:
             "entity_type": et,
             "entity_id": entity_id,
             "project_id": project_id,
+            "lang": norm_lang,
             "target_node": target_node,
             "subgraph": {
                 "nodes": [nodes_by_id[nid] for nid in ordered_ids],
