@@ -2144,7 +2144,570 @@
         `;
     }
 
+    function renderStatusBadgeHtml(status) {
+        const s = String(status || "unknown").trim().toLowerCase();
+        let cls = "";
+        if (s === "verified" || s === "ok" || s === "valid") cls = "is-verified";
+        else if (s === "missing" || s === "missing_on_disk" || s === "missing_file" || s === "not_found" || s === "mismatch" || s === "checksum_mismatch" || s === "corrupted" || s === "error") cls = "is-missing";
+        else if (s === "unreadable" || s === "unverified" || s === "unavailable" || s === "invalid" || s === "modified") cls = "is-warning";
+        return `<span class="rf-status-badge${cls ? " " + cls : ""}">${esc(s || "unknown")}</span>`;
+    }
+
+    function renderSeverityBadgeHtml(severity) {
+        const s = String(severity || "info").trim().toLowerCase();
+        let cls = "is-info";
+        if (s === "critical" || s === "error" || s === "high") cls = "is-error";
+        else if (s === "warning" || s === "warn" || s === "medium") cls = "is-warning";
+        return `<span class="rf-severity-badge ${cls}">${esc(s || "info")}</span>`;
+    }
+
+    function severityBoxClass(severity) {
+        const s = String(severity || "info").trim().toLowerCase();
+        if (s === "critical" || s === "error" || s === "high") return "is-error";
+        if (s === "warning" || s === "warn" || s === "medium") return "is-warning";
+        return "is-info";
+    }
+
+    function humanizeFieldKey(key) {
+        return String(key || "")
+            .replace(/_/g, " ")
+            .replace(/\b\w/g, (ch) => ch.toUpperCase());
+    }
+
+    function wireManuscriptTocLinks(containerEl) {
+        if (!containerEl) return;
+        containerEl.querySelectorAll("[data-rf-toc-target]").forEach((lnk) => {
+            lnk.addEventListener("click", (e) => {
+                e.preventDefault();
+                const targetId = lnk.getAttribute("data-rf-toc-target");
+                const targetEl = targetId ? document.getElementById(targetId) : null;
+                if (targetEl) targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+            });
+        });
+    }
+
+    function formatShapeDtypeCell(shapeVal, dtypeVal) {
+        let shapeStr = "—";
+        if (Array.isArray(shapeVal) && shapeVal.length > 0) {
+            shapeStr = shapeVal.map((x) => (Number.isFinite(Number(x)) ? Number(x).toLocaleString("en-US") : String(x))).join(" × ");
+        } else if (typeof shapeVal === "string" && shapeVal.trim()) {
+            shapeStr = shapeVal.trim();
+        }
+        if (dtypeVal && String(dtypeVal).trim()) {
+            return shapeStr !== "—" ? `${shapeStr} (${String(dtypeVal).trim()})` : String(dtypeVal).trim();
+        }
+        return shapeStr;
+    }
+
+    function formatMissingValuesCell(mv) {
+        if (!mv || typeof mv !== "object") return "—";
+        if (mv.nan_count === null || mv.nan_count === undefined) return "—";
+        const ratio = mv.missing_ratio !== null && mv.missing_ratio !== undefined
+            ? Number(mv.missing_ratio) === 0
+                ? "0%"
+                : `${(Number(mv.missing_ratio) * 100).toFixed(4)}%`
+            : "—";
+        return `NaN=${mv.nan_count}, Inf=${mv.inf_count ?? 0} (${ratio})`;
+    }
+
+    function renderProvenanceReportPaperHtml(lineage, prov) {
+        const isTr = (prov.lang || lineage.lang || state.reportLang) === "tr";
+        const secs = prov.sections || {};
+        const titles = prov.section_titles || {};
+        const idSec = secs.report_identification || {};
+        const execSec = secs.executive_summary || {};
+        const dsSec = secs.dataset_provenance || {};
+        const linSec = secs.dataset_lineage || {};
+        const histSec = secs.processing_history || {};
+        const txSec = secs.transformation_parameters || {};
+        const dagSec = secs.provenance_lineage_graph || {};
+        const regSec = secs.artifact_registry || {};
+        const intSec = secs.data_integrity_and_checksums || {};
+        const reproSec = secs.reproducibility_statement || {};
+
+        const targetEnt = idSec.target_entity || {};
+        const targetLabel = prov.target_label || targetEnt.label || (lineage.target_node && lineage.target_node.label) || lineage.entity_id || "Entity";
+        const reportId = prov.report_id || idSec.report_id || "PROV-—";
+        const reportVer = idSec.report_version || prov.schema_version || "2.0";
+        const linkedExpId = prov.linked_experiment_id || idSec.linked_experiment_id || "EXP-—";
+        const projectName = prov.project_name || idSec.project_name || lineage.project_id || "—";
+        const projectId = prov.project_id || idSec.project_id || lineage.project_id || "—";
+        const entityType = prov.entity_type || targetEnt.type || lineage.entity_type || "—";
+        const entityId = prov.entity_id || targetEnt.id || lineage.entity_id || "—";
+        const genUtc = prov.generated_at_utc || idSec.generated_at_utc || "";
+        const narrative = execSec.narrative || prov.narrative || lineage.methods_narrative || "";
+
+        const tblLbl = isTr ? "Tablo" : "Table";
+        let tblNum = 0;
+        const capHtml = (txt) => {
+            tblNum += 1;
+            return `<div class="rf-table-caption"><strong>${tblLbl} ${tblNum}.</strong> ${esc(txt)}</div>`;
+        };
+        const secHeading = (key, fallbackTitle) => {
+            const t = titles[key] || fallbackTitle;
+            return `<h2 class="rf-paper-h2">${esc(t)}</h2>`;
+        };
+
+        const provSpecs = [
+            { key: "report_identification", toc: isTr ? "Kimlik" : "Identification", title: "1. Report Identification" },
+            { key: "executive_summary", toc: isTr ? "Özet" : "Executive Summary", title: "2. Executive Summary" },
+            { key: "dataset_provenance", toc: isTr ? "Veri Kökeni" : "Dataset Provenance", title: "3. Dataset Provenance" },
+            { key: "dataset_lineage", toc: isTr ? "Soy Ağacı" : "Dataset Lineage", title: "4. Dataset Lineage" },
+            { key: "processing_history", toc: isTr ? "İşlem Geçmişi" : "Processing History", title: "5. Processing History" },
+            { key: "transformation_parameters", toc: isTr ? "Dönüşümler" : "Transformations", title: "6. Transformation Parameters" },
+            { key: "provenance_lineage_graph", toc: isTr ? "Köken DAG" : "Lineage DAG", title: "7. Provenance Lineage Graph (DAG)" },
+            { key: "artifact_registry", toc: isTr ? "Artefaktlar" : "Artifact Registry", title: "8. Artifact Registry" },
+            { key: "data_integrity_and_checksums", toc: isTr ? "Bütünlük" : "Data Integrity", title: "9. Data Integrity & Checksums" },
+            { key: "reproducibility_statement", toc: isTr ? "Tekrarlanabilirlik" : "Reproducibility", title: "10. Reproducibility Statement" },
+        ];
+
+        const tocHtml = `
+            <nav class="rf-paper-toc" aria-label="${isTr ? "Bölüm dizini" : "Provenance section index"}">
+                ${provSpecs
+                    .map((sp, i) => `<a href="#rf-prov-sec-${esc(sp.key)}" class="rf-paper-toc-link" data-rf-toc-target="rf-prov-sec-${esc(sp.key)}">${i + 1}. ${esc(sp.toc)}</a>`)
+                    .join("")}
+            </nav>
+        `;
+
+        // 1. Report Identification
+        const idPairs = [
+            [isTr ? "Rapor ID" : "Report ID", reportId],
+            [isTr ? "Rapor Sürümü" : "Report Version", `v${reportVer}`],
+            [isTr ? "Eşlik Eden Deney ID" : "Linked Experiment ID", linkedExpId],
+            [isTr ? "Proje" : "Project", `${projectName} (${projectId})`],
+            [isTr ? "Hedef Varlık" : "Target Entity", `${entityType} (${entityId}) — ${targetLabel}`],
+            [isTr ? "Hedef Aşama" : "Target Stage", targetEnt.stage || "—"],
+            [isTr ? "Kök Veri Seti ID" : "Root Dataset ID", idSec.root_dataset_id || "—"],
+            [isTr ? "Aktif Veri Seti ID" : "Active Dataset ID", idSec.active_dataset_id || "—"],
+            [isTr ? "Model ID Listesi" : "Model IDs", Array.isArray(idSec.model_ids) && idSec.model_ids.length ? idSec.model_ids.join(", ") : "—"],
+            [isTr ? "Eğitim Koşusu ID Listesi" : "Training Run IDs", Array.isArray(idSec.training_run_ids) && idSec.training_run_ids.length ? idSec.training_run_ids.join(", ") : "—"],
+            [isTr ? "Kümeleme ID Listesi" : "Clustering IDs", Array.isArray(idSec.clustering_ids) && idSec.clustering_ids.length ? idSec.clustering_ids.join(", ") : "—"],
+            [isTr ? "Oluşturulma (UTC)" : "Generated (UTC)", genUtc ? formatTimestamp(genUtc) : "—"],
+        ];
+        const sec1Html = `
+            <section id="rf-prov-sec-report_identification" class="rf-paper-section">
+                ${secHeading("report_identification", "1. Report Identification")}
+                ${capHtml(isTr ? "Rapor kimliği ve çapraz referans özet bilgileri." : "Report identification and cross-reference metadata.")}
+                ${renderBooktabsKvTable(idPairs, isTr, isTr ? ["Alan", "Değer"] : ["Field", "Value"])}
+            </section>
+        `;
+
+        // 2. Executive Summary
+        const sm = execSec.summary_metrics || {};
+        const kpiCards = [
+            { label: isTr ? "Veri Seti Sürümleri" : "Dataset Revisions", val: Number(sm.dataset_revisions ?? (dsSec.datasets || []).length).toLocaleString("en-US") },
+            { label: isTr ? "Dönüşüm Adımları" : "Transformation Steps", val: Number(sm.transformation_steps ?? (txSec.transformations || []).length).toLocaleString("en-US") },
+            { label: isTr ? "Toplam Artefakt" : "Total Artifacts", val: Number(sm.total_artifacts ?? (regSec.artifacts || []).length).toLocaleString("en-US") },
+            { label: isTr ? "Doğrulanmış Artefakt" : "Verified Artifacts", val: Number(sm.verified_artifacts ?? 0).toLocaleString("en-US") },
+            { label: isTr ? "Bütünlük Uyuşmazlığı" : "Discrepancies", val: Number(sm.discrepancy_count ?? (intSec.discrepancies || []).length).toLocaleString("en-US") },
+        ];
+        const sec2Html = `
+            <section id="rf-prov-sec-executive_summary" class="rf-paper-section">
+                ${secHeading("executive_summary", "2. Executive Summary")}
+                <div class="rf-paper-abstract" style="margin-top: 8px;">
+                    <div class="rf-paper-abstract-head">
+                        <span class="rf-paper-abstract-label">${isTr ? "Özet ve Yöntem Anlatımı." : "Executive Narrative."}</span>
+                        <button type="button" id="rf-copy-narrative-btn" class="btn btn-secondary btn-xs" style="font-family: Inter, sans-serif;">
+                            ${iconHtml("copy", "icon-xs")}
+                            <span>${isTr ? "Metni Kopyala" : "Copy Narrative"}</span>
+                        </button>
+                    </div>
+                    <div>${esc(narrative || "—")}</div>
+                </div>
+                <div class="rf-prov-kpi-strip">
+                    ${kpiCards
+                        .map(
+                            (k) => `
+                            <div class="rf-prov-kpi-item">
+                                <div class="rf-prov-kpi-label">${esc(k.label)}</div>
+                                <div class="rf-prov-kpi-val">${esc(k.val)}</div>
+                            </div>
+                        `
+                        )
+                        .join("")}
+                </div>
+            </section>
+        `;
+
+        // 3. Dataset Provenance
+        const dsRowsList = Array.isArray(dsSec.datasets) ? dsSec.datasets : [];
+        let dsProvBody = `<div class="rf-na-note">${esc(isTr ? "Bu varlık için veri seti kaydı bulunmamaktadır." : "No datasets linked in this entity's provenance subgraph.")}</div>`;
+        if (dsRowsList.length > 0) {
+            const dsHdr = isTr
+                ? ["Veri Seti", "Aşama", "Boyut", "Dtype", "Eksik Değerler", "Boyut (Bayt)", "Veri Sürümü"]
+                : ["Dataset", "Stage", "Shape", "Dtype", "Missing Values", "Size", "Data Version"];
+            const dsRows = dsRowsList.map((d) => {
+                const subBits = [d.artifact_id || d.dataset_id, d.original_filename].filter(Boolean).join(" · ");
+                const dsCell = {
+                    html: true,
+                    value: `<strong>${esc(d.name || d.dataset_id || "—")}</strong>${subBits ? `<div class="rf-cell-sub rf-mono">${esc(subBits)}</div>` : ""}`,
+                };
+                return [
+                    dsCell,
+                    d.stage_label || d.node_kind || "—",
+                    d.shape || "—",
+                    d.dtype || "—",
+                    formatMissingValuesCell(d.missing_values),
+                    formatFileSize(d.file_size_bytes),
+                    d.data_version || "—",
+                ];
+            });
+            dsProvBody =
+                capHtml(isTr ? "Köken grafiğindeki veri setlerinin boyut, tür, eksik değer ve sürüm özeti." : "Dataset provenance, dimensions, data types, missingness audit, and data versions.") +
+                renderBooktabsTable(dsHdr, dsRows, { rightCols: [5], monoCols: [2, 3, 6], keyCol: true });
+        }
+        const sec3Html = `
+            <section id="rf-prov-sec-dataset_provenance" class="rf-paper-section">
+                ${secHeading("dataset_provenance", "3. Dataset Provenance")}
+                ${dsProvBody}
+            </section>
+        `;
+
+        // 4. Dataset Lineage
+        const linChain = Array.isArray(linSec.chain) ? linSec.chain : [];
+        let dsLinBody = `<div class="rf-na-note">${esc(isTr ? "Veri seti türetme zinciri bulunmamaktadır." : "No dataset derivation chain is present.")}</div>`;
+        if (linChain.length > 0) {
+            const linHdr = isTr
+                ? ["#", "Üst → Alt Veri Seti", "Aşama", "Boyut", "Rol", "Artefakt ID"]
+                : ["#", "Parent → Child", "Stage", "Shape", "Role", "Artifact ID"];
+            const linRows = linChain.map((item) => {
+                const arrow = item.parent_dataset_id
+                    ? `${item.parent_dataset_id} → ${item.dataset_id}`
+                    : `ORIGIN → ${item.dataset_id}`;
+                return [
+                    String(item.step_order ?? ""),
+                    {
+                        html: true,
+                        value: `<span class="rf-mono">${esc(arrow)}</span>${item.dataset_name ? `<div class="rf-cell-sub">${esc(item.dataset_name)}</div>` : ""}`,
+                    },
+                    item.stage_label || item.node_kind || "—",
+                    item.shape || "—",
+                    item.role || "—",
+                    item.artifact_id || "—",
+                ];
+            });
+            dsLinBody =
+                capHtml(isTr ? "Sıralı veri seti türetme zinciri (üst → alt)." : "Ordered dataset derivation lineage chain (parent → child).") +
+                renderBooktabsTable(linHdr, linRows, { rightCols: [0], monoCols: [3, 5] });
+        }
+        const sec4Html = `
+            <section id="rf-prov-sec-dataset_lineage" class="rf-paper-section">
+                ${secHeading("dataset_lineage", "4. Dataset Lineage")}
+                ${dsLinBody}
+            </section>
+        `;
+
+        // 5. Processing History (concise cross-ref for model/training, NO model layer table dump!)
+        const histSteps = Array.isArray(histSec.steps) ? histSec.steps : [];
+        let histBody = `<div class="rf-na-note">${esc(isTr ? "İşlem adımı kaydedilmemiştir." : "No processing steps recorded.")}</div>`;
+        if (histSteps.length > 0) {
+            const hHdr = isTr
+                ? ["Adım", "Aşama", "Varlık", "Giriş → Çıkış", "Boyut", "Oluşturulma"]
+                : ["Step", "Stage", "Entity", "Input → Output", "Shape", "Created"];
+            const hRows = histSteps.map((st) => {
+                const inStr = Array.isArray(st.input_ids) && st.input_ids.length ? st.input_ids.join(", ") : "origin";
+                const outStr = st.output_id || st.entity_id || "—";
+                const isMlCrossRef = st.node_kind === "model" || st.node_kind === "training_run" || Boolean(st.cross_reference);
+                const xref = st.cross_reference || {};
+                const xrefBadge = isMlCrossRef
+                    ? `<div class="rf-cell-sub"><em>${esc(isTr ? "Çapraz Ref:" : "Companion Ref:")}</em> <code>${esc(xref.linked_experiment_id || linkedExpId)}</code></div>`
+                    : "";
+                const noteText = st.summary_text ? `<div class="rf-cell-sub">${esc(truncateText(st.summary_text, 150))}</div>` : "";
+                const entityCell = {
+                    html: true,
+                    value: `<strong>${esc(st.title || st.entity_id || "—")}</strong>${st.artifact_id ? `<div class="rf-cell-sub rf-mono">${esc(st.artifact_id)}</div>` : ""}${xrefBadge}${noteText}`,
+                };
+                return [
+                    String(st.step_number ?? ""),
+                    st.stage_label || st.node_kind || "—",
+                    entityCell,
+                    `${inStr} → ${outStr}`,
+                    st.shape || "—",
+                    st.created_at ? formatTimestamp(st.created_at) : "—",
+                ];
+            });
+            histBody =
+                capHtml(isTr ? "Kronolojik işlem geçmişi (model ve eğitim düğümleri yalnızca çapraz referans olarak gösterilir)." : "Chronological processing history (model and training steps cross-referenced to companion ML Experiment Record).") +
+                renderBooktabsTable(hHdr, hRows, { rightCols: [0], monoCols: [3, 4] });
+        }
+        const sec5Html = `
+            <section id="rf-prov-sec-processing_history" class="rf-paper-section">
+                ${secHeading("processing_history", "5. Processing History")}
+                ${histBody}
+            </section>
+        `;
+
+        // 6. Transformation Parameters
+        const txParts = [];
+        if (txSec.excluded_ml_details_note) {
+            txParts.push(`<div class="rf-na-note" style="margin-bottom: 12px;">${esc(txSec.excluded_ml_details_note)}</div>`);
+        }
+        (txSec.signal_processing_pipelines || []).forEach((pipe) => {
+            const pSteps = Array.isArray(pipe.pipeline_steps) ? pipe.pipeline_steps : [];
+            const pHdr = isTr ? ["#", "İşlem", "Parametreler"] : ["#", "Operation", "Parameters"];
+            const pRows = pSteps.map((ps, idx) => [
+                String(ps.step_index ?? idx + 1),
+                ps.operation || `op_${idx + 1}`,
+                formatAcademicVal(ps.params || {}),
+            ]);
+            txParts.push(`
+                <h3 class="rf-paper-h3">${isTr ? "Sinyal Ön İşleme Hattı" : "Signal Processing Pipeline"}: ${esc(pipe.title || pipe.dataset_id)}</h3>
+                ${capHtml(isTr ? `Sinyal ön işleme adımları (${pipe.dataset_id || ""}).` : `Signal processing operations (${pipe.dataset_id || ""}).`)}
+                ${pRows.length ? renderBooktabsTable(pHdr, pRows, { rightCols: [0], monoCols: [1] }) : `<div class="rf-na-note">${esc(isTr ? "İşlem adımı yok." : "No pipeline operations recorded.")}</div>`}
+            `);
+        });
+        const renderParamKvBlock = (heading, caption, obj) => {
+            const entries = Object.entries(obj || {}).filter(([, v]) => v !== null && v !== undefined && v !== "" && !(Array.isArray(v) && v.length === 0));
+            if (entries.length === 0) return "";
+            return `
+                <h3 class="rf-paper-h3">${esc(heading)}</h3>
+                ${capHtml(caption)}
+                ${renderBooktabsKvTable(entries, isTr)}
+            `;
+        };
+        (txSec.dataset_splits || []).forEach((rec) => {
+            txParts.push(renderParamKvBlock(
+                `${isTr ? "Veri Seti Bölme" : "Dataset Split"}: ${rec.title || rec.dataset_id}`,
+                isTr ? `Bölme parametreleri (${rec.dataset_id || ""}).` : `Split parameters (${rec.dataset_id || ""}).`,
+                rec.split_info
+            ));
+        });
+        (txSec.dataset_balancing || []).forEach((rec) => {
+            txParts.push(renderParamKvBlock(
+                `${isTr ? "Veri Seti Dengeleme" : "Dataset Balancing"}: ${rec.title || rec.dataset_id}`,
+                isTr ? `Dengeleme parametreleri (${rec.dataset_id || ""}).` : `Balancing parameters (${rec.dataset_id || ""}).`,
+                rec.balance_info
+            ));
+        });
+        (txSec.dataset_shuffles || []).forEach((rec) => {
+            txParts.push(renderParamKvBlock(
+                `${isTr ? "Veri Seti Karıştırma" : "Dataset Shuffle"}: ${rec.title || rec.dataset_id}`,
+                isTr ? `Karıştırma parametreleri (${rec.dataset_id || ""}).` : `Shuffle parameters (${rec.dataset_id || ""}).`,
+                rec.shuffle_info
+            ));
+        });
+        (txSec.feature_extractions || []).forEach((rec) => {
+            txParts.push(renderParamKvBlock(
+                `${isTr ? "Özellik Çıkarımı" : "Feature Extraction"}: ${rec.title || rec.feature_id}`,
+                isTr ? `Özellik çıkarım referansı (${rec.feature_id || ""}).` : `Feature extraction reference (${rec.feature_id || ""}).`,
+                {
+                    layer_id: rec.layer_id,
+                    model_id: rec.model_id,
+                    dataset_id: rec.dataset_id,
+                    shape: rec.shape,
+                    linked_experiment_id: rec.linked_experiment_id,
+                }
+            ));
+        });
+        (txSec.clustering_operations || []).forEach((rec) => {
+            const hp = Object.assign({}, rec.hyperparameters || {});
+            if (rec.algorithm && !hp.algorithm) hp.algorithm = rec.algorithm;
+            txParts.push(renderParamKvBlock(
+                `${isTr ? "Kümeleme Parametreleri" : "Clustering Parameters"}: ${rec.title || rec.clustering_id}`,
+                isTr ? `Kümeleme algoritması ve hiperparametreleri (${rec.clustering_id || ""}).` : `Clustering algorithm and hyperparameters (${rec.clustering_id || ""}).`,
+                hp
+            ));
+        });
+        (txSec.workflow_operations || []).forEach((rec) => {
+            txParts.push(renderParamKvBlock(
+                `${isTr ? "İş Akışı Veri Seti" : "Workflow Dataset"}: ${rec.title || rec.dataset_id}`,
+                isTr ? `İş akışı parametreleri (${rec.dataset_id || ""}).` : `Workflow parameters (${rec.dataset_id || ""}).`,
+                rec.parameters
+            ));
+        });
+        const txContentHtml = txParts.filter(Boolean).join("");
+        const sec6Html = `
+            <section id="rf-prov-sec-transformation_parameters" class="rf-paper-section">
+                ${secHeading("transformation_parameters", "6. Transformation Parameters")}
+                ${txContentHtml || `<div class="rf-na-note">${esc(isTr ? "Bu köken zincirinde parametreli veri dönüşümü bulunmamaktadır." : "No parameterized data transformations recorded in this lineage.")}</div>`}
+            </section>
+        `;
+
+        // 7. Provenance Lineage Graph (DAG)
+        const dagStages = Array.isArray(dagSec.stages) ? dagSec.stages : [];
+        const dagNote = isTr
+            ? `Yönlü çevrimsiz köken grafiği (DAG), ${dagSec.node_count ?? 0} düğüm, ${dagSec.edge_count ?? 0} kenar ve ${dagStages.length} aşamadan oluşmaktadır. Etkileşimli grafik yukarıdaki tuvalde ve dışa aktarılan PDF Şekil 1'de sunulmaktadır.`
+            : `The canonical provenance DAG comprises ${dagSec.node_count ?? 0} node(s), ${dagSec.edge_count ?? 0} directed edge(s), and ${dagStages.length} stage(s). See the interactive DAG canvas above and exported PDF Figure 1 for full visual routing.`;
+        let dagTableHtml = "";
+        if (dagStages.length > 0) {
+            const stHdr = isTr ? ["Aşama", "Düğüm Sayısı", "Düğüm Türleri"] : ["Stage", "Node Count", "Node Kinds"];
+            const stRows = dagStages.map((s) => [
+                String(s.stage ?? 0),
+                String(s.node_count ?? 0),
+                Array.isArray(s.node_kinds) ? s.node_kinds.join(", ") : "—",
+            ]);
+            dagTableHtml =
+                capHtml(isTr ? "Köken grafiği aşama dağılım özeti." : "Provenance DAG stage distribution summary.") +
+                renderBooktabsTable(stHdr, stRows, { rightCols: [0, 1], monoCols: [2] });
+        }
+        const sec7Html = `
+            <section id="rf-prov-sec-provenance_lineage_graph" class="rf-paper-section">
+                ${secHeading("provenance_lineage_graph", "7. Provenance Lineage Graph (DAG)")}
+                <p class="rf-paper-prose">${esc(dagNote)}</p>
+                ${dagTableHtml}
+            </section>
+        `;
+
+        // 8. Artifact Registry (Artifact ID, Name, Type, Parent, Shape/Dtype, Size, Status)
+        const regArts = Array.isArray(regSec.artifacts) ? regSec.artifacts : [];
+        let regBody = `<div class="rf-na-note">${esc(isTr ? "Kayıtlı artefakt bulunmamaktadır." : "No artifacts registered.")}</div>`;
+        if (regArts.length > 0) {
+            const regHdr = isTr
+                ? ["Artefakt ID", "Ad", "Tür", "Üst", "Boyut / Tür", "Dosya Boyutu", "Durum"]
+                : ["Artifact ID", "Name", "Type", "Parent", "Shape / Dtype", "Size", "Status"];
+            const regRows = regArts.map((a) => [
+                a.artifact_id || "—",
+                a.artifact_name || a.name || a.entity_id || "—",
+                a.artifact_type || a.type || a.entity_type || "—",
+                a.parent_artifact_id || a.source_id || "—",
+                formatShapeDtypeCell(a.shape, a.data_type || a.dtype || a.file_format),
+                formatFileSize(a.file_size_bytes ?? a.size_bytes),
+                { html: true, value: renderStatusBadgeHtml(a.integrity_status || a.status) },
+            ]);
+            regBody =
+                capHtml(isTr ? "Kayıtlı veri, özellik, model ve kümeleme artefakt envanteri." : "Registered provenance artifact inventory across datasets, models, features, and clusterings.") +
+                renderBooktabsTable(regHdr, regRows, { rightCols: [5], monoCols: [0, 2, 3, 4] });
+        }
+        const sec8Html = `
+            <section id="rf-prov-sec-artifact_registry" class="rf-paper-section">
+                ${secHeading("artifact_registry", "8. Artifact Registry")}
+                ${regBody}
+            </section>
+        `;
+
+        // 9. Data Integrity & Checksums
+        const auditEntries = Array.isArray(intSec.audit_entries) ? intSec.audit_entries : [];
+        const discrepancies = Array.isArray(intSec.discrepancies) ? intSec.discrepancies : [];
+        let intTableHtml = `<div class="rf-na-note">${esc(isTr ? "Denetlenecek dosya destekli artefakt bulunmamaktadır." : "No file-backed artifacts present for checksum auditing.")}</div>`;
+        if (auditEntries.length > 0) {
+            const intHdr = isTr
+                ? ["Artefakt ID", "Ad", "Durum", "Boyut", "SHA-256"]
+                : ["Artifact ID", "Name", "Status", "Size", "SHA-256"];
+            const intRows = auditEntries.map((row) => [
+                row.artifact_id || "—",
+                row.artifact_name || "—",
+                { html: true, value: renderStatusBadgeHtml(row.integrity_status) },
+                formatFileSize(row.file_size_bytes),
+                { html: true, value: renderDigestChipHtml(row.sha256) },
+            ]);
+            intTableHtml =
+                capHtml(isTr ? "Dosya destekli artefaktların SHA-256 doğrulama denetim tablosu." : "Cryptographic SHA-256 integrity audit for file-backed artifacts.") +
+                renderBooktabsTable(intHdr, intRows, { rightCols: [3], monoCols: [0] });
+        }
+        let discBoxHtml = "";
+        if (discrepancies.length > 0) {
+            discBoxHtml = `
+                <div class="rf-discrepancy-box is-error">
+                    <div class="rf-discrepancy-box-head">
+                        <span>${esc(isTr ? `Veri Bütünlüğü Uyarısı (${discrepancies.length} Uyuşmazlık)` : `Data Integrity Warning (${discrepancies.length} Discrepancy${discrepancies.length === 1 ? "" : "ies"} Flagged)`)}</span>
+                        ${renderSeverityBadgeHtml("error")}
+                    </div>
+                    <ul class="rf-discrepancy-list">
+                        ${discrepancies
+                            .map(
+                                (d) => `
+                                <li>
+                                    <code>${esc(d.artifact_id || "—")}</code>
+                                    ${d.artifact_name ? `<strong>${esc(d.artifact_name)}</strong>` : ""}
+                                    ${renderStatusBadgeHtml(d.integrity_status || "discrepancy")}
+                                    — ${esc(d.detail || "Integrity discrepancy detected.")}
+                                </li>
+                            `
+                            )
+                            .join("")}
+                    </ul>
+                </div>
+            `;
+        } else {
+            discBoxHtml = `<div class="rf-na-note">${esc(isTr ? `Denetlenen ${auditEntries.length} dosya destekli artefakt genelinde 0 bütünlük uyuşmazlığı tespit edildi.` : `0 integrity discrepancies detected across ${auditEntries.length} audited file-backed artifact(s).`)}</div>`;
+        }
+        const sec9Html = `
+            <section id="rf-prov-sec-data_integrity_and_checksums" class="rf-paper-section">
+                ${secHeading("data_integrity_and_checksums", "9. Data Integrity & Checksums")}
+                ${intTableHtml}
+                ${discBoxHtml}
+            </section>
+        `;
+
+        // 10. Reproducibility Statement
+        const cov = reproSec.checksum_coverage || {};
+        const seeds = Array.isArray(reproSec.detected_seeds) ? reproSec.detected_seeds : [];
+        const reproPairs = [
+            [isTr ? "Rapor ID" : "Report ID", reproSec.report_id || reportId],
+            [isTr ? "Eşlik Eden Deney Kaydı" : "Companion ML Experiment Record", reproSec.linked_experiment_id || linkedExpId],
+            [isTr ? "Doğrulama Özeti Kapsamı" : "Checksum Verification Coverage", cov.label || "0 / 0"],
+            [isTr ? "Bütünlük Uyuşmazlıkları" : "Integrity Discrepancies", Number(reproSec.discrepancy_count ?? discrepancies.length)],
+        ];
+        let seedsTableHtml = "";
+        if (seeds.length > 0) {
+            const sHdr = isTr ? ["Adım", "Varlık ID", "Aşama", "Parametre", "Tohum Değeri"] : ["Step", "Entity ID", "Stage", "Parameter", "Seed Value"];
+            const sRows = seeds.map((sd) => [
+                String(sd.step_number ?? ""),
+                sd.entity_id || "—",
+                sd.node_kind || "—",
+                sd.param_name || "—",
+                formatAcademicVal(sd.value),
+            ]);
+            seedsTableHtml =
+                capHtml(isTr ? "Dönüşüm adımlarında tespit edilen deterministik rastgele tohumlar." : "Deterministic random seeds detected across transformation steps.") +
+                renderBooktabsTable(sHdr, sRows, { rightCols: [0], monoCols: [1, 2, 3, 4] });
+        }
+        const sec10Html = `
+            <section id="rf-prov-sec-reproducibility_statement" class="rf-paper-section">
+                ${secHeading("reproducibility_statement", "10. Reproducibility Statement")}
+                <p class="rf-paper-prose">${esc(reproSec.statement || "")}</p>
+                ${capHtml(isTr ? "Tekrarlanabilirlik doğrulama özeti." : "Reproducibility verification summary.")}
+                ${renderBooktabsKvTable(reproPairs, isTr, isTr ? ["Alan", "Değer"] : ["Field", "Value"])}
+                ${seedsTableHtml}
+            </section>
+        `;
+
+        return `
+            <article class="rf-paper-sheet${state.paperPrintMode ? " is-print-paper" : ""}">
+                <header class="rf-paper-header">
+                    <div class="rf-paper-kicker">${isTr ? "SIGNALML HESAPLAMALI YÖNTEMLER VE KÖKEN RAPORU" : "SIGNALML COMPUTATIONAL METHODS & PROVENANCE REPORT"}</div>
+                    <h1 class="rf-paper-title">${isTr ? "Hesaplamalı Yöntemler ve Köken Raporu" : "Computational Methods & Provenance Report"}</h1>
+                    <div class="rf-paper-subtitle">${esc(targetLabel)}</div>
+                    <div class="rf-paper-double-rule"></div>
+                    <div class="rf-paper-meta-bar">
+                        <span><strong>${isTr ? "Rapor ID" : "Report ID"}:</strong> <code>${esc(reportId)}</code></span>
+                        <span><strong>${isTr ? "Sürüm" : "Version"}:</strong> <code>v${esc(reportVer)}</code></span>
+                        <span><strong>${isTr ? "Eşlik Eden Deney ID" : "Linked Experiment ID"}:</strong> <code>${esc(linkedExpId)}</code></span>
+                        <span><strong>${isTr ? "Proje" : "Project"}:</strong> <code>${esc(projectName)}</code></span>
+                        <span><strong>${isTr ? "Hedef Varlık" : "Target Entity"}:</strong> <code>${esc(entityType)} (${esc(String(entityId).slice(0, 16))})</code></span>
+                        <span><strong>UTC:</strong> ${esc(genUtc ? formatTimestamp(genUtc) : "—")}</span>
+                    </div>
+                </header>
+
+                ${tocHtml}
+                ${sec1Html}
+                ${sec2Html}
+                ${sec3Html}
+                ${sec4Html}
+                ${sec5Html}
+                ${sec6Html}
+                ${sec7Html}
+                ${sec8Html}
+                ${sec9Html}
+                ${sec10Html}
+
+                <footer class="rf-paper-footer">
+                    <strong>${isTr ? "Bilimsel Ayrım Notu." : "Scientific Scope Note."}</strong>
+                    ${
+                        isTr
+                            ? `Bu veri kökeni raporu (${esc(reportId)}) deterministik veri dönüşümleri ve SHA-256 doğrulama izlerini belgelemektedir. Model katman mimarisi, eğitim geçmişi ve değerlendirme metrikleri eşlik eden ML Deney Kaydı (${esc(linkedExpId)}) içinde sunulmaktadır.`
+                            : `This provenance report (${esc(reportId)}) documents deterministic data transformations and SHA-256 verification trails. Neural model layer specifications, training histories, and evaluation metrics reside in the companion ML Experiment Record (${esc(linkedExpId)}).`
+                    }
+                </footer>
+            </article>
+        `;
+    }
+
     function renderMethodsPaperHtml(lineage) {
+        if (lineage && lineage.provenance_report && lineage.provenance_report.sections) {
+            return renderProvenanceReportPaperHtml(lineage, lineage.provenance_report);
+        }
+
         const isTr = (lineage.lang || state.reportLang) === "tr";
         const targetNode = lineage.target_node || {};
         const entityLabel = targetNode.label || lineage.entity_id || "Entity";
@@ -2327,7 +2890,9 @@
         if (pre) pre.style.display = isMdView ? "block" : "none";
 
         const lineage = state.activeLineage;
-        const hasLineage = Boolean(lineage && lineage.methods_markdown);
+        const prov = lineage && lineage.provenance_report && lineage.provenance_report.sections ? lineage.provenance_report : null;
+        const mdText = (lineage && lineage.methods_markdown) || (prov && prov.markdown) || "";
+        const hasLineage = Boolean(lineage && mdText);
 
         if (copyBtn) copyBtn.disabled = !hasLineage;
         if (dlMdBtn) dlMdBtn.disabled = !hasLineage;
@@ -2335,25 +2900,31 @@
         if (dlPdfBtn) dlPdfBtn.disabled = !hasLineage;
 
         if (!hasLineage) {
-            if (paperEl) paperEl.innerHTML = `<div class="text-sm text-muted">Select a target entity to generate its Academic Methods report.</div>`;
-            if (pre) pre.textContent = "Select a target entity to generate its Academic Methods report.";
+            if (paperEl) paperEl.innerHTML = `<div class="text-sm text-muted">Select a target entity to generate its Computational Methods &amp; Provenance report.</div>`;
+            if (pre) pre.textContent = "Select a target entity to generate its Computational Methods & Provenance report.";
             if (sub) sub.textContent = "Reproducible Methods & Provenance summary ready for manuscripts and lab notebooks.";
             return;
         }
 
-        if (pre) pre.textContent = lineage.methods_markdown;
+        if (pre) pre.textContent = mdText;
         if (paperEl) {
             paperEl.innerHTML = renderMethodsPaperHtml(lineage);
             const copyNarBtn = document.getElementById("rf-copy-narrative-btn");
-            if (copyNarBtn && lineage.methods_narrative) {
+            const narText = (prov && (prov.narrative || (prov.sections && prov.sections.executive_summary && prov.sections.executive_summary.narrative))) || lineage.methods_narrative || "";
+            if (copyNarBtn && narText) {
                 copyNarBtn.addEventListener("click", () => {
-                    copyTextToClipboard(lineage.methods_narrative, "Copied Methods Narrative to clipboard");
+                    copyTextToClipboard(narText, "Copied Methods Narrative to clipboard");
                 });
             }
+            wireManuscriptTocLinks(paperEl);
         }
         if (sub) {
             const lbl = (lineage.target_node && lineage.target_node.label) || lineage.entity_id;
-            sub.textContent = `Provenance report for ${lineage.entity_type} "${lbl}" (${(lineage.steps || []).length} steps, ${(state.reportLang || "en").toUpperCase()}).`;
+            if (prov) {
+                sub.textContent = `10-Section Provenance Report (${prov.report_id || "PROV"}) for ${lineage.entity_type} "${lbl}" (${(state.reportLang || "en").toUpperCase()}).`;
+            } else {
+                sub.textContent = `Provenance report for ${lineage.entity_type} "${lbl}" (${(lineage.steps || []).length} steps, ${(state.reportLang || "en").toUpperCase()}).`;
+            }
         }
     }
 
@@ -2390,185 +2961,8 @@
         return `<code class="rf-checksum-code" title="${esc(hash)}">${esc(hash)}</code>`;
     }
 
-    function renderExperimentRecordTab() {
-        const structuredEl = document.getElementById("rf-record-structured-view");
-        const mdEl = document.getElementById("rf-record-markdown-view");
-        const subEl = document.getElementById("rf-record-subtitle");
-        const copyBtn = document.getElementById("rf-record-copy-md-btn");
-        const dlMdBtn = document.getElementById("rf-record-download-md-btn");
-        const dlJsonBtn = document.getElementById("rf-record-download-json-btn");
-        const dlPdfBtn = document.getElementById("rf-record-download-pdf-btn");
-        const viewStructBtn = document.getElementById("rf-record-view-structured");
-        const viewMdBtn = document.getElementById("rf-record-view-markdown");
-
-        const isMdView = state.recordViewMode === "markdown";
-        if (viewStructBtn) {
-            viewStructBtn.classList.toggle("btn-primary", !isMdView);
-            viewStructBtn.classList.toggle("btn-ghost", isMdView);
-            viewStructBtn.setAttribute("aria-pressed", !isMdView ? "true" : "false");
-        }
-        if (viewMdBtn) {
-            viewMdBtn.classList.toggle("btn-primary", isMdView);
-            viewMdBtn.classList.toggle("btn-ghost", !isMdView);
-            viewMdBtn.setAttribute("aria-pressed", isMdView ? "true" : "false");
-        }
-
-        const record = state.activeExperimentRecord;
-        const hasRecord = Boolean(record && record.sections);
-
-        if (copyBtn) copyBtn.disabled = !hasRecord;
-        if (dlMdBtn) dlMdBtn.disabled = !hasRecord;
-        if (dlJsonBtn) dlJsonBtn.disabled = !hasRecord;
-        if (dlPdfBtn) dlPdfBtn.disabled = !hasRecord;
-
-        if (structuredEl) structuredEl.style.display = isMdView ? "none" : "block";
-        if (mdEl) mdEl.style.display = isMdView ? "block" : "none";
-
-        if (!hasRecord) {
-            if (subEl) {
-                subEl.textContent =
-                    "Comprehensive 11-section academic ML Experiment Record covering provenance, architecture, training, clustering, evaluation, and runtime environment.";
-            }
-            if (structuredEl) {
-                structuredEl.innerHTML = `<div class="text-sm text-muted">Select a target entity to generate its 11-section ML Experiment Record.</div>`;
-            }
-            if (mdEl) {
-                mdEl.textContent = "Select a target entity to generate its 11-section ML Experiment Record.";
-            }
-            return;
-        }
-
-        const isTr = (record.lang || state.reportLang) === "tr";
-        const naLabel = isTr ? "Uygulanabilir Değil (N/A)" : "Not Applicable (N/A)";
-        const naHint = isTr
-            ? "Bu varlık aşaması için uygulanabilir kayıt bulunmamaktadır (N/A)."
-            : "Not applicable for this entity stage — no upstream records in lineage (N/A).";
-        const titles = record.section_titles || {};
-        const secs = record.sections || {};
-        const tblLbl = isTr ? "Tablo" : "Table";
-        let tblNum = 0;
-        let figNum = 0;
-        const capHtml = (txt) => {
-            tblNum += 1;
-            return `<div class="rf-table-caption"><strong>${tblLbl} ${tblNum}.</strong> ${esc(txt)}</div>`;
-        };
-
-        const allSectionSpecs = [
-            { key: "dataset_provenance", toc: isTr ? "Köken" : "Provenance", defaultTitle: "Dataset Provenance", optional: false },
-            { key: "preprocessing_configuration", toc: isTr ? "Ön İşleme" : "Preproc", defaultTitle: "Preprocessing Configuration", optional: false },
-            { key: "model_architecture", toc: isTr ? "Mimari" : "Architecture", defaultTitle: "Model Architecture", optional: false },
-            { key: "training_configuration", toc: isTr ? "Eğitim Ayar." : "Train Config", defaultTitle: "Training Configuration", optional: false },
-            { key: "training_history", toc: isTr ? "Geçmiş" : "History", defaultTitle: "Training History", optional: false },
-            { key: "model_artifact", toc: isTr ? "Artefakt" : "Artifact", defaultTitle: "Model Artifact", optional: "artifact" },
-            { key: "feature_extraction", toc: isTr ? "Özellikler" : "Features", defaultTitle: "Feature Extraction", optional: false },
-            { key: "dimensionality_reduction", toc: isTr ? "Boyut İnd." : "Dim. Red.", defaultTitle: "Dimensionality Reduction", optional: "dimred" },
-            { key: "clustering_configuration", toc: isTr ? "Kümeleme" : "Clustering", defaultTitle: "Clustering Configuration", optional: false },
-            { key: "evaluation", toc: isTr ? "Değerlend." : "Evaluation", defaultTitle: "Evaluation", optional: false },
-            { key: "execution_environment", toc: isTr ? "Ortam" : "Runtime", defaultTitle: "Execution Environment", optional: false },
-        ];
-        const visibleSpecs = allSectionSpecs.filter((s) => {
-            if (s.optional === "artifact" && !state.includeModelArtifact) return false;
-            if (s.optional === "dimred" && !state.includeDimReduction) return false;
-            return true;
-        });
-        const visibleCount = visibleSpecs.length;
-        const visNumByKey = {};
-        visibleSpecs.forEach((s, idx) => {
-            visNumByKey[s.key] = idx + 1;
-        });
-
-        if (viewStructBtn) {
-            viewStructBtn.textContent = isTr
-                ? `Akademik Rapor (${visibleCount} Bölüm)`
-                : `Academic Report (${visibleCount} Sections)`;
-        }
-
-        if (subEl) {
-            subEl.textContent = isTr
-                ? `${record.entity_type} "${record.target_label || record.entity_id}" için ${visibleCount} bölümlük ML Deney Kaydı (${(record.lang || "tr").toUpperCase()} · ${formatTimestamp(record.generated_at_utc)})`
-                : `${visibleCount}-Section ML Experiment Record for ${record.entity_type} "${record.target_label || record.entity_id}" (${(record.lang || "en").toUpperCase()} · ${formatTimestamp(record.generated_at_utc)})`;
-        }
-        if (mdEl) {
-            mdEl.textContent = record.markdown || "";
-        }
-        if (!structuredEl) return;
-
-        const tocHtml = `
-            <nav class="rf-paper-toc" aria-label="${isTr ? "Bölüm dizini" : "Section index"}">
-                ${visibleSpecs
-                    .map((spec, idx) => {
-                        const visIdx = idx + 1;
-                        const app = Boolean(secs[spec.key] && secs[spec.key].applicable);
-                        const cleanToc = spec.toc.replace(/^\d+\.\s*/, "");
-                        return `<a href="#rf-rec-sec-${esc(spec.key)}" class="rf-paper-toc-link${app ? "" : " is-na"}" data-rf-toc-target="rf-rec-sec-${esc(spec.key)}">${visIdx}. ${esc(cleanToc)}</a>`;
-                    })
-                    .join("")}
-            </nav>
-        `;
-
-        const wrapSection = (key, defaultTitle, visIdx, sectionObj, bodyHtml) => {
-            const rawTitle = String(titles[key] || defaultTitle || "");
-            const cleanTitle = rawTitle.replace(/^\d+\.\s*/, "");
-            const title = `${visIdx}. ${cleanTitle}`;
-            const applicable = Boolean(sectionObj && sectionObj.applicable);
-            return `
-                <section id="rf-rec-sec-${esc(key)}" class="rf-paper-section" data-record-section="${esc(key)}">
-                    <h2 class="rf-paper-h2">
-                        <span>${esc(title)}</span>
-                        ${!applicable ? `<span class="rf-na-badge" style="font-family: Inter, sans-serif;">${esc(naLabel)}</span>` : ""}
-                    </h2>
-                    ${applicable ? bodyHtml : `<div class="rf-na-note">${esc(naHint)}</div>`}
-                </section>
-            `;
-        };
-
-        // 1. Dataset Provenance
-        const dsSec = secs.dataset_provenance || {};
-        const dsList = Array.isArray(dsSec.datasets) ? dsSec.datasets : [];
-        let dsBody = "";
-        if (dsList.length > 0) {
-            const dsHdr1 = isTr
-                ? ["Veri Seti", "Aşama", "Boyut", "Dtype", "Eksik Değerler", "Dosya Boyutu"]
-                : ["Dataset", "Stage", "Shape", "Dtype", "Missing Values", "File Size"];
-            const dsRows1 = dsList.map((ds) => {
-                const mv = ds.missing_values || {};
-                const mvText =
-                    mv.nan_count !== null && mv.nan_count !== undefined
-                        ? `NaN=${mv.nan_count}, Inf=${mv.inf_count} (${mv.missing_ratio})`
-                        : "—";
-                return [
-                    ds.name || ds.dataset_id || "—",
-                    ds.stage_label || ds.node_kind || "—",
-                    ds.shape || "—",
-                    ds.dtype || "—",
-                    mvText,
-                    formatFileSize(ds.file_size_bytes),
-                ];
-            });
-            const dsHdr2 = isTr
-                ? ["Veri Seti", "Kaynak Dosya", "Kolonlar / Etiket", "Veri Sürümü", "SHA-256"]
-                : ["Dataset", "Source File", "Columns / Label", "Data Version", "SHA-256"];
-            const dsRows2 = dsList.map((ds) => {
-                const cols = ds.columns || {};
-                const colText = `${cols.count ?? ds.col_count ?? 0}${cols.label_col ? ` (label: ${cols.label_col})` : ""}`;
-                return [
-                    ds.name || ds.dataset_id || "—",
-                    ds.original_filename || ds.file_path || "—",
-                    colText,
-                    ds.data_version || "—",
-                    { html: true, value: renderDigestChipHtml(ds.sha256_checksum) },
-                ];
-            });
-            dsBody =
-                capHtml(isTr ? "Veri seti köken zinciri, boyutlar ve eksik değer analizi." : "Dataset provenance chain, array dimensions, and missing-value audit.") +
-                renderBooktabsTable(dsHdr1, dsRows1, { rightCols: [5], monoCols: [2, 3], keyCol: true }) +
-                capHtml(isTr ? "Veri seti şeması ve kriptografik SHA-256 bütünlük doğrulaması." : "Dataset schema metadata and cryptographic SHA-256 integrity checksums.") +
-                renderBooktabsTable(dsHdr2, dsRows2, { monoCols: [1, 3], keyCol: true });
-        }
-
-        // 2. Preprocessing Configuration
-        const ppSec = secs.preprocessing_configuration || {};
-        const ppBody = (ppSec.stages || [])
+    function renderRecordPreprocessingBody(ppSec, secNum, isTr, capHtml) {
+        return (ppSec.stages || [])
             .map((st) => {
                 let detailHtml = "";
                 if (Array.isArray(st.steps) && st.steps.length > 0) {
@@ -2591,7 +2985,7 @@
                 }
                 return `
                     <div style="margin-bottom: 14px;">
-                        <h3 class="rf-paper-h3">${visNumByKey.preprocessing_configuration}.${esc(st.order)} ${esc(st.stage_label || st.node_kind)}: ${esc(st.name || st.output_dataset_id)}</h3>
+                        <h3 class="rf-paper-h3">${secNum}.${esc(st.order)} ${esc(st.stage_label || st.node_kind)}: ${esc(st.name || st.output_dataset_id)}</h3>
                         <div class="rf-paper-meta-sub">
                             <strong>${isTr ? "Giriş → Çıkış" : "Input → Output"}:</strong> <code>${esc(st.input_dataset_id || "root")} → ${esc(st.output_dataset_id || "—")}</code>
                             ${st.output_checksum ? ` · <strong>SHA-256:</strong> ${renderDigestChipHtml(st.output_checksum)}` : ""}
@@ -2601,10 +2995,10 @@
                 `;
             })
             .join("");
+    }
 
-        // 3. Model Architecture
-        const maSec = secs.model_architecture || {};
-        const maBody = (maSec.models || [])
+    function renderRecordModelArchBody(maSec, secNum, isTr, capHtml) {
+        return (maSec.models || [])
             .map((mdl, idx) => {
                 const sumPairs = [
                     [isTr ? "Model ID" : "Model ID", mdl.model_id || "—"],
@@ -2617,7 +3011,7 @@
                 ];
                 return `
                     <div style="margin-bottom: 16px;">
-                        <h3 class="rf-paper-h3">${visNumByKey.model_architecture}.${idx + 1} ${esc(mdl.name || mdl.model_id)}</h3>
+                        <h3 class="rf-paper-h3">${secNum}.${idx + 1} ${esc(mdl.name || mdl.model_id)}</h3>
                         ${capHtml(isTr ? `${mdl.name || ""} mimari özeti.` : `Architectural summary of ${mdl.name || ""}.`)}
                         ${renderBooktabsKvTable(sumPairs, isTr, isTr ? ["Özellik", "Değer"] : ["Property", "Value"])}
                         ${capHtml(isTr ? `${mdl.name || ""} katman bazlı sinir ağı mimarisi.` : `Layer-by-layer neural specification of ${mdl.name || ""}.`)}
@@ -2626,10 +3020,10 @@
                 `;
             })
             .join("");
+    }
 
-        // 4. Training Configuration
-        const tcSec = secs.training_configuration || {};
-        const tcBody = (tcSec.runs || [])
+    function renderRecordTrainingConfigBody(tcSec, secNum, isTr, capHtml) {
+        return (tcSec.runs || [])
             .map((run, idx) => {
                 const sp = run.split_configuration || {};
                 const spInfo = sp.split_info || {};
@@ -2665,17 +3059,17 @@
                 ];
                 return `
                     <div style="margin-bottom: 14px;">
-                        <h3 class="rf-paper-h3">${visNumByKey.training_configuration}.${idx + 1} ${isTr ? "Eğitim Koşusu" : "Training Run"}: <code>${esc(run.training_run_id)}</code></h3>
+                        <h3 class="rf-paper-h3">${secNum}.${idx + 1} ${isTr ? "Eğitim Koşusu" : "Training Run"}: <code>${esc(run.training_run_id)}</code></h3>
                         ${capHtml(isTr ? `Eğitim hiperparametreleri (${run.training_run_id}).` : `Training hyperparameters and split configuration (${run.training_run_id}).`)}
                         ${renderBooktabsKvTable(cfgPairs, isTr, isTr ? ["Hiperparametre", "Değer"] : ["Hyperparameter", "Value"])}
                     </div>
                 `;
             })
             .join("");
+    }
 
-        // 5. Training History (with embedded publication-grade SVG loss curve)
-        const thSec = secs.training_history || {};
-        const thBody = (thSec.runs || [])
+    function renderRecordTrainingHistoryBody(thSec, secNum, isTr, capHtml, nextFigNum) {
+        return (thSec.runs || [])
             .map((run, idx) => {
                 const metricNames = Array.isArray(run.metric_names) ? run.metric_names : [];
                 const epochsTable = Array.isArray(run.epochs_table) ? run.epochs_table : [];
@@ -2693,8 +3087,7 @@
 
                 let chartHtml = "";
                 if (epochsTable.length > 0) {
-                    figNum += 1;
-                    chartHtml = buildTrainingLossSvgHtml(run, isTr, figNum);
+                    chartHtml = buildTrainingLossSvgHtml(run, isTr, nextFigNum());
                 }
 
                 let epTableHtml = "";
@@ -2714,7 +3107,7 @@
 
                 return `
                     <div style="margin-bottom: 16px;">
-                        <h3 class="rf-paper-h3">${visNumByKey.training_history}.${idx + 1} ${isTr ? "Eğitim Geçmişi" : "Training Trajectory"}: <code>${esc(run.training_run_id)}</code></h3>
+                        <h3 class="rf-paper-h3">${secNum}.${idx + 1} ${isTr ? "Eğitim Geçmişi" : "Training Trajectory"}: <code>${esc(run.training_run_id)}</code></h3>
                         ${capHtml(isTr ? `Eğitim yakınsama özeti (${run.training_run_id}).` : `Training convergence summary (${run.training_run_id}).`)}
                         ${renderBooktabsKvTable(sumPairs, isTr)}
                         ${chartHtml}
@@ -2723,85 +3116,64 @@
                 `;
             })
             .join("");
+    }
 
-        // 6. Model Artifact (optional)
-        const artSec = secs.model_artifact || {};
-        const artList = Array.isArray(artSec.artifacts) ? artSec.artifacts : [];
-        let artBody = "";
-        if (state.includeModelArtifact && artList.length > 0) {
-            const artHdr = isTr
-                ? ["Model / Sürüm", "Ağırlık Dosyası", "Boyut", "Ağırlık SHA-256", "Mimari SHA-256"]
-                : ["Model / Version", "Weights Path", "Size", "Weights SHA-256", "Architecture SHA-256"];
-            const artRows = artList.map((art) => [
-                `${art.name || art.model_id} (${art.version || "—"})`,
-                art.weights_path || "—",
-                formatFileSize(art.weights_size_bytes),
-                { html: true, value: renderDigestChipHtml(art.weights_sha256) },
-                { html: true, value: renderDigestChipHtml(art.architecture_sha256) },
-            ]);
-            artBody =
-                capHtml(isTr ? "Model artefaktları ve kriptografik bütünlük özetleri." : "Serialized model artifacts and SHA-256 cryptographic integrity digests.") +
-                renderBooktabsTable(artHdr, artRows, { rightCols: [2], monoCols: [1], keyCol: true });
-        }
-
-        // 7. Feature Extraction
-        const featSec = secs.feature_extraction || {};
+    function renderRecordFeatureExtractionBody(featSec, isTr, capHtml) {
         const featList = Array.isArray(featSec.extractions) ? featSec.extractions : [];
-        let featBody = "";
-        if (featList.length > 0) {
-            const fHdr = isTr
-                ? ["Kaynak Model", "Katman", "Örnek × Boyut", "Dosya Boyutu", "SHA-256"]
-                : ["Source Model", "Layer", "Samples × Dim", "File Size", "SHA-256"];
-            const fRows = featList.map((fx) => [
-                fx.source_model_name || fx.source_model_id || "—",
-                fx.layer_id || "—",
-                `${Number(fx.sample_count || 0).toLocaleString("en-US")} × ${Number(fx.feature_dim || 0).toLocaleString("en-US")}`,
-                formatFileSize(fx.file_size_bytes),
-                { html: true, value: renderDigestChipHtml(fx.sha256_checksum) },
-            ]);
-            featBody =
-                capHtml(isTr ? "Gizli öznitelik çıkarımı kayıtları ve doğrulama özetleri." : "Latent feature extraction records and integrity checksums.") +
-                renderBooktabsTable(fHdr, fRows, { rightCols: [2, 3], monoCols: [1], keyCol: true });
-        }
+        if (featList.length === 0) return "";
+        const fHdr = isTr
+            ? ["Kaynak Model", "Katman", "Örnek × Boyut", "Dosya Boyutu", "SHA-256"]
+            : ["Source Model", "Layer", "Samples × Dim", "File Size", "SHA-256"];
+        const fRows = featList.map((fx) => [
+            fx.source_model_name || fx.source_model_id || "—",
+            fx.layer_id || "—",
+            `${Number(fx.sample_count || 0).toLocaleString("en-US")} × ${Number(fx.feature_dim || 0).toLocaleString("en-US")}`,
+            formatFileSize(fx.file_size_bytes),
+            { html: true, value: renderDigestChipHtml(fx.sha256_checksum || fx.sha256) },
+        ]);
+        return (
+            capHtml(isTr ? "Gizli öznitelik çıkarımı kayıtları ve doğrulama özetleri." : "Latent feature extraction records and integrity checksums.") +
+            renderBooktabsTable(fHdr, fRows, { rightCols: [2, 3], monoCols: [1], keyCol: true })
+        );
+    }
 
-        // 8. Dimensionality Reduction (optional, UI preview only)
-        const drSec = secs.dimensionality_reduction || {};
+    function renderRecordDimReductionBody(drSec, isTr, capHtml) {
         const drList = Array.isArray(drSec.reductions) ? drSec.reductions : [];
-        let drBody = "";
-        if (state.includeDimReduction && drList.length > 0) {
-            const drHdr = isTr
-                ? ["Yöntem", "Ölçekleyici", "Giriş → Bileşen", "2D Açıklanan Varyans", "3D Açıklanan Varyans"]
-                : ["Method", "Scaler", "Input → Comp.", "Explained Var. (2D)", "Explained Var. (3D)"];
-            const drRows = drList.map((dr) => {
-                const sc = dr.scaler || {};
-                const scalerText = sc.applied ? `${sc.type || "StandardScaler"}` : isTr ? "Yok" : "None";
-                const ev2Text = Array.isArray(dr.explained_variance_2d)
-                    ? `${dr.explained_variance_2d.map((v) => `${(Number(v) * 100).toFixed(2)}%`).join(", ")} (Σ=${(Number(dr.cumulative_variance_2d || 0) * 100).toFixed(2)}%)`
-                    : "—";
-                const ev3Text = Array.isArray(dr.explained_variance_3d)
-                    ? `${dr.explained_variance_3d.map((v) => `${(Number(v) * 100).toFixed(2)}%`).join(", ")} (Σ=${(Number(dr.cumulative_variance_3d || 0) * 100).toFixed(2)}%)`
-                    : "—";
-                return [
-                    `${String(dr.method || "pca").toUpperCase()}${dr.metric ? ` (${dr.metric})` : ""}`,
-                    scalerText,
-                    `${dr.input_dim ?? "—"} → 2D(${dr.n_components_2d ?? 2}) / 3D(${dr.n_components_3d ?? 3})`,
-                    ev2Text,
-                    ev3Text,
-                ];
-            });
-            const drNote = `<div class="rf-na-note" style="margin-bottom: 10px;">${esc(
-                isTr
+        if (!state.includeDimReduction || drList.length === 0) return "";
+        const drHdr = isTr
+            ? ["Yöntem", "Ölçekleyici", "Giriş → Bileşen", "2D Açıklanan Varyans", "3D Açıklanan Varyans"]
+            : ["Method", "Scaler", "Input → Comp.", "Explained Var. (2D)", "Explained Var. (3D)"];
+        const drRows = drList.map((dr) => {
+            const sc = dr.scaler || {};
+            const scalerText = sc.applied ? `${sc.type || "StandardScaler"}` : isTr ? "Yok" : "None";
+            const ev2Text = Array.isArray(dr.explained_variance_2d)
+                ? `${dr.explained_variance_2d.map((v) => `${(Number(v) * 100).toFixed(2)}%`).join(", ")} (Σ=${(Number(dr.cumulative_variance_2d || 0) * 100).toFixed(2)}%)`
+                : "—";
+            const ev3Text = Array.isArray(dr.explained_variance_3d)
+                ? `${dr.explained_variance_3d.map((v) => `${(Number(v) * 100).toFixed(2)}%`).join(", ")} (Σ=${(Number(dr.cumulative_variance_3d || 0) * 100).toFixed(2)}%)`
+                : "—";
+            return [
+                `${String(dr.method || "pca").toUpperCase()}${dr.metric ? ` (${dr.metric})` : ""}`,
+                scalerText,
+                `${dr.input_dim ?? "—"} → 2D(${dr.n_components_2d ?? 2}) / 3D(${dr.n_components_3d ?? 3})`,
+                ev2Text,
+                ev3Text,
+            ];
+        });
+        const drNote = `<div class="rf-na-note" style="margin-bottom: 10px;">${esc(
+            drSec.note ||
+                (isTr
                     ? "Not: Boyut indirgeme (PCA / t-SNE / UMAP) yalnızca kullanıcı arayüzünde 2D/3D görselleştirme önizlemesi amacıyla uygulanmıştır; kümeleme algoritmasının girdi öznitelik uzayında kullanılmamıştır."
-                    : "Note: Dimensionality reduction (PCA / t-SNE / UMAP) is applied strictly for 2D/3D UI visualization preview and was not used as input to the clustering algorithm."
-            )}</div>`;
-            drBody =
-                drNote +
-                capHtml(isTr ? "Boyut indirgeme, ölçekleme ve açıklanan varyans oranları." : "Dimensionality reduction, feature scaling, and explained variance ratios.") +
-                renderBooktabsTable(drHdr, drRows, { keyCol: true });
-        }
+                    : "Note: Dimensionality reduction (PCA / t-SNE / UMAP) is applied strictly for 2D/3D UI visualization preview and was not used as input to the clustering algorithm.")
+        )}</div>`;
+        return (
+            drNote +
+            capHtml(isTr ? "Boyut indirgeme, ölçekleme ve açıklanan varyans oranları." : "Dimensionality reduction, feature scaling, and explained variance ratios.") +
+            renderBooktabsTable(drHdr, drRows, { keyCol: true })
+        );
+    }
 
-        // 9. Clustering Configuration
-        const clSec = secs.clustering_configuration || {};
+    function renderRecordClusteringsBody(clusterings, secNum, isTr, capHtml, nextFigNum) {
         const fmtProfNum = (v) => {
             if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
             const n = Number(v);
@@ -2818,7 +3190,7 @@
             if (s === null || s === undefined || !Number.isFinite(Number(s))) return ms;
             return `${ms} ± ${fmtProfNum(s)}`;
         };
-        const clBody = (clSec.clusterings || [])
+        return (clusterings || [])
             .map((cl, idx) => {
                 const inp = cl.input_data_ref || {};
                 const noise = cl.noise_records || {};
@@ -2874,14 +3246,13 @@
                         ) + renderBooktabsTable(pHdr, pRows, { rightCols: [1, 2, 3, 4, 5, 6], keyCol: true });
 
                     if (spInfo.profiles.some((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0)) {
-                        figNum += 1;
-                        waveformsFigHtml = buildClusterWaveformsSvgHtml(spInfo, isTr, figNum, cl.name || cl.clustering_id);
+                        waveformsFigHtml = buildClusterWaveformsSvgHtml(spInfo, isTr, nextFigNum(), cl.name || cl.clustering_id);
                     }
                 }
 
                 return `
                     <div style="margin-bottom: 16px;">
-                        <h3 class="rf-paper-h3">${visNumByKey.clustering_configuration}.${idx + 1} ${esc(cl.name || cl.clustering_id)}</h3>
+                        <h3 class="rf-paper-h3">${secNum}.${idx + 1} ${esc(cl.name || cl.clustering_id)}</h3>
                         ${capHtml(isTr ? `Kümeleme yapılandırması ve gürültü özeti (${cl.name || ""}).` : `Clustering configuration and noise summary (${cl.name || ""}).`)}
                         ${renderBooktabsKvTable(clPairs, isTr)}
                         ${distHtml}
@@ -2891,35 +3262,103 @@
                 `;
             })
             .join("");
+    }
 
-        // 10. Evaluation
-        const evSec = secs.evaluation || {};
-        const renderEvalBooktabs = (metricsObj, methodsObj) => {
-            const entries = Object.entries(metricsObj || {});
-            if (entries.length === 0) return "";
-            const hdr = isTr ? ["Metrik", "Değer", "Hesaplama Yöntemi"] : ["Metric", "Value", "Calculation Method"];
-            const rows = entries.map(([k, v]) => [k, formatAcademicVal(v, 24), (methodsObj && methodsObj[k]) || k]);
-            return renderBooktabsTable(hdr, rows, { rightCols: [1], monoCols: [0] });
-        };
-        const trEvalHtml = (evSec.training_evaluations || [])
-            .map((te) =>
-                capHtml(isTr ? `Model değerlendirme metrikleri (${te.evaluated_on || "eval"} · ${te.training_run_id || ""}).` : `Model evaluation metrics (${te.evaluated_on || "eval"} · ${te.training_run_id || ""}).`) +
-                renderEvalBooktabs(te.metrics, te.metric_methods)
-            )
-            .join("");
-        const clEvalHtml = (evSec.clustering_evaluations || [])
-            .map((ce) => {
-                const dref = ce.evaluation_dataset_ref || {};
-                return (
-                    capHtml(isTr ? `Kümeleme geçerlilik metrikleri (${String(ce.algorithm || "").toUpperCase()}, N=${Number(dref.num_samples || 0).toLocaleString("en-US")}).` : `Clustering validity indices (${String(ce.algorithm || "").toUpperCase()}, N=${Number(dref.num_samples || 0).toLocaleString("en-US")}).`) +
-                    renderEvalBooktabs(ce.metrics, ce.metric_methods)
+    function renderRecordTaskAnalysisBody(taskAnalysisRaw, isTr, capHtml) {
+        const items = Array.isArray(taskAnalysisRaw)
+            ? taskAnalysisRaw.filter((x) => x && typeof x === "object")
+            : taskAnalysisRaw && typeof taskAnalysisRaw === "object" && Object.keys(taskAnalysisRaw).length > 0
+            ? [taskAnalysisRaw]
+            : [];
+        if (items.length === 0) return "";
+
+        const hdr = isTr
+            ? ["Görev Türü", "Model", "Veri Seti", "Hedef Sütun", "Giriş → Çıkış Şekli", "Değerlendirilen", "Hesaplanan Özet Metrikler"]
+            : ["Task Type", "Model", "Dataset", "Target Col", "Input → Output Shapes", "Evaluated On", "Computed Summary Metrics"];
+        const rows = items.map((ta) => {
+            const inSh = ta.input_shape !== undefined ? ta.input_shape : ta.input_shapes;
+            const outSh = ta.output_shape !== undefined ? ta.output_shape : ta.output_shapes;
+            const ioStr = ta.io_shapes || `${formatTensorShape(inSh)} → ${formatTensorShape(outSh)}`;
+            const summaryMetrics = ta.computed_summary_metrics || ta.summary_metrics || ta.computed_metrics || ta.metrics || {};
+            return [
+                ta.task_type || ta.task_category || "—",
+                ta.model_name || ta.model_id || "—",
+                ta.dataset_name || ta.dataset_id || "—",
+                ta.target_col || ta.label_col || "—",
+                ioStr,
+                ta.evaluated_on || ta.data_scope || ta.split || "—",
+                formatAcademicVal(summaryMetrics, 200),
+            ];
+        });
+        return (
+            capHtml(isTr ? "Göreve özgü analiz özeti ve model çıkarım kapsamı." : "Task-specific analysis summary and evaluated input/output configuration.") +
+            renderBooktabsTable(hdr, rows, { monoCols: [0, 3, 4], keyCol: true })
+        );
+    }
+
+    function renderRecordEvaluationBody(evSec, isTr, capHtml) {
+        const hdr4 = isTr
+            ? ["Metrik", "Değer", "Hesaplama Yöntemi", "Veri Kapsamı"]
+            : ["Metric", "Value", "Calculation Method", "Data Scope"];
+
+        const renderFourColRows = (rows) =>
+            renderBooktabsTable(
+                hdr4,
+                rows.map((r) => [
+                    r.metric || r.name || "—",
+                    formatAcademicVal(r.value, 24),
+                    r.calculation_method || r.method || r.metric || "—",
+                    r.data_scope || r.scope || r.evaluated_on || "—",
+                ]),
+                { rightCols: [1], monoCols: [0] }
+            );
+
+        const buildFallbackRows = (metricsObj, methodsObj, defaultScope) =>
+            Object.entries(metricsObj || {}).map(([k, v]) => ({
+                metric: k,
+                value: v,
+                calculation_method: (methodsObj && methodsObj[k]) || k,
+                data_scope: defaultScope || "—",
+            }));
+
+        const parts = [];
+        if (Array.isArray(evSec.metric_rows) && evSec.metric_rows.length > 0) {
+            parts.push(
+                capHtml(isTr ? "Nicel değerlendirme metrikleri ve veri kapsamı." : "Quantitative evaluation metrics and data scope.") +
+                    renderFourColRows(evSec.metric_rows)
+            );
+        }
+
+        (evSec.training_evaluations || []).forEach((te) => {
+            const rows = Array.isArray(te.metric_rows) && te.metric_rows.length > 0
+                ? te.metric_rows
+                : buildFallbackRows(te.metrics, te.metric_methods, te.evaluated_on || "eval");
+            if (rows.length > 0) {
+                parts.push(
+                    capHtml(isTr ? `Model değerlendirme metrikleri (${te.evaluated_on || "eval"} · ${te.training_run_id || ""}).` : `Model evaluation metrics (${te.evaluated_on || "eval"} · ${te.training_run_id || ""}).`) +
+                        renderFourColRows(rows)
                 );
-            })
-            .join("");
-        const evBody = trEvalHtml + clEvalHtml;
+            }
+        });
 
-        // 11. Execution Environment
-        const envSec = secs.execution_environment || {};
+        (evSec.clustering_evaluations || []).forEach((ce) => {
+            const dref = ce.evaluation_dataset_ref || {};
+            const defaultScope = `N=${Number(dref.num_samples || 0).toLocaleString("en-US")}`;
+            const rows = Array.isArray(ce.metric_rows) && ce.metric_rows.length > 0
+                ? ce.metric_rows
+                : buildFallbackRows(ce.metrics, ce.metric_methods, defaultScope);
+            if (rows.length > 0) {
+                parts.push(
+                    capHtml(isTr ? `Kümeleme geçerlilik metrikleri (${String(ce.algorithm || "").toUpperCase()}, ${defaultScope}).` : `Clustering validity indices (${String(ce.algorithm || "").toUpperCase()}, ${defaultScope}).`) +
+                        renderFourColRows(rows)
+                );
+            }
+        });
+
+        return parts.join("");
+    }
+
+    function renderRecordEnvironmentBody(envSec, isTr, capHtml) {
         const effEnv = envSec.effective_environment || {};
         const py = effEnv.python || {};
         const osInfo = effEnv.os || {};
@@ -2954,29 +3393,543 @@
                     { monoCols: [0, 1, 2, 3] }
                 );
         }
-        const envBody =
+        return (
             capHtml(isTr ? "Sistem ve donanım çalışma ortamı özellikleri." : "Computational hardware and runtime environment specifications.") +
             renderBooktabsKvTable(envPairs, isTr, isTr ? ["Bileşen", "Özellik"] : ["Component", "Specification"]) +
-            libTableHtml;
+            libTableHtml
+        );
+    }
 
-        const sectionBodies = {
-            dataset_provenance: dsBody,
-            preprocessing_configuration: ppBody,
-            model_architecture: maBody,
-            training_configuration: tcBody,
-            training_history: thBody,
-            model_artifact: artBody,
-            feature_extraction: featBody,
-            dimensionality_reduction: drBody,
-            clustering_configuration: clBody,
-            evaluation: evBody,
-            execution_environment: envBody,
+    function renderRecordArtifactsAndReproBody(arSec, maArtSec, isTr, capHtml) {
+        if (!state.includeModelArtifact) return "";
+        const parts = [];
+
+        // 1. Seeds table (array or object)
+        const rawSeeds = arSec.seeds || arSec.random_seeds || arSec.detected_seeds;
+        if (Array.isArray(rawSeeds) && rawSeeds.length > 0) {
+            const hasEntityOrParam = rawSeeds.some((sd) => sd && (sd.entity_id || sd.param_name || sd.name));
+            if (hasEntityOrParam) {
+                const sHdr = isTr ? ["Kaynak / Aşama", "Varlık ID", "Parametre", "Tohum Değeri"] : ["Source / Stage", "Entity ID", "Parameter", "Seed Value"];
+                const sRows = rawSeeds.map((sd) => [
+                    sd.stage || sd.source || sd.node_kind || (sd.step_number !== undefined ? `Step ${sd.step_number}` : "—"),
+                    sd.entity_id || "—",
+                    sd.param_name || sd.name || "seed",
+                    formatAcademicVal(sd.value !== undefined ? sd.value : sd.seed),
+                ]);
+                parts.push(
+                    capHtml(isTr ? "Deterministik tekrarlanabilirlik için kaydedilen rastgele tohum değerleri." : "Random seeds recorded across pipeline and training stages.") +
+                        renderBooktabsTable(sHdr, sRows, { monoCols: [1, 2, 3], keyCol: true })
+                );
+            } else {
+                const sHdr = isTr ? ["Aşama", "Tohum (Seed)"] : ["Stage", "Seed"];
+                const sRows = rawSeeds.map((sd) => [
+                    sd.stage || sd.source || "—",
+                    formatAcademicVal(sd.seed !== undefined ? sd.seed : sd.value),
+                ]);
+                parts.push(
+                    capHtml(isTr ? "Kayıtlı rastgele tohum (seed) değerleri." : "Recorded random seeds across pipeline stages.") +
+                        renderBooktabsTable(sHdr, sRows, { rightCols: [1], monoCols: [1], keyCol: true })
+                );
+            }
+        } else if (rawSeeds && typeof rawSeeds === "object" && Object.keys(rawSeeds).length > 0) {
+            const sEntries = Object.entries(rawSeeds).filter(([, v]) => v !== null && v !== undefined && v !== "");
+            if (sEntries.length > 0) {
+                parts.push(
+                    capHtml(isTr ? "Deterministik tekrarlanabilirlik tohum değerleri." : "Deterministic random seed configuration.") +
+                        renderBooktabsKvTable(sEntries, isTr, isTr ? ["Tohum Parametresi", "Değer"] : ["Seed Parameter", "Value"])
+                );
+            }
+        }
+
+        // 2. Artifact Registry table with click-to-copy SHA-256 chips
+        const regArtifacts = Array.isArray(arSec.artifacts)
+            ? arSec.artifacts
+            : Array.isArray(arSec.registry_artifacts)
+            ? arSec.registry_artifacts
+            : arSec.artifact_registry && Array.isArray(arSec.artifact_registry.artifacts)
+            ? arSec.artifact_registry.artifacts
+            : [];
+        if (regArtifacts.length > 0) {
+            const aHdr = isTr
+                ? ["Artefakt ID", "Ad", "Tür", "Durum", "Boyut", "SHA-256"]
+                : ["Artifact ID", "Name", "Type", "Status", "Size", "SHA-256"];
+            const aRows = regArtifacts.map((a) => [
+                a.artifact_id || "—",
+                a.artifact_name || a.name || a.entity_id || "—",
+                a.artifact_type || a.type || a.entity_type || "—",
+                { html: true, value: renderStatusBadgeHtml(a.integrity_status || a.status) },
+                formatFileSize(a.file_size_bytes ?? a.size_bytes),
+                { html: true, value: renderDigestChipHtml(a.sha256 || a.sha256_checksum) },
+            ]);
+            parts.push(
+                capHtml(isTr ? "Deney artefakt kayıt defteri ve SHA-256 doğrulama özetleri." : "Experiment artifact registry and SHA-256 integrity checksums.") +
+                    renderBooktabsTable(aHdr, aRows, { rightCols: [4], monoCols: [0, 2] })
+            );
+        }
+
+        // 3. Model Artifact SHA-256 table
+        const modelArts = Array.isArray(arSec.model_artifacts)
+            ? arSec.model_artifacts
+            : Array.isArray(maArtSec && maArtSec.artifacts)
+            ? maArtSec.artifacts
+            : [];
+        if (modelArts.length > 0) {
+            const mHdr = isTr
+                ? ["Model / Sürüm", "Ağırlık Dosyası", "Boyut", "Ağırlık SHA-256", "Mimari SHA-256"]
+                : ["Model / Version", "Weights Path", "Size", "Weights SHA-256", "Architecture SHA-256"];
+            const mRows = modelArts.map((art) => [
+                `${art.name || art.model_id} (${art.version || "—"})`,
+                art.weights_path || "—",
+                formatFileSize(art.weights_size_bytes),
+                { html: true, value: renderDigestChipHtml(art.weights_sha256) },
+                { html: true, value: renderDigestChipHtml(art.architecture_sha256) },
+            ]);
+            parts.push(
+                capHtml(isTr ? "Model artefaktları ve kriptografik bütünlük özetleri." : "Serialized model artifacts and SHA-256 cryptographic integrity digests.") +
+                    renderBooktabsTable(mHdr, mRows, { rightCols: [2], monoCols: [1], keyCol: true })
+            );
+        }
+
+        return parts.join("");
+    }
+
+    function renderRecordLimitationsBody(limSec, isTr) {
+        const items = Array.isArray(limSec && limSec.items)
+            ? limSec.items
+            : Array.isArray(limSec && limSec.notes)
+            ? limSec.notes
+            : [];
+        if (items.length === 0) {
+            return `
+                <div class="rf-discrepancy-box is-info">
+                    <div class="rf-discrepancy-box-head">
+                        <span>${esc(isTr ? "Bütünlük ve Kapsam Durumu" : "Integrity & Scope Status")}</span>
+                        ${renderSeverityBadgeHtml("info")}
+                    </div>
+                    <div>${esc(isTr ? "Bu deney kaydı için ek kısıtlama veya veri bütünlüğü uyarısı bildirilmemiştir." : "No additional limitations or data integrity warnings were flagged for this experiment record.")}</div>
+                </div>
+            `;
+        }
+        return items
+            .map((item) => {
+                if (typeof item === "string") {
+                    return `
+                        <div class="rf-discrepancy-box is-warning">
+                            <div class="rf-discrepancy-box-head">
+                                <span>${esc(isTr ? "Not" : "Note")}</span>
+                                ${renderSeverityBadgeHtml("warning")}
+                            </div>
+                            <div>${esc(item)}</div>
+                        </div>
+                    `;
+                }
+                const sev = item.severity || "warning";
+                const heading = item.title || item.category || item.code || (isTr ? "Bilimsel Not / Uyarı" : "Limitation / Note");
+                const msg = item.text || item.message || item.detail || item.description || "—";
+                const refMeta = [item.entity_id, item.artifact_id].filter(Boolean).join(" · ");
+                return `
+                    <div class="rf-discrepancy-box ${severityBoxClass(sev)}">
+                        <div class="rf-discrepancy-box-head">
+                            <span>${esc(heading)}${refMeta ? ` <code class="rf-mono">${esc(refMeta)}</code>` : ""}</span>
+                            ${renderSeverityBadgeHtml(sev)}
+                        </div>
+                        <div>${esc(msg)}</div>
+                    </div>
+                `;
+            })
+            .join("");
+    }
+
+    function renderExperimentRecordTab() {
+        const structuredEl = document.getElementById("rf-record-structured-view");
+        const mdEl = document.getElementById("rf-record-markdown-view");
+        const subEl = document.getElementById("rf-record-subtitle");
+        const copyBtn = document.getElementById("rf-record-copy-md-btn");
+        const dlMdBtn = document.getElementById("rf-record-download-md-btn");
+        const dlJsonBtn = document.getElementById("rf-record-download-json-btn");
+        const dlPdfBtn = document.getElementById("rf-record-download-pdf-btn");
+        const viewStructBtn = document.getElementById("rf-record-view-structured");
+        const viewMdBtn = document.getElementById("rf-record-view-markdown");
+
+        const isMdView = state.recordViewMode === "markdown";
+        if (viewStructBtn) {
+            viewStructBtn.classList.toggle("btn-primary", !isMdView);
+            viewStructBtn.classList.toggle("btn-ghost", isMdView);
+            viewStructBtn.setAttribute("aria-pressed", !isMdView ? "true" : "false");
+        }
+        if (viewMdBtn) {
+            viewMdBtn.classList.toggle("btn-primary", isMdView);
+            viewMdBtn.classList.toggle("btn-ghost", !isMdView);
+            viewMdBtn.setAttribute("aria-pressed", isMdView ? "true" : "false");
+        }
+
+        const record = state.activeExperimentRecord;
+        const hasRecord = Boolean(record && record.sections);
+
+        if (copyBtn) copyBtn.disabled = !hasRecord;
+        if (dlMdBtn) dlMdBtn.disabled = !hasRecord;
+        if (dlJsonBtn) dlJsonBtn.disabled = !hasRecord;
+        if (dlPdfBtn) dlPdfBtn.disabled = !hasRecord;
+
+        if (structuredEl) structuredEl.style.display = isMdView ? "none" : "block";
+        if (mdEl) mdEl.style.display = isMdView ? "block" : "none";
+
+        if (!hasRecord) {
+            if (subEl) {
+                subEl.textContent =
+                    "Comprehensive task-aware ML Experiment Record covering identification, provenance references, architecture, training, analysis, evaluation, and reproducibility.";
+            }
+            if (structuredEl) {
+                structuredEl.innerHTML = `<div class="text-sm text-muted">Select a target entity to generate its ML Experiment Record.</div>`;
+            }
+            if (mdEl) {
+                mdEl.textContent = "Select a target entity to generate its ML Experiment Record.";
+            }
+            return;
+        }
+
+        const isTr = (record.lang || state.reportLang) === "tr";
+        const naLabel = isTr ? "Uygulanabilir Değil (N/A)" : "Not Applicable (N/A)";
+        const naHint = isTr
+            ? "Bu varlık aşaması için uygulanabilir kayıt bulunmamaktadır (N/A)."
+            : "Not applicable for this entity stage — no upstream records in lineage (N/A).";
+        const titles = record.section_titles || {};
+        const secs = record.sections || {};
+        const tblLbl = isTr ? "Tablo" : "Table";
+        let tblNum = 0;
+        let figNum = 0;
+        const capHtml = (txt) => {
+            tblNum += 1;
+            return `<div class="rf-table-caption"><strong>${tblLbl} ${tblNum}.</strong> ${esc(txt)}</div>`;
         };
+        const nextFigNum = () => {
+            figNum += 1;
+            return figNum;
+        };
+
+        const isV2 = Boolean(
+            secs.experiment_identification ||
+            secs.dataset_reference ||
+            secs.analysis_results ||
+            secs.artifacts_and_reproducibility ||
+            secs.limitations_and_notes
+        );
+
+        const allSectionSpecs = isV2
+            ? [
+                  { key: "experiment_identification", toc: isTr ? "Kimlik" : "Identification", defaultTitle: "Experiment Identification", optional: false },
+                  { key: "executive_summary", toc: isTr ? "Özet" : "Summary", defaultTitle: "Executive Summary", optional: false },
+                  { key: "dataset_reference", toc: isTr ? "Veri Ref." : "Dataset Ref", defaultTitle: "Dataset Reference", optional: false },
+                  { key: "preprocessing_configuration", toc: isTr ? "Ön İşleme" : "Preproc", defaultTitle: "Preprocessing Configuration", optional: false },
+                  { key: "model_architecture", toc: isTr ? "Mimari" : "Architecture", defaultTitle: "Model Architecture", optional: false },
+                  { key: "training_configuration", toc: isTr ? "Eğitim Ayar." : "Train Config", defaultTitle: "Training Configuration", optional: false },
+                  { key: "training_history", toc: isTr ? "Geçmiş" : "History", defaultTitle: "Training History", optional: false },
+                  { key: "feature_extraction", toc: isTr ? "Özellikler" : "Features", defaultTitle: "Feature Extraction", optional: false },
+                  { key: "dimensionality_reduction", toc: isTr ? "Boyut İnd." : "Dim. Red.", defaultTitle: "Dimensionality Reduction", optional: "dimred" },
+                  { key: "analysis_results", toc: isTr ? "Analiz" : "Analysis", defaultTitle: "Analysis Results", optional: false },
+                  { key: "evaluation", toc: isTr ? "Değerlend." : "Evaluation", defaultTitle: "Evaluation", optional: false },
+                  { key: "execution_environment", toc: isTr ? "Ortam" : "Runtime", defaultTitle: "Execution Environment", optional: false },
+                  { key: "artifacts_and_reproducibility", toc: isTr ? "Artefaktlar" : "Artifacts & Repro", defaultTitle: "Artifacts & Reproducibility", optional: "artifact" },
+                  { key: "limitations_and_notes", toc: isTr ? "Notlar" : "Limitations", defaultTitle: "Limitations & Notes", optional: false, alwaysRender: true },
+              ]
+            : [
+                  { key: "dataset_provenance", toc: isTr ? "Köken" : "Provenance", defaultTitle: "Dataset Provenance", optional: false },
+                  { key: "preprocessing_configuration", toc: isTr ? "Ön İşleme" : "Preproc", defaultTitle: "Preprocessing Configuration", optional: false },
+                  { key: "model_architecture", toc: isTr ? "Mimari" : "Architecture", defaultTitle: "Model Architecture", optional: false },
+                  { key: "training_configuration", toc: isTr ? "Eğitim Ayar." : "Train Config", defaultTitle: "Training Configuration", optional: false },
+                  { key: "training_history", toc: isTr ? "Geçmiş" : "History", defaultTitle: "Training History", optional: false },
+                  { key: "model_artifact", toc: isTr ? "Artefakt" : "Artifact", defaultTitle: "Model Artifact", optional: "artifact" },
+                  { key: "feature_extraction", toc: isTr ? "Özellikler" : "Features", defaultTitle: "Feature Extraction", optional: false },
+                  { key: "dimensionality_reduction", toc: isTr ? "Boyut İnd." : "Dim. Red.", defaultTitle: "Dimensionality Reduction", optional: "dimred" },
+                  { key: "clustering_configuration", toc: isTr ? "Kümeleme" : "Clustering", defaultTitle: "Clustering Configuration", optional: false },
+                  { key: "evaluation", toc: isTr ? "Değerlend." : "Evaluation", defaultTitle: "Evaluation", optional: false },
+                  { key: "execution_environment", toc: isTr ? "Ortam" : "Runtime", defaultTitle: "Execution Environment", optional: false },
+              ];
+
+        const visibleSpecs = allSectionSpecs.filter((s) => {
+            if (s.optional === "artifact" && !state.includeModelArtifact) return false;
+            if (s.optional === "dimred" && !state.includeDimReduction) return false;
+            return true;
+        });
+        const visibleCount = visibleSpecs.length;
+        const visNumByKey = {};
+        visibleSpecs.forEach((s, idx) => {
+            visNumByKey[s.key] = idx + 1;
+        });
+
+        if (viewStructBtn) {
+            viewStructBtn.textContent = isTr
+                ? `Akademik Rapor (${visibleCount} Bölüm)`
+                : `Academic Report (${visibleCount} Sections)`;
+        }
+
+        if (subEl) {
+            subEl.textContent = isTr
+                ? `${record.entity_type} "${record.target_label || record.entity_id}" için ${visibleCount} bölümlük ML Deney Kaydı (${(record.lang || "tr").toUpperCase()} · ${formatTimestamp(record.generated_at_utc)})`
+                : `${visibleCount}-Section ML Experiment Record for ${record.entity_type} "${record.target_label || record.entity_id}" (${(record.lang || "en").toUpperCase()} · ${formatTimestamp(record.generated_at_utc)})`;
+        }
+        if (mdEl) {
+            mdEl.textContent = record.markdown || "";
+        }
+        if (!structuredEl) return;
+
+        const tocHtml = `
+            <nav class="rf-paper-toc" aria-label="${isTr ? "Bölüm dizini" : "Section index"}">
+                ${visibleSpecs
+                    .map((spec, idx) => {
+                        const visIdx = idx + 1;
+                        const app = spec.alwaysRender ? true : Boolean(secs[spec.key] && secs[spec.key].applicable);
+                        const cleanToc = spec.toc.replace(/^\d+\.\s*/, "");
+                        return `<a href="#rf-rec-sec-${esc(spec.key)}" class="rf-paper-toc-link${app ? "" : " is-na"}" data-rf-toc-target="rf-rec-sec-${esc(spec.key)}">${visIdx}. ${esc(cleanToc)}</a>`;
+                    })
+                    .join("")}
+            </nav>
+        `;
+
+        const wrapSection = (spec, visIdx, sectionObj, bodyHtml) => {
+            const rawTitle = String(titles[spec.key] || spec.defaultTitle || "");
+            const cleanTitle = rawTitle.replace(/^\d+\.\s*/, "");
+            const title = `${visIdx}. ${cleanTitle}`;
+            const applicable = spec.alwaysRender ? true : Boolean(sectionObj && sectionObj.applicable);
+            return `
+                <section id="rf-rec-sec-${esc(spec.key)}" class="rf-paper-section" data-record-section="${esc(spec.key)}">
+                    <h2 class="rf-paper-h2">
+                        <span>${esc(title)}</span>
+                        ${!applicable ? `<span class="rf-na-badge" style="font-family: Inter, sans-serif;">${esc(naLabel)}</span>` : ""}
+                    </h2>
+                    ${applicable ? bodyHtml : `<div class="rf-na-note">${esc(naHint)}</div>`}
+                </section>
+            `;
+        };
+
+        // Shared bodies
+        const ppBody = renderRecordPreprocessingBody(secs.preprocessing_configuration || {}, visNumByKey.preprocessing_configuration, isTr, capHtml);
+        const maBody = renderRecordModelArchBody(secs.model_architecture || {}, visNumByKey.model_architecture, isTr, capHtml);
+        const tcBody = renderRecordTrainingConfigBody(secs.training_configuration || {}, visNumByKey.training_configuration, isTr, capHtml);
+        const thBody = renderRecordTrainingHistoryBody(secs.training_history || {}, visNumByKey.training_history, isTr, capHtml, nextFigNum);
+        const featBody = renderRecordFeatureExtractionBody(secs.feature_extraction || {}, isTr, capHtml);
+        const drBody = renderRecordDimReductionBody(secs.dimensionality_reduction || {}, isTr, capHtml);
+        const evBody = renderRecordEvaluationBody(secs.evaluation || {}, isTr, capHtml);
+        const envBody = renderRecordEnvironmentBody(secs.execution_environment || {}, isTr, capHtml);
+
+        const expIdSec = secs.experiment_identification || {};
+        const targetEnt = expIdSec.target_entity || {};
+        const experimentId = expIdSec.experiment_id || record.experiment_id || "";
+        const linkedProvId = expIdSec.linked_provenance_report_id || expIdSec.provenance_report_id || record.linked_provenance_report_id || record.provenance_report_id || "";
+        const taskCategory = expIdSec.task_category || record.task_category || "";
+        const schemaVer = expIdSec.report_version || expIdSec.schema_version || expIdSec.record_version || record.schema_version || (isV2 ? "2.0" : "1.0");
+        const genUtc = expIdSec.generated_at_utc || record.generated_at_utc;
+
+        let sectionBodies = {};
+        let abstractTextToCopy = record.abstract || "";
+
+        if (isV2) {
+            // 1. experiment_identification
+            const eidType = targetEnt.type || expIdSec.entity_type || record.entity_type || "—";
+            const eidId = targetEnt.id || expIdSec.entity_id || record.entity_id || "—";
+            const eidLabel = targetEnt.label || expIdSec.target_label || record.target_label || "";
+            const eidPairs = [
+                [isTr ? "Deney ID" : "Experiment ID", experimentId || "—"],
+                [isTr ? "Bağlı Köken Raporu ID" : "Linked Provenance Report ID", linkedProvId || "—"],
+                [isTr ? "Görev Kategorisi" : "Task Category", taskCategory || "—"],
+                [isTr ? "Proje" : "Project", `${expIdSec.project_name || record.project_name || record.project_id || "—"} (${expIdSec.project_id || record.project_id || "—"})`],
+                [isTr ? "Hedef Varlık" : "Target Entity", `${eidType} (${eidId})${eidLabel ? " — " + eidLabel : ""}`],
+                ...(expIdSec.target_stage || targetEnt.stage ? [[isTr ? "Hedef Aşama" : "Target Stage", expIdSec.target_stage || targetEnt.stage]] : []),
+                [isTr ? "Sürüm" : "Version", `v${schemaVer}`],
+                [isTr ? "Oluşturulma (UTC)" : "Generated (UTC)", genUtc ? formatTimestamp(genUtc) : "—"],
+            ];
+            const eidBody =
+                capHtml(isTr ? "Deney kaydı kimlik ve görev bilgileri." : "Experiment record identification and provenance cross-reference metadata.") +
+                renderBooktabsKvTable(eidPairs, isTr, isTr ? ["Alan", "Değer"] : ["Field", "Value"]);
+
+            // 2. executive_summary
+            const exSec = secs.executive_summary || {};
+            const exAbs = exSec.abstract || exSec.narrative || exSec.summary || record.abstract || "";
+            abstractTextToCopy = exAbs;
+            const rawIndicators = exSec.key_indicators || exSec.summary_metrics || exSec.indicators;
+            let kiHtml = "";
+            if (Array.isArray(rawIndicators) && rawIndicators.length > 0) {
+                const kiPairs = rawIndicators.map((item) => [
+                    item.label || item.name || item.metric || humanizeFieldKey(item.key),
+                    item.unit ? `${formatAcademicVal(item.value)} ${item.unit}` : item.value,
+                ]);
+                kiHtml =
+                    capHtml(isTr ? "Deney temel performans ve yapı göstergeleri." : "Key experiment indicators.") +
+                    renderBooktabsKvTable(kiPairs, isTr, isTr ? ["Gösterge", "Değer"] : ["Indicator", "Value"]);
+            } else if (rawIndicators && typeof rawIndicators === "object" && Object.keys(rawIndicators).length > 0) {
+                const kiPairs = Object.entries(rawIndicators)
+                    .filter(([, v]) => v !== null && v !== undefined && v !== "")
+                    .map(([k, v]) => [humanizeFieldKey(k), v]);
+                if (kiPairs.length > 0) {
+                    kiHtml =
+                        capHtml(isTr ? "Deney temel performans ve yapı göstergeleri." : "Key experiment indicators.") +
+                        renderBooktabsKvTable(kiPairs, isTr, isTr ? ["Gösterge", "Değer"] : ["Indicator", "Value"]);
+                }
+            }
+            const exBody = `
+                ${
+                    exAbs
+                        ? `<div class="rf-paper-abstract" style="margin-top: 8px;">
+                               <div class="rf-paper-abstract-head">
+                                   <span class="rf-paper-abstract-label">${isTr ? "Özet." : "Abstract."}</span>
+                                   <button type="button" id="rf-record-copy-abstract-btn" class="btn btn-secondary btn-xs" style="font-family: Inter, sans-serif;">
+                                       ${iconHtml("copy", "icon-xs")}
+                                       <span>${isTr ? "Özeti Kopyala" : "Copy Abstract"}</span>
+                                   </button>
+                               </div>
+                               <div>${esc(exAbs)}</div>
+                           </div>`
+                        : ""
+                }
+                ${kiHtml}
+            `;
+
+            // 3. dataset_reference
+            const drefSec = secs.dataset_reference || {};
+            const drefList = Array.isArray(drefSec.datasets) ? drefSec.datasets : [];
+            const refProvId = drefSec.linked_provenance_report_id || drefSec.provenance_report_id || linkedProvId;
+            let drefTableHtml = "";
+            if (drefList.length > 0) {
+                const dHdr = isTr
+                    ? ["Veri Seti", "Rol / Aşama", "Boyut", "Dtype", "Veri Sürümü", "SHA-256"]
+                    : ["Dataset", "Role / Stage", "Shape", "Dtype", "Data Version", "SHA-256"];
+                const dRows = drefList.map((ds) => [
+                    ds.name || ds.dataset_id || "—",
+                    ds.role || ds.stage_label || ds.node_kind || "—",
+                    ds.shape || formatShapeDtypeCell([ds.row_count, ds.col_count].filter((x) => x !== undefined && x !== null)),
+                    ds.dtype || "—",
+                    ds.data_version || "—",
+                    { html: true, value: renderDigestChipHtml(ds.sha256_checksum || ds.sha256) },
+                ]);
+                drefTableHtml =
+                    capHtml(isTr ? "Deneyde kullanılan veri seti referansları." : "Dataset references consumed in this experiment.") +
+                    renderBooktabsTable(dHdr, dRows, { monoCols: [2, 3, 4], keyCol: true });
+            }
+            const provRefNote = drefSec.note || drefSec.provenance_note || (
+                isTr
+                    ? `Tam veri türetme zinciri, eksik değer denetimi ve dosya bütünlüğü doğrulaması bağlı Veri Kökeni Raporunda (${refProvId || "PROV-—"}) belgelenmektedir.`
+                    : `Full dataset derivation lineage, missingness audit, and raw file checksums are documented in the Linked Provenance Report (${refProvId || "PROV-—"}).`
+            );
+            const drefBody = `${drefTableHtml}<div class="rf-na-note">${esc(provRefNote)}</div>`;
+
+            // 10. analysis_results (Task-Aware: clusterings + task_analysis)
+            const arResSec = secs.analysis_results || {};
+            const clList = Array.isArray(arResSec.clusterings) ? arResSec.clusterings : [];
+            const taRaw = arResSec.task_analysis;
+            const taHtml = renderRecordTaskAnalysisBody(taRaw, isTr, capHtml);
+            const clHtml = clList.length > 0 ? renderRecordClusteringsBody(clList, visNumByKey.analysis_results, isTr, capHtml, nextFigNum) : "";
+            const arBody = [taHtml, clHtml].filter(Boolean).join("");
+
+            // 13. artifacts_and_reproducibility (optional)
+            const artRepBody = renderRecordArtifactsAndReproBody(secs.artifacts_and_reproducibility || {}, secs.model_artifact, isTr, capHtml);
+
+            // 14. limitations_and_notes (NEVER hidden)
+            const limBody = renderRecordLimitationsBody(secs.limitations_and_notes || {}, isTr);
+
+            sectionBodies = {
+                experiment_identification: eidBody,
+                executive_summary: exBody,
+                dataset_reference: drefBody,
+                preprocessing_configuration: ppBody,
+                model_architecture: maBody,
+                training_configuration: tcBody,
+                training_history: thBody,
+                feature_extraction: featBody,
+                dimensionality_reduction: drBody,
+                analysis_results: arBody,
+                evaluation: evBody,
+                execution_environment: envBody,
+                artifacts_and_reproducibility: artRepBody,
+                limitations_and_notes: limBody,
+            };
+        } else {
+            // Legacy 11-section fallback
+            const dsSec = secs.dataset_provenance || {};
+            const dsList = Array.isArray(dsSec.datasets) ? dsSec.datasets : [];
+            let dsBody = "";
+            if (dsList.length > 0) {
+                const dsHdr1 = isTr
+                    ? ["Veri Seti", "Aşama", "Boyut", "Dtype", "Eksik Değerler", "Dosya Boyutu"]
+                    : ["Dataset", "Stage", "Shape", "Dtype", "Missing Values", "File Size"];
+                const dsRows1 = dsList.map((ds) => {
+                    const mv = ds.missing_values || {};
+                    const mvText =
+                        mv.nan_count !== null && mv.nan_count !== undefined
+                            ? `NaN=${mv.nan_count}, Inf=${mv.inf_count} (${mv.missing_ratio})`
+                            : "—";
+                    return [
+                        ds.name || ds.dataset_id || "—",
+                        ds.stage_label || ds.node_kind || "—",
+                        ds.shape || "—",
+                        ds.dtype || "—",
+                        mvText,
+                        formatFileSize(ds.file_size_bytes),
+                    ];
+                });
+                const dsHdr2 = isTr
+                    ? ["Veri Seti", "Kaynak Dosya", "Kolonlar / Etiket", "Veri Sürümü", "SHA-256"]
+                    : ["Dataset", "Source File", "Columns / Label", "Data Version", "SHA-256"];
+                const dsRows2 = dsList.map((ds) => {
+                    const cols = ds.columns || {};
+                    const colText = `${cols.count ?? ds.col_count ?? 0}${cols.label_col ? ` (label: ${cols.label_col})` : ""}`;
+                    return [
+                        ds.name || ds.dataset_id || "—",
+                        ds.original_filename || ds.file_path || "—",
+                        colText,
+                        ds.data_version || "—",
+                        { html: true, value: renderDigestChipHtml(ds.sha256_checksum) },
+                    ];
+                });
+                dsBody =
+                    capHtml(isTr ? "Veri seti köken zinciri, boyutlar ve eksik değer analizi." : "Dataset provenance chain, array dimensions, and missing-value audit.") +
+                    renderBooktabsTable(dsHdr1, dsRows1, { rightCols: [5], monoCols: [2, 3], keyCol: true }) +
+                    capHtml(isTr ? "Veri seti şeması ve kriptografik SHA-256 bütünlük doğrulaması." : "Dataset schema metadata and cryptographic SHA-256 integrity checksums.") +
+                    renderBooktabsTable(dsHdr2, dsRows2, { monoCols: [1, 3], keyCol: true });
+            }
+            const artSec = secs.model_artifact || {};
+            const artBody = renderRecordArtifactsAndReproBody({ model_artifacts: artSec.artifacts || [] }, artSec, isTr, capHtml);
+            const clSec = secs.clustering_configuration || {};
+            const clBody = renderRecordClusteringsBody(clSec.clusterings || [], visNumByKey.clustering_configuration, isTr, capHtml, nextFigNum);
+
+            sectionBodies = {
+                dataset_provenance: dsBody,
+                preprocessing_configuration: ppBody,
+                model_architecture: maBody,
+                training_configuration: tcBody,
+                training_history: thBody,
+                model_artifact: artBody,
+                feature_extraction: featBody,
+                dimensionality_reduction: drBody,
+                clustering_configuration: clBody,
+                evaluation: evBody,
+                execution_environment: envBody,
+            };
+        }
+
         const sectionsHtml = visibleSpecs
             .map((spec, idx) =>
-                wrapSection(spec.key, spec.defaultTitle, idx + 1, secs[spec.key] || {}, sectionBodies[spec.key] || "")
+                wrapSection(spec, idx + 1, secs[spec.key] || {}, sectionBodies[spec.key] || "")
             )
             .join("");
+
+        const headerMetaItems = [
+            experimentId ? `<span><strong>${isTr ? "Deney ID" : "Experiment ID"}:</strong> <code>${esc(experimentId)}</code></span>` : "",
+            linkedProvId ? `<span><strong>${isTr ? "Bağlı Köken Raporu" : "Linked Provenance"}:</strong> <code>${esc(linkedProvId)}</code></span>` : "",
+            taskCategory ? `<span><strong>${isTr ? "Görev" : "Task"}:</strong> <code>${esc(taskCategory)}</code></span>` : "",
+            `<span><strong>${isTr ? "Proje" : "Project"}:</strong> <code>${esc(record.project_name || record.project_id || "—")}</code></span>`,
+            `<span><strong>${isTr ? "Hedef Varlık" : "Target Entity"}:</strong> <code>${esc(record.entity_type || "")} (${esc(String(record.entity_id || "").slice(0, 16))})</code></span>`,
+            `<span><strong>${isTr ? "Şema" : "Schema"}:</strong> v${esc(schemaVer)}</span>`,
+            `<span><strong>UTC:</strong> ${esc(formatTimestamp(genUtc))}</span>`,
+        ].filter(Boolean).join("");
+
+        const topAbstractHtml = !isV2 && record.abstract
+            ? `<div class="rf-paper-abstract">
+                   <div class="rf-paper-abstract-head">
+                       <span class="rf-paper-abstract-label">${isTr ? "Özet." : "Abstract."}</span>
+                   </div>
+                   <div>${esc(record.abstract)}</div>
+               </div>`
+            : "";
 
         structuredEl.innerHTML = `
             <article class="rf-paper-sheet${state.paperPrintMode ? " is-print-paper" : ""}">
@@ -2985,26 +3938,10 @@
                     <h1 class="rf-paper-title">${isTr ? "ML Deney Kaydı (Experiment Record)" : "ML Experiment Record"}</h1>
                     <div class="rf-paper-subtitle">${esc(record.target_label || record.entity_id || "")}</div>
                     <div class="rf-paper-double-rule"></div>
-                    <div class="rf-paper-meta-bar">
-                        <span><strong>${isTr ? "Proje" : "Project"}:</strong> <code>${esc(record.project_name || record.project_id || "—")}</code></span>
-                        <span><strong>${isTr ? "Hedef Varlık" : "Target Entity"}:</strong> <code>${esc(record.entity_type || "")} (${esc(String(record.entity_id || "").slice(0, 16))})</code></span>
-                        <span><strong>${isTr ? "Şema" : "Schema"}:</strong> v${esc(record.schema_version || "1.0")}</span>
-                        <span><strong>UTC:</strong> ${esc(formatTimestamp(record.generated_at_utc))}</span>
-                    </div>
+                    <div class="rf-paper-meta-bar">${headerMetaItems}</div>
                 </header>
 
-                ${
-                    record.abstract
-                        ? `
-                        <div class="rf-paper-abstract">
-                            <div class="rf-paper-abstract-head">
-                                <span class="rf-paper-abstract-label">${isTr ? "Özet." : "Abstract."}</span>
-                            </div>
-                            <div>${esc(record.abstract)}</div>
-                        </div>
-                    `
-                        : ""
-                }
+                ${topAbstractHtml}
 
                 ${tocHtml}
 
@@ -3021,15 +3958,13 @@
             </article>
         `;
 
-        // Smooth scroll for TOC links
-        structuredEl.querySelectorAll("[data-rf-toc-target]").forEach((lnk) => {
-            lnk.addEventListener("click", (e) => {
-                e.preventDefault();
-                const targetId = lnk.getAttribute("data-rf-toc-target");
-                const targetEl = targetId ? document.getElementById(targetId) : null;
-                if (targetEl) targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        const copyAbsBtn = document.getElementById("rf-record-copy-abstract-btn");
+        if (copyAbsBtn && abstractTextToCopy) {
+            copyAbsBtn.addEventListener("click", () => {
+                copyTextToClipboard(abstractTextToCopy, "Copied Experiment Record Abstract to clipboard");
             });
-        });
+        }
+        wireManuscriptTocLinks(structuredEl);
     }
 
     function renderRawTraceTab() {

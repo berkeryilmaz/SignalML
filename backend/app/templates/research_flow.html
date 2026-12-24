@@ -828,6 +828,123 @@
         color: var(--text-primary);
         background: var(--surface-3);
     }
+    .rf-discrepancy-box {
+        margin: 12px 0 14px 0;
+        padding: 12px 14px;
+        border-radius: 4px;
+        border: 1px solid rgba(217, 119, 6, 0.35);
+        border-left: 4px solid #d97706;
+        background: rgba(217, 119, 6, 0.08);
+        color: var(--rf-paper-body);
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 12.5px;
+        line-height: 1.55;
+    }
+    .rf-discrepancy-box.is-error,
+    .rf-discrepancy-box.is-critical,
+    .rf-discrepancy-box.is-high {
+        border-color: rgba(220, 38, 38, 0.35);
+        border-left-color: #dc2626;
+        background: rgba(220, 38, 38, 0.08);
+    }
+    .rf-discrepancy-box.is-info,
+    .rf-discrepancy-box.is-low {
+        border-color: rgba(37, 99, 235, 0.28);
+        border-left-color: #2563eb;
+        background: rgba(37, 99, 235, 0.06);
+    }
+    .rf-discrepancy-box-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 6px;
+        font-weight: 700;
+        color: var(--rf-paper-ink);
+    }
+    .rf-discrepancy-list {
+        margin: 6px 0 0 0;
+        padding-left: 18px;
+    }
+    .rf-discrepancy-list li {
+        margin-bottom: 5px;
+    }
+    .rf-discrepancy-list li:last-child {
+        margin-bottom: 0;
+    }
+    .rf-severity-badge,
+    .rf-status-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 10.5px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        border: 1px solid var(--rf-paper-rule-light);
+        background: var(--rf-paper-tint);
+        color: var(--rf-paper-ink);
+        white-space: nowrap;
+    }
+    .rf-status-badge.is-verified {
+        border-color: rgba(21, 128, 61, 0.35);
+        background: rgba(21, 128, 61, 0.12);
+        color: #15803d;
+    }
+    .rf-status-badge.is-missing,
+    .rf-severity-badge.is-error,
+    .rf-severity-badge.is-critical,
+    .rf-severity-badge.is-high {
+        border-color: rgba(220, 38, 38, 0.35);
+        background: rgba(220, 38, 38, 0.12);
+        color: #dc2626;
+    }
+    .rf-status-badge.is-warning,
+    .rf-severity-badge.is-warning,
+    .rf-severity-badge.is-medium {
+        border-color: rgba(217, 119, 6, 0.35);
+        background: rgba(217, 119, 6, 0.12);
+        color: #b45309;
+    }
+    .rf-severity-badge.is-info,
+    .rf-severity-badge.is-low {
+        border-color: rgba(37, 99, 235, 0.3);
+        background: rgba(37, 99, 235, 0.1);
+        color: #2563eb;
+    }
+    .rf-prov-kpi-strip {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+        gap: 8px;
+        margin: 12px 0 16px 0;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    .rf-prov-kpi-item {
+        padding: 8px 10px;
+        background: var(--rf-paper-tint);
+        border: 1px solid var(--rf-paper-rule-light);
+        border-radius: 4px;
+    }
+    .rf-prov-kpi-label {
+        font-size: 10.5px;
+        color: var(--rf-paper-muted);
+        margin-bottom: 2px;
+    }
+    .rf-prov-kpi-val {
+        font-family: var(--rf-mono);
+        font-size: 14px;
+        font-weight: 700;
+        color: var(--rf-paper-ink);
+    }
+    .rf-cell-sub {
+        font-size: 10.5px;
+        color: var(--rf-paper-muted);
+        margin-top: 2px;
+        line-height: 1.35;
+    }
 </style>
 {% endblock %}
 
@@ -946,7 +1063,7 @@
             </button>
             <button type="button" class="rf-tab-btn" data-rf-tab="methods" role="tab" aria-selected="false">
                 {{ icon('file-text', 'icon-sm') }}
-                <span>Academic Methods (MD / PDF / JSON)</span>
+                <span>Computational Methods &amp; Provenance</span>
             </button>
             <button type="button" class="rf-tab-btn" data-rf-tab="raw-trace" role="tab" aria-selected="false">
                 {{ icon('audio-waveform', 'icon-sm') }}
@@ -954,7 +1071,7 @@
             </button>
             <button type="button" class="rf-tab-btn" data-rf-tab="experiment-record" role="tab" aria-selected="false">
                 {{ icon('file-text', 'icon-sm') }}
-                <span>ML Experiment Record (11-Section)</span>
+                <span>ML Experiment Record</span>
             </button>
         </div>
 
@@ -1015,11 +1132,11 @@
             </div>
         </div>
 
-        <!-- Tab 4: ML Experiment Record (11-Section) -->
+        <!-- Tab 4: ML Experiment Record -->
         <div id="rf-tab-experiment-record" class="rf-tab-pane" role="tabpanel">
             <div class="row-between align-items-center flex-wrap gap-2 mb-3">
                 <div class="text-sm text-secondary" id="rf-record-subtitle">
-                    Comprehensive 11-section academic ML Experiment Record covering provenance, architecture, training, clustering, evaluation, and runtime environment.
+                    Comprehensive task-aware ML Experiment Record covering identification, provenance references, architecture, training, analysis, evaluation, and reproducibility.
                 </div>
                 <div class="row gap-2 align-items-center flex-wrap">
                     <div class="rf-lang-toggle" role="group" aria-label="Experiment record language">
@@ -1027,15 +1144,15 @@
                         <button type="button" id="rf-record-lang-tr" class="btn btn-ghost btn-xs" data-rf-lang="tr" aria-pressed="false">TR</button>
                     </div>
                     <div class="rf-mode-toggle" role="group" aria-label="Experiment record view mode">
-                        <button type="button" id="rf-record-view-structured" class="btn btn-primary btn-xs" aria-pressed="true">Academic Report (11 Sections)</button>
+                        <button type="button" id="rf-record-view-structured" class="btn btn-primary btn-xs" aria-pressed="true">Academic Report (14 Sections)</button>
                         <button type="button" id="rf-record-view-markdown" class="btn btn-ghost btn-xs" aria-pressed="false">Raw Markdown</button>
                     </div>
                     <button type="button" id="rf-record-paper-theme-btn" class="btn btn-secondary btn-xs" data-rf-paper-toggle aria-pressed="false" title="Toggle white print-paper manuscript sheet">
                         {{ icon('file-text', 'icon-xs') }}
                         <span>Paper Mode</span>
                     </button>
-                    <label class="rf-opt-check" title="Include Section 6: Model Artifact (file paths &amp; SHA-256)"><input type="checkbox" id="rf-record-opt-artifact"><span>Model Artifact</span></label>
-                    <label class="rf-opt-check" title="Include Section 8: Dimensionality Reduction (UI preview only)"><input type="checkbox" id="rf-record-opt-dimred"><span>Dim. Red. (Preview)</span></label>
+                    <label class="rf-opt-check" title="Include Artifacts &amp; Reproducibility (seeds, artifact registry &amp; SHA-256)"><input type="checkbox" id="rf-record-opt-artifact"><span>Artifacts &amp; Repro</span></label>
+                    <label class="rf-opt-check" title="Include Dimensionality Reduction (UI preview only)"><input type="checkbox" id="rf-record-opt-dimred"><span>Dim. Red. (Preview)</span></label>
                     <button type="button" id="rf-record-copy-md-btn" class="btn btn-secondary btn-sm" disabled>
                         {{ icon('copy', 'icon-sm') }}
                         <span>Copy Markdown</span>
@@ -1055,7 +1172,7 @@
                 </div>
             </div>
             <div id="rf-record-structured-view">
-                <div class="text-sm text-muted">Select a target entity to generate its 11-section ML Experiment Record.</div>
+                <div class="text-sm text-muted">Select a target entity to generate its ML Experiment Record.</div>
             </div>
             <pre id="rf-record-markdown-view" class="rf-methods-pre" style="display: none;"></pre>
         </div>

@@ -32,6 +32,7 @@ from app.core.config import DATASETS_DIR, resolve_storage_path
 from app.core.database import get_db_connection
 from app.core.responses import sanitize_for_json
 from app.services.data_manager import DataManager
+from app.services.reporting.provenance_report import ProvenanceReportService
 
 
 VALID_ENTITY_TYPES = ("clustering", "dataset", "feature", "training_run", "model")
@@ -1644,34 +1645,7 @@ class LineageService:
                 })
 
         root_raw_dataset = ancestor_datasets[0] if ancestor_datasets else None
-        methods_narrative = LineageService._build_methods_narrative(
-            target_node=target_node,
-            steps=steps,
-            ancestor_datasets=ancestor_datasets,
-            lang=norm_lang,
-        )
-        methods_markdown = LineageService._build_methods_markdown(
-            target_node=target_node,
-            steps=steps,
-            ancestor_datasets=ancestor_datasets,
-            project_id=project_id,
-            lang=norm_lang,
-            methods_narrative=methods_narrative,
-        )
-        methods_json = {
-            "project_id": project_id,
-            "lang": norm_lang,
-            "entity_type": et,
-            "entity_id": entity_id,
-            "target_label": target_node.get("label"),
-            "target_node_kind": target_node.get("node_kind"),
-            "methods_narrative": methods_narrative,
-            "root_raw_dataset": root_raw_dataset,
-            "ancestor_datasets": ancestor_datasets,
-            "steps": steps,
-        }
-
-        return sanitize_for_json({
+        base_lineage = {
             "entity_type": et,
             "entity_id": entity_id,
             "project_id": project_id,
@@ -1684,6 +1658,38 @@ class LineageService:
             "steps": steps,
             "ancestor_datasets": ancestor_datasets,
             "root_raw_dataset": root_raw_dataset,
+        }
+        provenance_report = ProvenanceReportService.build_provenance_report(
+            base_lineage, lang=norm_lang
+        )
+        methods_narrative = provenance_report["narrative"]
+        methods_markdown = provenance_report["markdown"]
+        methods_json = {
+            "report_id": provenance_report["report_id"],
+            "linked_experiment_id": provenance_report["linked_experiment_id"],
+            "schema_version": provenance_report["schema_version"],
+            "project_id": project_id,
+            "lang": norm_lang,
+            "entity_type": et,
+            "entity_id": entity_id,
+            "target_label": target_node.get("label"),
+            "target_node_kind": target_node.get("node_kind"),
+            "methods_narrative": methods_narrative,
+            "root_raw_dataset": root_raw_dataset,
+            "ancestor_datasets": ancestor_datasets,
+            "steps": steps,
+            "sections": provenance_report["sections"],
+            "artifact_registry": provenance_report["artifact_registry"],
+        }
+
+        return sanitize_for_json({
+            **base_lineage,
+            "report_id": provenance_report["report_id"],
+            "experiment_id": provenance_report["linked_experiment_id"],
+            "provenance_report": {
+                k: v for k, v in provenance_report.items() if k != "markdown"
+            },
+            "artifact_registry": provenance_report["artifact_registry"],
             "methods_narrative": methods_narrative,
             "methods_markdown": methods_markdown,
             "methods_json": methods_json,
