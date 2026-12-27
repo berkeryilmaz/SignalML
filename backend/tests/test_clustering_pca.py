@@ -1698,6 +1698,98 @@ def test_clustering_api_tsne_umap_and_clean_gt_ui(tmp_path):
     assert bad_resp.status_code == 400
 
 
+def test_hdbscan_cluster_selection_epsilon_numpy2_safe(tmp_path):
+    """
+    Regression test for scikit-learn 1.9.x + NumPy 2.x TypeError in
+    HDBSCAN `_tree.pyx:traverse_upwards` when `cluster_selection_epsilon > 0`.
+    """
+    from sklearn.cluster import HDBSCAN
+    from app.services.clustering_service import _hdbscan_tree_to_labels_safe
+    from app.services.workflow_model_ops import _local_cluster
+
+    proj = ensure_default_project()
+    proj_id = proj["id"]
+
+    rng = np.random.RandomState(42)
+    X = np.vstack([
+        rng.randn(60, 4) * 0.2,
+        rng.randn(60, 4) * 0.2 + np.array([1.0, 0.0, 0.0, 0.0]),
+        rng.randn(60, 4) * 0.2 + np.array([10.0, 0.0, 0.0, 0.0]),
+    ]).astype(np.float32)
+
+    csv_path = tmp_path / "hdbscan_eps_bug.csv"
+    pd.DataFrame(X).to_csv(csv_path, header=False, index=False)
+    ds = DataManager.register_dataset(proj_id, "HDBSCAN Epsilon Regression", csv_path)
+
+    # 1. ClusteringService.run_clustering with both eom (large eps) and leaf (eps=0.8)
+    for method, eps in (("eom", 20.0), ("leaf", 0.8)):
+        res = ClusteringService.run_clustering(
+            project_id=proj_id,
+            source_type="dataset",
+            source_id=ds["id"],
+            algorithm="hdbscan",
+            min_cluster_size=10,
+            min_samples=3,
+            cluster_selection_epsilon=eps,
+            cluster_selection_method=method,
+            standardize=False,
+            compute_pca=True,
+        )
+        assert_no_nans_or_infs(res)
+        assert res["algorithm"] == "hdbscan"
+        assert res["num_samples"] == len(X)
+        assert res["params"]["cluster_selection_epsilon"] == eps
+        assert res["params"]["cluster_selection_method"] == method
+
+    # 2. Bit-for-bit parity with sklearn whenever sklearn succeeds
+    X_parity = np.vstack([rng.randn(35, 4) * 0.25 + i * 1.8 for i in range(4)])
+    for method in ("eom", "leaf"):
+        for allow_single in (False, True):
+            for eps in (0.0, 0.2, 0.8, 3.0):
+                c = HDBSCAN(
+                    min_cluster_size=5,
+                    min_samples=3,
+                    cluster_selection_method=method,
+                    allow_single_cluster=allow_single,
+                    cluster_selection_epsilon=eps,
+                    copy=True,
+                )
+                try:
+                    sk_labels = c.fit_predict(X_parity)
+                except TypeError:
+                    our_labels = _hdbscan_tree_to_labels_safe(
+                        c._single_linkage_tree_,
+                        min_cluster_size=5,
+                        cluster_selection_method=method,
+                        allow_single_cluster=allow_single,
+                        cluster_selection_epsilon=eps,
+                    )
+                    assert len(our_labels) == len(X_parity)
+                else:
+                    our_labels = _hdbscan_tree_to_labels_safe(
+                        c._single_linkage_tree_,
+                        min_cluster_size=5,
+                        cluster_selection_method=method,
+                        allow_single_cluster=allow_single,
+                        cluster_selection_epsilon=eps,
+                    )
+                    assert np.array_equal(sk_labels, our_labels)
+
+    # 3. workflow_model_ops._local_cluster("hdbscan", ...) also handles epsilon safely
+    local_labels = _local_cluster(
+        "hdbscan",
+        X,
+        {
+            "min_cluster_size": 10,
+            "min_samples": 3,
+            "cluster_selection_epsilon": 20.0,
+            "cluster_selection_method": "eom",
+        },
+    )
+    assert len(local_labels) == len(X)
+
+
+
 
 
 
