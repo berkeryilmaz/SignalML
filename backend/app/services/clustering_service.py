@@ -54,6 +54,210 @@ def safe_explained_variance(pca_model: Optional[PCA], target_dim: int) -> List[f
     return out[:target_dim]
 
 
+def _hdbscan_tree_to_labels_safe(
+    single_linkage_tree: np.ndarray,
+    min_cluster_size: int,
+    cluster_selection_method: str = "eom",
+    allow_single_cluster: bool = False,
+    cluster_selection_epsilon: float = 0.0,
+    max_cluster_size: int = 0,
+) -> np.ndarray:
+    """
+    NumPy 2.x-safe cluster extraction from an HDBSCAN single-linkage tree.
+    Works around a scikit-learn 1.9.x Cython bug in
+    `sklearn/cluster/_hdbscan/_tree.pyx:traverse_upwards` where a 1-element
+    1D ndarray is returned as a C scalar, raising:
+    `TypeError: only 0-dimensional arrays can be converted to Python scalars`.
+    """
+    from sklearn.cluster._hdbscan import _tree
+
+    condensed_tree = _tree._condense_tree(single_linkage_tree, int(min_cluster_size))
+    parents = condensed_tree["parent"]
+    values = condensed_tree["value"]
+    sizes = condensed_tree["cluster_size"]
+
+    smallest_cluster = int(parents.min())
+    largest_cluster = int(parents.max())
+    num_clusters = largest_cluster - smallest_cluster + 1
+
+    births = np.zeros(num_clusters, dtype=np.float64)
+    root_mask = parents == smallest_cluster
+    if np.any(root_mask):
+        births[0] = float(values[root_mask].min())
+
+    cluster_tree = condensed_tree[sizes > 1]
+    children_map: Dict[int, List[int]] = {}
+    parent_map: Dict[int, int] = {}
+    child_birth_val: Dict[int, float] = {}
+    if len(cluster_tree) > 0:
+        ct_parents = cluster_tree["parent"]
+        ct_children = cluster_tree["child"]
+        ct_values = cluster_tree["value"]
+        births[ct_children - smallest_cluster] = ct_values
+        for p, ch, v in zip(ct_parents.tolist(), ct_children.tolist(), ct_values.tolist()):
+            children_map.setdefault(p, []).append(ch)
+            parent_map[ch] = p
+            child_birth_val[ch] = float(v)
+
+    contrib = (values - births[parents - smallest_cluster]) * sizes
+    stability_arr = np.bincount(
+        parents - smallest_cluster, weights=contrib, minlength=num_clusters
+    )
+    stability: Dict[int, float] = {
+        smallest_cluster + i: float(stability_arr[i]) for i in range(num_clusters)
+    }
+
+    def bfs_descendants(root_node: int) -> List[int]:
+        out: List[int] = []
+        queue: deque[int] = deque([root_node])
+        while queue:
+            cur = queue.popleft()
+            out.append(cur)
+            queue.extend(children_map.get(cur, ()))
+        return out
+
+    if cluster_selection_method == "eom":
+        node_list = list(range(largest_cluster, smallest_cluster - 1, -1))
+        if not allow_single_cluster:
+            node_list = [n for n in node_list if n != smallest_cluster]
+        cluster_sizes: Dict[int, int] = {}
+        if max_cluster_size > 0 and len(cluster_tree) > 0:
+            for ch, sz in zip(cluster_tree["child"].tolist(), cluster_tree["cluster_size"].tolist()):
+                cluster_sizes[ch] = int(sz)
+        is_cluster = {n: True for n in node_list}
+        for node in node_list:
+            ch_list = children_map.get(node, ())
+            subtree_stability = sum(stability[ch] for ch in ch_list)
+            if (max_cluster_size > 0 and cluster_sizes.get(node, 0) > max_cluster_size) or (
+                subtree_stability > stability[node]
+            ):
+                is_cluster[node] = False
+                stability[node] = subtree_stability
+            else:
+                for sub_node in bfs_descendants(node):
+                    if sub_node != node:
+                        is_cluster[sub_node] = False
+        clusters = {c for c, flag in is_cluster.items() if flag}
+    elif cluster_selection_method == "leaf":
+        leaves = {int(x) for x in _tree.get_cluster_tree_leaves(cluster_tree)}
+        if not leaves:
+            clusters = {smallest_cluster} if allow_single_cluster else set()
+        else:
+            clusters = leaves
+    else:
+        raise ValueError(f"Invalid cluster_selection_method: {cluster_selection_method}")
+
+    eps_thresh = float(cluster_selection_epsilon)
+    if eps_thresh != 0.0 and len(cluster_tree) > 0:
+        root_id = int(cluster_tree["parent"].min())
+
+        def traverse_upwards(leaf: int) -> int:
+            cur = leaf
+            while True:
+                p = parent_map.get(cur)
+                if p is None:
+                    return cur
+                if p == root_id:
+                    return p if allow_single_cluster else cur
+                p_val = child_birth_val.get(p)
+                if p_val is None:
+                    return p
+                p_eps = (1.0 / p_val) if p_val > 0.0 else np.inf
+                if p_eps > eps_thresh:
+                    return p
+                cur = p
+
+        selected: List[int] = []
+        processed: set[int] = set()
+        for leaf in sorted(clusters):
+            if leaf in processed:
+                continue
+            val = child_birth_val.get(leaf)
+            if val is None:
+                selected.append(leaf)
+                continue
+            leaf_eps = (1.0 / val) if val > 0.0 else np.inf
+            if leaf_eps < eps_thresh:
+                eps_child = traverse_upwards(leaf)
+                selected.append(eps_child)
+                for sub_node in bfs_descendants(eps_child):
+                    if sub_node != eps_child:
+                        processed.add(sub_node)
+            else:
+                selected.append(leaf)
+
+        selected_set = set(selected)
+        final_clusters: set[int] = set()
+        for node in selected_set:
+            anc = parent_map.get(node)
+            has_selected_anc = False
+            while anc is not None:
+                if anc in selected_set:
+                    has_selected_anc = True
+                    break
+                anc = parent_map.get(anc)
+            if not has_selected_anc:
+                final_clusters.add(node)
+        clusters = final_clusters
+
+    cluster_list = sorted(clusters)
+    cluster_label_map = {c: idx for idx, c in enumerate(cluster_list)}
+    labels = _tree._do_labelling(
+        condensed_tree,
+        clusters,
+        cluster_label_map,
+        allow_single_cluster,
+        eps_thresh,
+    )
+    return np.asarray(labels, dtype=np.intp)
+
+
+def fit_predict_hdbscan_safe(
+    X_proc: np.ndarray,
+    *,
+    min_cluster_size: int,
+    min_samples: Optional[int],
+    cluster_selection_epsilon: float = 0.0,
+    cluster_selection_method: str = "eom",
+    metric: str = "euclidean",
+    allow_single_cluster: bool = False,
+    max_cluster_size: Optional[int] = None,
+) -> np.ndarray:
+    """
+    Runs scikit-learn HDBSCAN and safely recovers from the NumPy 2.x
+    `traverse_upwards` scalar-conversion TypeError when
+    `cluster_selection_epsilon > 0`, reusing the already-computed
+    `_single_linkage_tree_` without recomputing the MST.
+    """
+    clusterer = HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        min_samples=min_samples,
+        cluster_selection_epsilon=cluster_selection_epsilon,
+        cluster_selection_method=cluster_selection_method,
+        metric=metric,
+        allow_single_cluster=allow_single_cluster,
+        max_cluster_size=max_cluster_size,
+        copy=True,
+    )
+    try:
+        return clusterer.fit_predict(X_proc)
+    except TypeError as exc:
+        if (
+            float(cluster_selection_epsilon) > 0.0
+            and "only 0-dimensional arrays can be converted to Python scalars" in str(exc)
+            and hasattr(clusterer, "_single_linkage_tree_")
+        ):
+            return _hdbscan_tree_to_labels_safe(
+                clusterer._single_linkage_tree_,
+                min_cluster_size=min_cluster_size,
+                cluster_selection_method=cluster_selection_method,
+                allow_single_cluster=allow_single_cluster,
+                cluster_selection_epsilon=cluster_selection_epsilon,
+                max_cluster_size=int(max_cluster_size or 0),
+            )
+        raise
+
+
 class ClusteringService:
     @staticmethod
     def _find_umap_ab_params(min_dist: float, spread: float = 1.0) -> Tuple[float, float]:
@@ -1530,15 +1734,14 @@ class ClusteringService:
         elif algo_lower == "hdbscan":
             actual_min_cluster_size = max(2, min(min_cluster_size, num_samples))
             actual_min_samples = max(1, min(min_samples, num_samples)) if min_samples is not None else None
-            clusterer = HDBSCAN(
+            cluster_labels = fit_predict_hdbscan_safe(
+                X_proc,
                 min_cluster_size=actual_min_cluster_size,
                 min_samples=actual_min_samples,
                 cluster_selection_epsilon=cluster_selection_epsilon,
                 cluster_selection_method=cluster_selection_method,
                 metric=metric,
-                copy=True
             )
-            cluster_labels = clusterer.fit_predict(X_proc)
             params = {
                 "min_cluster_size": actual_min_cluster_size,
                 "min_samples": actual_min_samples,

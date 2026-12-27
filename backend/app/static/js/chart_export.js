@@ -47,6 +47,7 @@
     var GRAY_DASHES = ["Solid", "Dash", "ShortDot", "LongDash", "DashDot", "ShortDash", "Dot", "LongDashDot"];
     var GRAY_MARKERS = ["circle", "square", "diamond", "triangle", "triangle-down", "circle", "square", "diamond"];
     var LINE_TYPES = { line: 1, spline: 1, area: 1, areaspline: 1, arearange: 1, areasplinerange: 1, stepline: 1 };
+    var LINE_WIDTHS = ["auto", 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 3.5, 4];
 
     function S() {
         return (typeof SignalML !== "undefined") ? SignalML : (window.SignalML = window.SignalML || {});
@@ -666,6 +667,8 @@
         var ff = FONT_STACKS[o.font] || FONT_STACKS.serif;
         var pal = PALETTES[o.palette] && PALETTES[o.palette].colors;
         var gray = o.palette === "gray";
+        var customLw = (o.lineWidth != null && o.lineWidth !== "auto" && o.lineWidth !== "" &&
+            isFinite(Number(o.lineWidth)) && Number(o.lineWidth) > 0) ? Number(o.lineWidth) : null;
 
         var base = H.merge({}, u);
         delete base.responsive;
@@ -885,7 +888,9 @@
                 so.color = "#000000";
                 so.dashStyle = "Solid";
                 so.marker = { enabled: false };
-                so.lineWidth = Math.max(Number(so.lineWidth) || 1.5, 1.5);
+                so.lineWidth = customLw != null
+                    ? Math.max(0.5, Math.round(customLw * 0.75 * 100) / 100)
+                    : Math.max(Number(so.lineWidth) || 1.5, 1.5);
                 so.zIndex = 50;
                 return so;
             }
@@ -898,7 +903,9 @@
                 }
                 so.data = data;
                 so.dashStyle = "Solid";
-                so.lineWidth = 0.7;
+                so.lineWidth = customLw != null
+                    ? Math.max(0.3, Math.round(customLw * 0.35 * 100) / 100)
+                    : 0.7;
                 so.opacity = isMultiGroup ? 0.10 : 0.14;
                 so.marker = { enabled: false };
                 so.showInLegend = false;
@@ -939,20 +946,24 @@
                 if (gInfo && gInfo.statRoles.length > 1) {
                     if (role === "mean") {
                         so.dashStyle = "Solid";
-                        so.lineWidth = Math.max(Number(so.lineWidth) || 2, 2);
+                        so.lineWidth = customLw != null ? customLw : Math.max(Number(so.lineWidth) || 2, 2);
                         so.zIndex = 100;
                     } else if (role === "median") {
                         so.dashStyle = "Dash";
-                        so.lineWidth = Math.max(Number(so.lineWidth) || 1.8, 1.8);
+                        so.lineWidth = customLw != null
+                            ? Math.max(0.4, Math.round(customLw * 0.9 * 100) / 100)
+                            : Math.max(Number(so.lineWidth) || 1.8, 1.8);
                         so.zIndex = 98;
                     } else {
                         so.dashStyle = "ShortDot";
-                        so.lineWidth = Math.max(Number(so.lineWidth) || 1.8, 1.8);
+                        so.lineWidth = customLw != null
+                            ? Math.max(0.4, Math.round(customLw * 0.9 * 100) / 100)
+                            : Math.max(Number(so.lineWidth) || 1.8, 1.8);
                         so.zIndex = 96;
                     }
                 } else {
                     so.dashStyle = (isMultiGroup && gray && !o._isGridCell) ? GRAY_DASHES[gIdx % GRAY_DASHES.length] : "Solid";
-                    so.lineWidth = Math.max(Number(so.lineWidth) || 2, 2);
+                    so.lineWidth = customLw != null ? customLw : Math.max(Number(so.lineWidth) || 2, 2);
                     so.zIndex = 100;
                 }
                 if (o._cellPaletteColor) {
@@ -986,7 +997,8 @@
             }
             so.data = data;
             if (LINE_TYPES[s.type]) {
-                if (so.lineWidth == null) so.lineWidth = 1.5;
+                if (customLw != null) so.lineWidth = customLw;
+                else if (so.lineWidth == null) so.lineWidth = 1.5;
                 if (gray) so.dashStyle = GRAY_DASHES[idx % GRAY_DASHES.length];
             }
             if (gray && (so.type === "scatter" || so.type === "line" || so.type === "spline")) {
@@ -1322,12 +1334,14 @@
             }
             var curX = (W - totalW) / 2;
             var midY = legendBandY + (fpx * 1.6) / 2;
+            var lgStrokeW = (o.lineWidth != null && o.lineWidth !== "auto" && o.lineWidth !== "" &&
+                isFinite(Number(o.lineWidth)) && Number(o.lineWidth) > 0) ? num(Number(o.lineWidth)) : "2";
             out.push('<g class="cex-grid-legend">');
             for (var lj = 0; lj < legendItems.length; lj++) {
                 var item = legendItems[lj];
                 if (item.kind === "line") {
                     out.push('<line x1="' + num(curX) + '" y1="' + num(midY) + '" x2="' + num(curX + swatchW) +
-                        '" y2="' + num(midY) + '" stroke="#000000" stroke-width="2"' +
+                        '" y2="' + num(midY) + '" stroke="#000000" stroke-width="' + lgStrokeW + '"' +
                         (item.dash ? ' stroke-dasharray="' + item.dash + '"' : "") + "/>");
                 } else {
                     var boxH = Math.max(8, lgFontPx * 0.85);
@@ -1773,8 +1787,9 @@
         '<label>Color palette<select id="cex-palette"></select></label>' +
         '<div class="cex-row2"><label class="cex-check"><input type="checkbox" id="cex-frame" checked> Plot box frame</label>' +
         '<label class="cex-check"><input type="checkbox" id="cex-grid"> Light dashed gridlines</label></div>' +
-        '<label>Legend<select id="cex-legend"><option value="top">Top</option><option value="bottom">Bottom</option>' +
+        '<div class="cex-row2"><label>Legend<select id="cex-legend"><option value="top">Top</option><option value="bottom">Bottom</option>' +
         '<option value="right">Right</option><option value="hidden">Hidden</option></select></label>' +
+        '<label id="cex-lwidth-row">Line width<select id="cex-lwidth"></select></label></div>' +
         '<label id="cex-layout-row">Layout<select id="cex-layout"><option value="overlay">Overlay (Single Plot)</option>' +
         '<option value="grid">Grid (Subplots)</option></select></label>' +
         '<div id="cex-grid-opts" style="display:none">' +
@@ -1855,6 +1870,13 @@
             op.value = String(v); op.textContent = v + " pt";
             fs.appendChild(op);
         });
+        var lwSel = $("cex-lwidth");
+        LINE_WIDTHS.forEach(function (v) {
+            var op = document.createElement("option");
+            op.value = String(v);
+            op.textContent = v === "auto" ? "Auto" : (v + " px");
+            lwSel.appendChild(op);
+        });
 
         modal.addEventListener("mousedown", function (e) { if (e.target === modal) closeModal(); });
         modal.addEventListener("click", function (e) {
@@ -1911,6 +1933,10 @@
         $("cex-legend").addEventListener("change", function () {
             state.legend = this.value;
             applyAutoGridSizeIfEnabled();
+            schedulePreview();
+        });
+        $("cex-lwidth").addEventListener("change", function () {
+            state.lineWidth = this.value;
             schedulePreview();
         });
         $("cex-layout").addEventListener("change", function () {
@@ -2012,6 +2038,7 @@
             xLabel: state.xLabel, yLabel: state.yLabel, zLabel: state.zLabel,
             legend: state.legend, font: state.font, fontPt: state.fontPt,
             palette: state.palette, frame: state.frame, grid: state.grid,
+            lineWidth: state.lineWidth || "auto",
             layout: state.layout || "overlay",
             gridCols: state.gridCols || "auto",
             gridSharedY: state.gridSharedY !== false,
@@ -2046,6 +2073,7 @@
             format: "png", dpi: 300,
             presetKey: "ieee1", wIn: PRESETS.ieee1.w, hIn: PRESETS.ieee1.h, unit: "in",
             font: "serif", fontPt: 9, palette: "okabe", frame: true, grid: false,
+            lineWidth: (ov.lineWidth != null && ov.lineWidth !== "") ? String(ov.lineWidth) : "auto",
             layout: "overlay", gridCols: "auto", gridSharedY: true, gridPanelLabels: true,
             gridAutoSize: true, prevOverlaySize: null,
             legend: d.legend || "bottom",
@@ -2071,6 +2099,15 @@
         $("cex-frame").checked = true;
         $("cex-grid").checked = false;
         $("cex-legend").value = state.legend;
+        var lwEl = $("cex-lwidth");
+        if (lwEl) {
+            lwEl.value = state.lineWidth;
+            if (lwEl.value !== state.lineWidth) {
+                state.lineWidth = "auto";
+                lwEl.value = "auto";
+            }
+        }
+        $("cex-lwidth-row").style.display = source.is3d ? "none" : "";
         $("cex-layout").value = state.layout;
         $("cex-grid-cols").value = state.gridCols;
         $("cex-grid-shared-y").checked = state.gridSharedY;

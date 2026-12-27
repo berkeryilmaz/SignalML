@@ -266,3 +266,143 @@ def test_non_clustering_ml_tasks_classification_and_regression(tmp_path, task_ty
     assert "Clustering / Prediction / Analysis" in exp_txt
     assert expected_tok in exp_txt
     assert "Limitations & Notes" in exp_txt
+
+
+def test_merged_and_subcluster_canonical_labels_in_reports_and_pdf(tmp_path):
+    """
+    Verify Research Flow & Experiment Record reports use canonical `cluster_label_map_json`
+    labels (e.g., `Cluster 339`, `Cluster Micro<32`, `Cluster Noise.0`) instead of compacted
+    sequential internal indices (`Cluster 0..3`), while treating `Noise` / `*.Noise` as noise.
+    """
+    from app.core.config import CLUSTERS_DIR
+    from app.services.reporting.experiment_record import ExperimentRecordService
+    from app.services.reporting import pdf_charts as charts_mod
+
+    proj_id = f"proj-lbl-{uuid.uuid4().hex[:8]}"
+    now = datetime.now(timezone.utc).isoformat()
+    ds_id = str(uuid.uuid4())
+    cl_id = str(uuid.uuid4())
+
+    raw_csv = tmp_path / "canonical_labels_raw.csv"
+    rng = np.random.RandomState(7)
+    n_samples = 25
+    X = rng.randn(n_samples, 16).astype(np.float32)
+    np.savetxt(str(raw_csv), X, delimiter=",", fmt="%.6f")
+
+    ds_npz = tmp_path / f"{ds_id}.npz"
+    sample_ids = np.array([f"sig_{i}" for i in range(n_samples)], dtype=str)
+    np.savez_compressed(str(ds_npz), data=X, sample_ids=sample_ids)
+
+    # Compacted internal labels: -1 (5), 0 (6), 1 (5), 2 (5), 3 (4)
+    labels = np.array([-1] * 5 + [0] * 6 + [1] * 5 + [2] * 5 + [3] * 4, dtype=np.int64)
+    label_map = {
+        "-1": "Noise",
+        "0": "339",
+        "1": "Micro<32",
+        "2": "Noise.0",
+        "3": "Noise.Noise",
+    }
+    cl_dir = CLUSTERS_DIR / proj_id
+    cl_dir.mkdir(parents=True, exist_ok=True)
+    cl_npz = cl_dir / f"{cl_id}.npz"
+    np.savez_compressed(
+        str(cl_npz),
+        cluster_labels=labels,
+        sample_ids=sample_ids,
+        source_row_indices=np.arange(n_samples, dtype=np.int64),
+        cluster_ids=np.array([0, 1, 2, 3], dtype=np.int64),
+        cluster_label_map_json=np.array(json.dumps(label_map)),
+        lineage_json=np.array(json.dumps({"run_kind": "merged", "hierarchy_depth": 1})),
+        reduction_method=np.array("pca"),
+        reduction_info_json=np.array(json.dumps({"method": "pca"})),
+        pca_2d=rng.randn(n_samples, 2).astype(np.float64),
+        explained_variance_2d=np.array([0.6, 0.25], dtype=np.float64),
+    )
+
+    with get_db_connection() as conn:
+        conn.execute(
+            "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (proj_id, "Canonical Labels Test", "test", now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO datasets (id, project_id, name, file_path, file_format, row_count, col_count, has_header, label_col, created_at, metadata_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ds_id, proj_id, "Raw Signals", str(ds_npz), "csv", n_samples, 16, 0, None, now, json.dumps({"source_file_path": str(raw_csv)})),
+        )
+        conn.execute(
+            """
+            INSERT INTO clusterings (id, project_id, source_type, source_id, algorithm, params_json, result_path, pca_path, metrics_json, created_at, hierarchy_depth, run_kind)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cl_id,
+                proj_id,
+                "dataset",
+                ds_id,
+                "hdbscan",
+                json.dumps({"name": "Merged HDBSCAN", "standardize": True}),
+                str(cl_npz),
+                str(cl_npz),
+                json.dumps({"num_samples": n_samples}),
+                now,
+                1,
+                "merged",
+            ),
+        )
+        conn.commit()
+
+    rec = ExperimentRecordService.build_experiment_record("clustering", cl_id, lang="en")
+    cl_entries = rec["sections"]["analysis_results"]["clusterings"]
+    assert len(cl_entries) == 1
+    cl_entry = cl_entries[0]
+
+    # 1. Canonical labels used instead of sequential Cluster 0..3
+    dist_labels = [d["label"] for d in cl_entry["cluster_labels"]]
+    assert dist_labels == [
+        "Noise (-1)",
+        "Cluster 339",
+        "Cluster Micro<32",
+        "Cluster Noise.0",
+        "Cluster Noise.Noise",
+    ]
+    assert "Cluster 0" not in dist_labels
+    assert "Cluster 1" not in dist_labels
+    assert cl_entry["cluster_label_map"] == label_map
+
+    # 2. Valid cluster count & noise accounting (Noise.0 is valid, Noise & Noise.Noise are noise)
+    assert cl_entry["n_clusters"] == 3
+    assert cl_entry["noise_records"]["noise_count"] == 9  # 5 (-1) + 4 (Noise.Noise)
+
+    # 3. Signal profiles include valid canonical clusters and exclude Noise / Noise.Noise
+    prof_labels = [p["label"] for p in cl_entry["cluster_signal_profiles"]["profiles"]]
+    assert prof_labels == ["Cluster 339", "Cluster Micro<32", "Cluster Noise.0"]
+
+    # 4. PDF chart bar normalization preserves Noise.0 as non-noise & localizes in TR
+    bars_tr, _ = charts_mod._normalize_cluster_bars(cl_entry["cluster_labels"], lang="tr")
+    non_noise_tr = [b["label"] for b in bars_tr if not b["is_noise"]]
+    noise_tr = [b for b in bars_tr if b["is_noise"]]
+    assert non_noise_tr == ["Küme 339", "Küme Micro<32", "Küme Noise.0"]
+    assert len(noise_tr) == 1 and noise_tr[0]["count"] == 9
+
+    # 5. Markdown and PDF reports contain canonical labels
+    md = rec["markdown"]
+    assert "Cluster 339" in md
+    assert "Cluster Micro<32" in md
+    assert "Cluster Noise.0" in md
+
+    client = TestClient(app)
+    r_pdf_en = client.get(f"/api/lineage/entity/clustering/{cl_id}/experiment-record/report?format=pdf&lang=en")
+    assert r_pdf_en.status_code == 200
+    pdf_en_txt = _extract_pdf_text(r_pdf_en.content)
+    assert "Cluster 339" in pdf_en_txt
+    assert "Cluster Micro<32" in pdf_en_txt
+    assert "Cluster Noise.0" in pdf_en_txt
+
+    r_pdf_tr = client.get(f"/api/lineage/entity/clustering/{cl_id}/experiment-record/report?format=pdf&lang=tr")
+    assert r_pdf_tr.status_code == 200
+    pdf_tr_txt = _extract_pdf_text(r_pdf_tr.content)
+    assert "Küme 339" in pdf_tr_txt
+    assert "Küme Micro<32" in pdf_tr_txt
+

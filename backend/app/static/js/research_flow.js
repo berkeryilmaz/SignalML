@@ -77,6 +77,7 @@
         // Raw signal trace state
         stagesInfo: null,
         clusterCounts: null,
+        clusterLabelMap: {},
         selectedExportClusters: new Set(),
         exportAllClusters: true,
     };
@@ -446,6 +447,7 @@
 
         state.stagesInfo = null;
         state.clusterCounts = null;
+        state.clusterLabelMap = {};
         state.selectedExportClusters = new Set();
         state.exportAllClusters = true;
 
@@ -537,6 +539,9 @@
             if (state.activeEntityType !== "clustering" || state.activeEntityId !== clusteringId) return;
             state.stagesInfo = stagesRes;
             state.clusterCounts = (detailRes && detailRes.cluster_distribution) || null;
+            state.clusterLabelMap = (detailRes && detailRes.cluster_label_map && typeof detailRes.cluster_label_map === "object")
+                ? detailRes.cluster_label_map
+                : {};
             state.exportAllClusters = true;
             state.selectedExportClusters = new Set(
                 state.clusterCounts ? Object.keys(state.clusterCounts).map((k) => Number(k)) : []
@@ -4055,7 +4060,12 @@
             .map((k) => {
                 const cid = Number(k);
                 const cnt = state.clusterCounts[k];
-                const label = cid === -1 ? "Noise (-1)" : `Cluster ${cid}`;
+                const mapped = state.clusterLabelMap && Object.prototype.hasOwnProperty.call(state.clusterLabelMap, String(cid))
+                    ? String(state.clusterLabelMap[String(cid)]).trim()
+                    : "";
+                const label = mapped
+                    ? (mapped.toLowerCase() === "noise" ? "Noise (-1)" : `Cluster ${mapped}`)
+                    : (cid === -1 ? "Noise (-1)" : `Cluster ${cid}`);
                 const checked = state.exportAllClusters || state.selectedExportClusters.has(cid);
                 return `
                     <label class="rf-cluster-pill-check">

@@ -1327,10 +1327,15 @@ def _local_cluster(algo: str, X: np.ndarray, kw: Dict[str, Any]) -> np.ndarray:
     if algo == "dbscan":
         return DBSCAN(eps=kw["eps"], min_samples=min(kw["min_samples"], n)).fit_predict(X)
     if algo == "hdbscan":
+        from app.services.clustering_service import fit_predict_hdbscan_safe
         ms = kw.get("min_samples")
-        return HDBSCAN(min_cluster_size=min(kw["min_cluster_size"], n), min_samples=min(ms, n) if ms else None,
-                       cluster_selection_epsilon=kw["cluster_selection_epsilon"],
-                       cluster_selection_method=kw["cluster_selection_method"], copy=True).fit_predict(X)
+        return fit_predict_hdbscan_safe(
+            X,
+            min_cluster_size=min(kw["min_cluster_size"], n),
+            min_samples=min(ms, n) if ms else None,
+            cluster_selection_epsilon=kw["cluster_selection_epsilon"],
+            cluster_selection_method=kw["cluster_selection_method"],
+        )
     if algo == "optics":
         return OPTICS(min_samples=min(kw["min_samples"], n), xi=kw["xi"],
                       max_eps=kw["max_eps"] if kw.get("max_eps") else np.inf).fit_predict(X)

@@ -468,6 +468,16 @@ def _render_clustering_entries(
         flowables.append(_pc.make_kv_table(kv_items, styles=styles, lang=lang))
         flowables.append(Spacer(1, 4))
 
+        def _fmt_cluster_lbl(raw: str) -> str:
+            s = str(raw or "").strip()
+            if not is_tr:
+                return s
+            if s.lower() in ("noise (-1)", "noise"):
+                return "Gürültü (-1)"
+            if s.startswith("Cluster "):
+                return "Küme " + s[len("Cluster "):]
+            return s
+
         dist = cl.get("cluster_labels") or []
         if isinstance(dist, list) and dist:
             cap_d = f"Küme atama dağılımı ({cname})." if is_tr else f"Cluster assignment distribution ({cname})."
@@ -475,7 +485,7 @@ def _render_clustering_entries(
             d_hdr = ["Küme", "Örnek Sayısı", "Oran (%)"] if is_tr else ["Cluster", "Samples", "Proportion (%)"]
             d_rows = [
                 [
-                    str(_first_nonempty(item.get("label"), item.get("cluster_id"))),
+                    _fmt_cluster_lbl(str(_first_nonempty(item.get("label"), item.get("cluster_id")))),
                     f"{int(item.get('count') or 0):,}",
                     f"{float(item.get('ratio') or 0) * 100:.2f}%",
                 ]
@@ -527,7 +537,7 @@ def _render_clustering_entries(
                     minmax_str = "—" if (min_s == "—" and max_s == "—") else f"{min_s} / {max_s}"
                     pi_v = prof.get("peak_index")
                     p_rows.append([
-                        str(_first_nonempty(prof.get("label"), f"Cluster {prof.get('cluster_id', '')}")),
+                        _fmt_cluster_lbl(str(_first_nonempty(prof.get("label"), f"Cluster {prof.get('cluster_id', '')}"))),
                         f"{int(sc_v):,}" if sc_v is not None else "—",
                         _format_mean_sd(prof.get("mean_val"), prof.get("mean_val_std")),
                         _format_mean_sd(prof.get("rms_mean"), prof.get("rms_std")),
