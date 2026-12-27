@@ -950,3 +950,164 @@ console.log(JSON.stringify({
         "lineWidth": 1.75,
         "zIndex": 50,
     }
+
+
+def test_academic_line_width_control_and_rendering():
+    js = CHART_EXPORT_JS.read_text(encoding="utf-8")
+    assert "cex-lwidth" in js
+    assert "LINE_WIDTHS" in js
+    assert "lineWidth" in js
+
+    node = shutil.which("node")
+    assert node is not None, "node binary is required for chart_export.js runtime test"
+
+    script = r"""
+const fs = require("fs");
+const vm = require("vm");
+
+function deepMerge() {
+    const out = {};
+    for (let i = 0; i < arguments.length; i++) {
+        const src = arguments[i];
+        if (!src || typeof src !== "object") continue;
+        for (const k of Object.keys(src)) {
+            const v = src[k];
+            if (Array.isArray(v)) {
+                out[k] = v.slice();
+            } else if (v && typeof v === "object") {
+                out[k] = deepMerge(out[k] && typeof out[k] === "object" && !Array.isArray(out[k]) ? out[k] : {}, v);
+            } else {
+                out[k] = v;
+            }
+        }
+    }
+    return out;
+}
+
+const mockDoc = {
+    readyState: "complete",
+    documentElement: { classList: { add: () => {}, remove: () => {} } },
+    body: { appendChild: () => {}, removeChild: () => {} },
+    addEventListener: () => {},
+    createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {} }),
+    getElementById: () => null,
+};
+
+const mockWindow = {
+    SignalML: {},
+    document: mockDoc,
+    Highcharts: {
+        Chart: function () {},
+        charts: [],
+        addEvent: () => {},
+        setOptions: () => {},
+        merge: deepMerge,
+        chart: (holder, opts) => ({
+            container: {
+                querySelector: () => ({
+                    cloneNode: () => ({ querySelectorAll: () => [], outerHTML: "<svg><g/></svg>" })
+                })
+            },
+            destroy: () => {}
+        })
+    },
+    setTimeout,
+    clearTimeout,
+};
+
+const ctx = vm.createContext({
+    window: mockWindow,
+    document: mockDoc,
+    Highcharts: mockWindow.Highcharts,
+    SignalML: mockWindow.SignalML,
+    console,
+    setTimeout,
+    clearTimeout,
+});
+
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+const CE = mockWindow.SignalML.ChartExport;
+
+const baseChart = {
+    userOptions: { chart: { type: "line" }, xAxis: [{}], yAxis: [{}] },
+    xAxis: [{ userOptions: {} }],
+    yAxis: [{ userOptions: {} }],
+    series: [
+        { type: "line", name: "Raw Signal", visible: true, options: { data: [[0, 1], [1, 2]] }, userOptions: { name: "Raw Signal" } },
+        { type: "line", name: "G0 Mean", visible: true, options: { data: [[0, 1], [1, 2]] }, userOptions: { name: "G0 Mean", custom: { academicRole: "mean", academicGroupKey: "g0" } } },
+        { type: "line", name: "G0 Median", visible: true, options: { data: [[0, 1], [1, 2]] }, userOptions: { name: "G0 Median", custom: { academicRole: "median", academicGroupKey: "g0" } } },
+        { type: "line", name: "G0 Sample", visible: true, options: { data: [[0, 1], [1, 2]] }, userOptions: { name: "G0 Sample", custom: { academicRole: "faded_sample", academicGroupKey: "g0" } } },
+        { type: "line", name: "G0 +1SD", visible: true, options: { data: [[0, 2], [1, 3]] }, userOptions: { name: "G0 +1SD", custom: { academicRole: "std_upper", academicGroupKey: "g0" } } },
+        { type: "line", name: "G0 -1SD", visible: true, options: { data: [[0, 0], [1, 1]] }, userOptions: { name: "G0 -1SD", custom: { academicRole: "std_lower", academicGroupKey: "g0" } } },
+        { type: "line", name: "Whisker", visible: true, options: { data: [[0, 0], [0, 2]] }, userOptions: { name: "Whisker", custom: { academicRole: "errorbar_whisker" } } },
+    ]
+};
+
+function widthsFor(lw) {
+    const opts = CE.buildCloneOptions(
+        baseChart,
+        { title: "T", subtitle: "", xLabel: "X", yLabel: "Y", legend: "bottom", font: "serif", fontPt: 9, palette: "okabe", frame: true, grid: false, lineWidth: lw },
+        336, 250
+    );
+    const byName = {};
+    for (const s of opts.series) byName[s.name] = s.lineWidth;
+    return byName;
+}
+
+const gridChart = {
+    userOptions: { chart: { type: "line" }, xAxis: [{}], yAxis: [{}] },
+    xAxis: [{ userOptions: {} }],
+    yAxis: [{ userOptions: {} }],
+    series: [
+        { type: "line", name: "C0 Mean", visible: true, options: { data: [[0, 1], [1, 2]] }, userOptions: { name: "C0 Mean", custom: { academicRole: "mean", academicGroupKey: "c0", academicGroupLabel: "Cluster 0" } } },
+        { type: "line", name: "C1 Mean", visible: true, options: { data: [[0, 2], [1, 3]] }, userOptions: { name: "C1 Mean", custom: { academicRole: "mean", academicGroupKey: "c1", academicGroupLabel: "Cluster 1" } } },
+    ]
+};
+const gridSvg = CE.renderHighchartsGridSvg(
+    gridChart,
+    { title: "Grid", subtitle: "", xLabel: "X", yLabel: "Y", legend: "bottom", font: "serif", fontPt: 9, palette: "okabe", frame: true, grid: false, lineWidth: "3.5", gridCols: "2", gridSharedY: true, gridPanelLabels: true },
+    { widthPx: 500, heightPx: 300, widthAttr: "5in", heightAttr: "3in" }
+);
+
+console.log(JSON.stringify({
+    auto: widthsFor("auto"),
+    lw3: widthsFor("3"),
+    lw075: widthsFor("0.75"),
+    gridHasStroke35: gridSvg.includes('stroke-width="3.5"'),
+}));
+"""
+
+    proc = subprocess.run(
+        [node, "-e", script, str(CHART_EXPORT_JS)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    data = json.loads(proc.stdout.strip())
+
+    assert data["auto"]["Raw Signal"] == 1.5
+    assert data["auto"]["G0 Mean"] == 2
+    assert data["auto"]["G0 Median"] == 1.8
+    assert data["auto"]["G0 Sample"] == 0.7
+    assert data["auto"]["G0 +1SD"] == 0
+    assert data["auto"]["G0 -1SD"] == 0
+    assert data["auto"]["Whisker"] == 1.5
+
+    assert data["lw3"]["Raw Signal"] == 3
+    assert data["lw3"]["G0 Mean"] == 3
+    assert data["lw3"]["G0 Median"] == 2.7
+    assert data["lw3"]["G0 Sample"] == 1.05
+    assert data["lw3"]["G0 +1SD"] == 0
+    assert data["lw3"]["G0 -1SD"] == 0
+    assert data["lw3"]["Whisker"] == 2.25
+
+    assert data["lw075"]["Raw Signal"] == 0.75
+    assert data["lw075"]["G0 Mean"] == 0.75
+    assert data["lw075"]["G0 Median"] == 0.68
+    assert data["lw075"]["G0 Sample"] == 0.3
+    assert data["lw075"]["G0 +1SD"] == 0
+    assert data["lw075"]["G0 -1SD"] == 0
+
+    assert data["gridHasStroke35"] is True
+
