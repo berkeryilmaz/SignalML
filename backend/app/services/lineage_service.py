@@ -176,8 +176,28 @@ def _resolve_clustering_counts(
                     if "cluster_labels" in npz.files:
                         labels = np.asarray(npz["cluster_labels"], dtype=np.int64).reshape(-1)
                         n_samples = int(len(labels))
-                        n_clusters = len([int(u) for u in np.unique(labels) if int(u) >= 0])
-                        noise_count = int(np.sum(labels == -1))
+                        label_map: Dict[str, str] = {}
+                        if "cluster_label_map_json" in npz.files:
+                            try:
+                                raw_lm = npz["cluster_label_map_json"].item()
+                                if isinstance(raw_lm, (bytes, np.bytes_)):
+                                    raw_lm = raw_lm.decode("utf-8", errors="replace")
+                                parsed_lm = json.loads(str(raw_lm))
+                                if isinstance(parsed_lm, dict):
+                                    label_map = {str(k): str(v).strip() for k, v in parsed_lm.items() if v is not None}
+                            except Exception:
+                                label_map = {}
+
+                        def _is_noise_id(uid: int) -> bool:
+                            mapped = label_map.get(str(uid), "").strip().lower()
+                            if mapped:
+                                return mapped in ("noise", "noise (-1)", "gürültü", "gürültü (-1)") or mapped.endswith(".noise")
+                            return uid == -1
+
+                        uniq_ids = [int(u) for u in np.unique(labels)]
+                        noise_ids = [u for u in uniq_ids if _is_noise_id(u)]
+                        n_clusters = len([u for u in uniq_ids if not _is_noise_id(u)])
+                        noise_count = int(np.sum(np.isin(labels, noise_ids))) if noise_ids else 0
             except Exception:
                 pass
 

@@ -875,17 +875,34 @@ def _normalize_cluster_bars(
                 cid = None
 
         raw_lbl = str(item.get("label") or "").strip()
-        is_noise = (cid == -1) or raw_lbl.lower().startswith("noise") or raw_lbl.lower().startswith("gürültü")
+        raw_lower = raw_lbl.lower()
+        if raw_lower.startswith("cluster "):
+            stripped_lower = raw_lower[len("cluster "):].strip()
+        elif raw_lower.startswith("küme "):
+            stripped_lower = raw_lower[len("küme "):].strip()
+        else:
+            stripped_lower = raw_lower
+
+        if isinstance(item.get("is_noise"), bool):
+            is_noise = item["is_noise"]
+        else:
+            is_noise = (
+                (cid == -1)
+                or stripped_lower in ("noise", "noise (-1)", "gürültü", "gürültü (-1)")
+                or stripped_lower.endswith(".noise")
+            )
 
         if is_noise:
-            if not raw_lbl or raw_lbl.lower() in ("noise (-1)", "noise"):
+            if not raw_lbl or stripped_lower in ("noise (-1)", "noise", "gürültü (-1)", "gürültü"):
                 lbl = "Gürültü (-1)" if is_tr else "Noise (-1)"
+            elif is_tr and raw_lbl.startswith("Cluster "):
+                lbl = "Küme " + raw_lbl[len("Cluster "):]
             else:
                 lbl = raw_lbl
         elif not raw_lbl:
             lbl = (f"Küme {cid}" if is_tr else f"Cluster {cid}") if cid is not None else "—"
-        elif is_tr and cid is not None and raw_lbl == f"Cluster {cid}":
-            lbl = f"Küme {cid}"
+        elif is_tr and raw_lbl.startswith("Cluster "):
+            lbl = "Küme " + raw_lbl[len("Cluster "):]
         else:
             lbl = raw_lbl
 
@@ -902,6 +919,8 @@ def _normalize_cluster_bars(
                 noise_item = entry
             else:
                 noise_item["count"] += count
+                if noise_item["label"] != lbl:
+                    noise_item["label"] = "Gürültü (-1)" if is_tr else "Noise (-1)"
                 if noise_item["ratio"] is not None and ratio_f is not None:
                     noise_item["ratio"] += ratio_f
                 else:
@@ -1192,6 +1211,8 @@ def build_cluster_mean_waveforms_chart(
         if not pts:
             continue
         lbl = str(p.get("label") or f"Cluster {p.get('cluster_id', len(series))}").strip()
+        if _pc.normalize_lang(lang) == "tr" and lbl.startswith("Cluster "):
+            lbl = "Küme " + lbl[len("Cluster "):]
         series.append((lbl, pts))
 
     if not series:

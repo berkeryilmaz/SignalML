@@ -354,6 +354,63 @@ def _collect_live_environment() -> Dict[str, Any]:
         }
 
 
+def _parse_cluster_label_map_from_npz(npz: Any) -> Dict[str, str]:
+    """Safely extract `cluster_label_map_json` from an open `.npz` archive."""
+    if npz is None or "cluster_label_map_json" not in getattr(npz, "files", ()):
+        return {}
+    try:
+        raw_item = npz["cluster_label_map_json"].item()
+        if isinstance(raw_item, (bytes, np.bytes_)):
+            raw_item = raw_item.decode("utf-8", errors="replace")
+        parsed = safe_json_loads(str(raw_item), {})
+        if isinstance(parsed, dict):
+            return {
+                str(k): str(v).strip()
+                for k, v in parsed.items()
+                if v is not None and str(v).strip()
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _is_noise_cluster_label(cluster_id: int, mapped_token: Optional[str] = None) -> bool:
+    """
+    Determine whether a cluster label represents noise.
+    Exact `Noise` / `Gürültü` or hierarchical `*.Noise` (e.g. `Noise.Noise`, `0.Noise`)
+    are noise, while sub-clusters discovered inside Noise (e.g. `Noise.0`) are valid clusters.
+    """
+    if mapped_token is not None and str(mapped_token).strip():
+        tok = str(mapped_token).strip().lower()
+        return tok in ("noise", "noise (-1)", "gürültü", "gürültü (-1)") or tok.endswith(".noise")
+    return int(cluster_id) == -1
+
+
+def _format_cluster_display_label(
+    cluster_id: int,
+    label_map: Optional[Dict[str, str]] = None,
+) -> Tuple[str, str, bool]:
+    """
+    Resolve canonical `(label, display_token, is_noise)` for an internal integer cluster ID
+    using `cluster_label_map_json` (matching Clustering & Cluster Analysis UI 1-to-1).
+    """
+    cid = int(cluster_id)
+    mapped = ""
+    if isinstance(label_map, dict):
+        raw_val = label_map.get(str(cid))
+        if raw_val is not None:
+            mapped = str(raw_val).strip()
+
+    is_noise = _is_noise_cluster_label(cid, mapped or None)
+    if mapped:
+        if mapped.lower() == "noise":
+            return "Noise (-1)", "Noise", True
+        return f"Cluster {mapped}", mapped, is_noise
+    if cid == -1:
+        return "Noise (-1)", "Noise", True
+    return f"Cluster {cid}", str(cid), False
+
+
 def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
     """Compute per-cluster signal summary statistics and downsampled mean/SD waveforms."""
     for signal_source in ("raw", "active"):
@@ -364,6 +421,7 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
             )
             signals = np.asarray(aligned["aligned_signals"], dtype=np.float64)
             labels = np.asarray(aligned["cluster_labels"], dtype=np.int64).reshape(-1)
+            label_map = (aligned.get("lineage_meta") or {}).get("cluster_label_map") or {}
             matched_mask = aligned.get("matched_mask")
             if matched_mask is not None:
                 mask = np.asarray(matched_mask, dtype=bool).reshape(-1)
@@ -380,9 +438,12 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
             else:
                 x_idx = np.linspace(0, sig_len - 1, 256, dtype=np.int64)
 
-            valid_cids = sorted({int(c) for c in np.unique(labels) if int(c) >= 0})
+            all_cids = sorted({int(c) for c in np.unique(labels)})
             profiles: List[Dict[str, Any]] = []
-            for c in valid_cids:
+            for c in all_cids:
+                disp_label, disp_token, is_noise = _format_cluster_display_label(c, label_map)
+                if is_noise:
+                    continue
                 x_c = signals[labels == c]
                 n_c = int(x_c.shape[0])
                 if n_c == 0:
@@ -394,7 +455,9 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
                 std_wf_full = np.std(x_c, axis=0)
                 profiles.append({
                     "cluster_id": int(c),
-                    "label": f"Cluster {int(c)}",
+                    "label": disp_label,
+                    "display_token": disp_token,
+                    "is_noise": False,
                     "sample_count": n_c,
                     "mean_val": float(np.mean(m)),
                     "mean_val_std": float(np.std(m)),
@@ -1063,10 +1126,13 @@ class ExperimentRecordService:
             noise_count = 0
             noise_sample_ids_preview: List[str] = []
             num_samples = int(cmetrics.get("num_samples") or cmetrics.get("n_samples") or 0)
+            cluster_label_map: Dict[str, str] = {}
+            noise_cids: List[int] = []
 
             if rpath and rpath.exists():
                 try:
                     with np.load(str(rpath), allow_pickle=False) as npz:
+                        cluster_label_map = _parse_cluster_label_map_from_npz(npz)
                         if "reduction_method" in npz.files:
                             red_method = str(
                                 npz["reduction_method"].item()
@@ -1105,16 +1171,22 @@ class ExperimentRecordService:
                             num_samples = int(len(labels_arr))
                             uniq, counts = np.unique(labels_arr, return_counts=True)
                             for u_lbl, u_cnt in zip(uniq.tolist(), counts.tolist()):
+                                disp_label, disp_token, is_noise = _format_cluster_display_label(
+                                    int(u_lbl), cluster_label_map
+                                )
                                 cluster_dist_list.append({
                                     "cluster_id": int(u_lbl),
-                                    "label": "Noise (-1)" if int(u_lbl) == -1 else f"Cluster {int(u_lbl)}",
+                                    "label": disp_label,
+                                    "display_token": disp_token,
+                                    "is_noise": is_noise,
                                     "count": int(u_cnt),
                                     "ratio": round(float(u_cnt) / num_samples, 6) if num_samples > 0 else 0.0,
                                 })
-                                if int(u_lbl) == -1:
-                                    noise_count = int(u_cnt)
-                            if noise_count > 0:
-                                noise_idxs = np.where(labels_arr == -1)[0][:25]
+                                if is_noise:
+                                    noise_count += int(u_cnt)
+                                    noise_cids.append(int(u_lbl))
+                            if noise_count > 0 and noise_cids:
+                                noise_idxs = np.where(np.isin(labels_arr, noise_cids))[0][:25]
                                 if "sample_ids" in npz.files and len(npz["sample_ids"]) == num_samples:
                                     sids = npz["sample_ids"]
                                     for ni in noise_idxs.tolist():
@@ -1166,7 +1238,7 @@ class ExperimentRecordService:
                 "cumulative_variance_3d": round(sum(ev3), 6) if ev3 else None,
             })
 
-            valid_cluster_ids = [d["cluster_id"] for d in cluster_dist_list if d["cluster_id"] != -1]
+            valid_cluster_ids = [d["cluster_id"] for d in cluster_dist_list if not d.get("is_noise")]
             n_clusters = (
                 len(valid_cluster_ids)
                 if cluster_dist_list
@@ -1195,6 +1267,7 @@ class ExperimentRecordService:
                     "input_dim": input_dim,
                 },
                 "n_clusters": n_clusters,
+                "cluster_label_map": cluster_label_map,
                 "cluster_labels": cluster_dist_list,
                 "cluster_signal_profiles": _compute_cluster_signal_profiles(cid),
                 "noise_records": {
