@@ -32,6 +32,7 @@ from app.core.config import DATASETS_DIR, resolve_storage_path
 from app.core.database import get_db_connection
 from app.core.responses import sanitize_for_json
 from app.services.data_manager import DataManager
+from app.services.reporting.provenance_report import ProvenanceReportService
 
 
 VALID_ENTITY_TYPES = ("clustering", "dataset", "feature", "training_run", "model")
@@ -108,12 +109,79 @@ def _raw_file_node_id(filename: str) -> str:
     return f"raw_file:{digest}"
 
 
+_NON_FIXED_CLUSTER_ALGOS = frozenset(
+    {"dbscan", "hdbscan", "optics", "meanshift", "affinity_propagation"}
+)
+
+
 def _format_shape(rows: Optional[int], cols: Optional[int]) -> Optional[str]:
     if rows is None:
         return None
     if cols is not None and cols > 0:
         return f"{int(rows)} × {int(cols)}"
     return f"{int(rows)}"
+
+
+def _resolve_clustering_counts(
+    c_row: Dict[str, Any],
+    params: Dict[str, Any],
+    metrics: Dict[str, Any],
+) -> Tuple[Optional[int], Optional[int], int]:
+    """Resolves `(n_clusters, n_samples, noise_count)` from metrics/params or result NPZ labels."""
+
+    def _to_nonneg_int(val: Any) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            iv = int(val)
+            return iv if iv >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    n_clusters: Optional[int] = None
+    for cand in (
+        metrics.get("n_clusters"),
+        metrics.get("num_clusters"),
+        params.get("n_clusters"),
+        params.get("n_components"),
+    ):
+        parsed = _to_nonneg_int(cand)
+        if parsed is not None:
+            n_clusters = parsed
+            break
+
+    n_samples: Optional[int] = None
+    for cand in (
+        metrics.get("n_samples"),
+        metrics.get("num_samples"),
+    ):
+        parsed = _to_nonneg_int(cand)
+        if parsed is not None:
+            n_samples = parsed
+            break
+
+    noise_count = _to_nonneg_int(metrics.get("noise_count")) or 0
+    algo = str(c_row.get("algorithm") or "").strip().lower()
+    run_kind = str(c_row.get("run_kind") or "standard").strip().lower()
+
+    if (
+        n_clusters is None
+        or algo in _NON_FIXED_CLUSTER_ALGOS
+        or run_kind != "standard"
+    ):
+        rpath = resolve_storage_path(c_row.get("result_path"))
+        if rpath and rpath.exists():
+            try:
+                with np.load(str(rpath), allow_pickle=False) as npz:
+                    if "cluster_labels" in npz.files:
+                        labels = np.asarray(npz["cluster_labels"], dtype=np.int64).reshape(-1)
+                        n_samples = int(len(labels))
+                        n_clusters = len([int(u) for u in np.unique(labels) if int(u) >= 0])
+                        noise_count = int(np.sum(labels == -1))
+            except Exception:
+                pass
+
+    return n_clusters, n_samples, noise_count
 
 
 def _resolve_dataset_npz_path(record: Dict[str, Any]) -> Optional[Path]:
@@ -232,20 +300,57 @@ class LineageService:
                 cleaned[str(k)] = v
             return cleaned
 
+        def _strip_batch_dim(shp: Any) -> Any:
+            if isinstance(shp, (list, tuple)):
+                if not shp:
+                    return shp
+                if all(isinstance(x, (list, tuple)) for x in shp):
+                    return [_strip_batch_dim(sub) for sub in shp]
+                items = list(shp)
+                if len(items) >= 2 and items[0] in (None, -1, "None", "none", "?"):
+                    return items[1:]
+                return items
+            return shp
+
+        def _format_single_shape(sub: Any) -> str:
+            cleaned = _strip_batch_dim(sub)
+            if not isinstance(cleaned, (list, tuple)):
+                return str(cleaned)
+            dims = ["None" if d in (None, -1, "None") else str(d) for d in cleaned]
+            if len(dims) == 1:
+                return f"({dims[0]},)"
+            return "(" + ", ".join(dims) + ")"
+
         def _format_shape_val(shp: Any) -> Optional[str]:
             if shp is None:
                 return None
             if isinstance(shp, str):
-                return shp.strip() or None
+                s = shp.strip()
+                if not s:
+                    return None
+
+                def _clean_match(m: re.Match) -> str:
+                    inner = m.group(1)
+                    parts = [p.strip() for p in inner.split(",") if p.strip() != ""]
+                    if len(parts) >= 2 and parts[0] in ("None", "none", "-1", "?"):
+                        parts = parts[1:]
+                    if not parts:
+                        return "()"
+                    if len(parts) == 1:
+                        return f"({parts[0]},)"
+                    return "(" + ", ".join(parts) + ")"
+
+                if s.startswith("[") and s.endswith("]") and ("[" in s[1:-1] or "(" in s[1:-1]):
+                    inner_matches = list(re.finditer(r"[\(\[]([^\(\)\[\]]+)[\)\]]", s[1:-1]))
+                    if inner_matches:
+                        return ", ".join(_clean_match(m) for m in inner_matches)
+                return re.sub(r"[\(\[]([^\(\)\[\]]+)[\)\]]", _clean_match, s)
             if isinstance(shp, (list, tuple)):
                 if not shp:
                     return None
                 if all(isinstance(x, (list, tuple)) for x in shp):
-                    return ", ".join(
-                        "(" + ", ".join("None" if d in (None, -1) else str(d) for d in sub) + ")"
-                        for sub in shp
-                    )
-                return "(" + ", ".join("None" if d in (None, -1) else str(d) for d in shp) + ")"
+                    return ", ".join(_format_single_shape(sub) for sub in shp)
+                return _format_single_shape(shp)
             return str(shp)
 
         # First pass: collect output shapes & names by node_id
@@ -338,12 +443,15 @@ class LineageService:
         non_trainable_params = int(model_row.get("non_trainable_params") or summary.get("non_trainable_params") or 0)
         total_params = int(summary.get("total_params") or (trainable_params + non_trainable_params))
 
-        input_shapes = summary.get("input_shapes")
-        if input_shapes is None and summary.get("input_shape") is not None:
-            input_shapes = [summary.get("input_shape")]
-        output_shapes = summary.get("output_shapes")
-        if output_shapes is None and summary.get("output_shape") is not None:
-            output_shapes = [summary.get("output_shape")]
+        raw_input_shapes = summary.get("input_shapes")
+        if raw_input_shapes is None and summary.get("input_shape") is not None:
+            raw_input_shapes = [summary.get("input_shape")]
+        raw_output_shapes = summary.get("output_shapes")
+        if raw_output_shapes is None and summary.get("output_shape") is not None:
+            raw_output_shapes = [summary.get("output_shape")]
+
+        input_shapes = [_strip_batch_dim(s) for s in raw_input_shapes] if isinstance(raw_input_shapes, (list, tuple)) else []
+        output_shapes = [_strip_batch_dim(s) for s in raw_output_shapes] if isinstance(raw_output_shapes, (list, tuple)) else []
 
         return {
             "layer_count": len(architecture_layers),
@@ -734,13 +842,18 @@ class LineageService:
                 node_kind = "clustering"
                 stage = 6
 
-            n_clusters = metrics.get("n_clusters") or params.get("n_clusters")
+            n_clusters, n_samples, noise_count = _resolve_clustering_counts(c, params, metrics)
             sil = metrics.get("silhouette_score")
-            red_method = params.get("reduction_method") or "pca"
             custom_name = params.get("name")
-            label = str(custom_name).strip() if custom_name else f"{algo.upper()} ({n_clusters} cl)" if n_clusters else algo.upper()
+            label = (
+                str(custom_name).strip()
+                if custom_name
+                else (f"{algo.upper()} ({n_clusters} cl)" if n_clusters is not None else algo.upper())
+            )
 
-            sub_parts = [algo.upper(), str(red_method).upper()]
+            sub_parts = [algo.upper()]
+            if n_clusters is not None:
+                sub_parts.append(f"{n_clusters} cl")
             if isinstance(sil, (int, float)):
                 sub_parts.append(f"sil={sil:.3f}")
 
@@ -749,6 +862,35 @@ class LineageService:
                 badges.append(run_kind)
             if h_depth > 0:
                 badges.append(f"depth {h_depth}")
+
+            node_params = {
+                **params,
+                "algorithm": algo,
+                "source_type": c.get("source_type"),
+                "source_id": c.get("source_id"),
+                "run_kind": run_kind,
+                "hierarchy_depth": h_depth,
+                "parent_clusters": parent_clusters,
+            }
+            if n_clusters is not None:
+                node_params["n_clusters"] = n_clusters
+
+            node_metrics = dict(metrics)
+            if n_clusters is not None and node_metrics.get("n_clusters") is None:
+                node_metrics["n_clusters"] = n_clusters
+            if n_samples is not None and node_metrics.get("n_samples") is None:
+                node_metrics["n_samples"] = n_samples
+            if noise_count > 0 and node_metrics.get("noise_count") is None:
+                node_metrics["noise_count"] = noise_count
+
+            if n_samples is not None and n_clusters is not None:
+                shape_str = f"{n_samples} × {n_clusters} cl"
+            elif n_samples is not None:
+                shape_str = f"{n_samples} samples"
+            elif n_clusters is not None:
+                shape_str = f"{n_clusters} cl"
+            else:
+                shape_str = None
 
             c_node = {
                 "id": f"clustering:{cid}",
@@ -759,18 +901,10 @@ class LineageService:
                 "subtitle": " · ".join(sub_parts),
                 "stage": stage,
                 "created_at": c.get("created_at"),
-                "params": {
-                    **params,
-                    "algorithm": algo,
-                    "source_type": c.get("source_type"),
-                    "source_id": c.get("source_id"),
-                    "run_kind": run_kind,
-                    "hierarchy_depth": h_depth,
-                    "parent_clusters": parent_clusters,
-                },
-                "metrics": metrics,
+                "params": node_params,
+                "metrics": node_metrics,
                 "badges": badges,
-                "shape": f"{metrics.get('n_samples', '?')} × {n_clusters or '?'} cl" if metrics.get("n_samples") else None,
+                "shape": shape_str,
             }
             _add_node(c_node)
 
@@ -878,71 +1012,331 @@ class LineageService:
         return project_id, active_ds_id
 
     @staticmethod
-    def _build_step_summary_text(node: Dict[str, Any]) -> str:
+    def _format_md_cell(val: Any, max_len: int = 240) -> str:
+        if val is None:
+            return "—"
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, int):
+            return f"{val:,}"
+        if isinstance(val, float):
+            if not np.isfinite(val):
+                return str(val)
+            if val == 0.0:
+                return "0"
+            if abs(val) < 1e-4 or abs(val) >= 1e6:
+                return f"{val:.4e}"
+            return f"{val:.6g}"
+        if isinstance(val, (list, tuple)):
+            if not val:
+                return "—"
+            if all(not isinstance(x, (dict, list, tuple)) for x in val):
+                s = ", ".join(LineageService._format_md_cell(x, max_len=60) for x in val[:20])
+                if len(val) > 20:
+                    s += f", … (+{len(val) - 20})"
+            else:
+                s = json.dumps(sanitize_for_json(val), ensure_ascii=False)
+        elif isinstance(val, dict):
+            if not val:
+                return "—"
+            parts = [
+                f"{k}={LineageService._format_md_cell(v, max_len=80)}"
+                for k, v in list(val.items())[:12]
+                if v not in (None, "", [], {})
+            ]
+            if len(val) > 12:
+                parts.append(f"… (+{len(val) - 12})")
+            s = "; ".join(parts) if parts else "—"
+        else:
+            s = str(val)
+        s = s.replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+        if len(s) > max_len:
+            s = s[: max_len - 1].rstrip() + "…"
+        return s or "—"
+
+    @staticmethod
+    def _build_step_summary_text(node: Dict[str, Any], lang: str = "en") -> str:
+        is_tr = _normalize_lang(lang) == "tr"
         nk = node.get("node_kind", "")
         params = node.get("params") or {}
         metrics = node.get("metrics") or {}
         shape = node.get("shape")
+        label = node.get("label") or node.get("entity_id") or ""
 
         if nk == "raw_file":
-            return f"Source data file `{params.get('original_filename') or node.get('label')}`."
+            fname = params.get("original_filename") or label
+            return (
+                f"Ham kaynak sinyal dosyası `{fname}` deney köken zincirinin başlangıç noktası olarak kaydedildi."
+                if is_tr
+                else f"Source signal archive `{fname}` was ingested as the origin of the provenance chain."
+            )
         if nk == "raw_dataset":
-            return f"Registered dataset '{node.get('label')}' ({shape or 'unknown shape'})."
+            sh = shape or ("bilinmeyen boyut" if is_tr else "unspecified shape")
+            return (
+                f"'{label}' ham veri seti ({sh}) yapılandırılmış sinyal matrisi olarak sisteme kaydedildi."
+                if is_tr
+                else f"Raw dataset '{label}' ({sh}) was registered as a structured one-dimensional signal matrix."
+            )
         if nk == "signal_processing":
             steps = params.get("pipeline_steps") or []
             op_names = [str(s.get("op") or s.get("type") or s.get("name") or "op") for s in steps if isinstance(s, dict)]
-            ops_str = ", ".join(op_names) if op_names else "none"
-            return f"Applied {len(steps)} signal processing step(s) [{ops_str}] producing {shape or 'processed signals'}."
+            ops_str = ", ".join(op_names) if op_names else ("yok" if is_tr else "none")
+            sh = shape or ("işlenmiş sinyaller" if is_tr else "processed signals")
+            return (
+                f"Sinyal ön işleme hattında {len(steps)} ardışık dönüşüm ([{ops_str}]) uygulanarak {sh} boyutunda veri seti üretildi."
+                if is_tr
+                else f"A {len(steps)}-stage signal preprocessing pipeline ([{ops_str}]) was applied, yielding {sh}."
+            )
         if nk == "split":
             sinfo = params.get("split_info") or {}
+            role = sinfo.get("split_role", "split")
             return (
-                f"Created '{sinfo.get('split_role', 'split')}' split ({shape or ''}) "
-                f"with seed={sinfo.get('seed')}, shuffle={sinfo.get('shuffle')}, stratify={sinfo.get('stratify_applied')}."
+                f"'{role}' alt kümesi ({shape or '—'}) oluşturuldu (tohum={sinfo.get('seed')}, karıştırma={sinfo.get('shuffle')}, tabakalama={sinfo.get('stratify_applied')})."
+                if is_tr
+                else f"Partitioned dataset into the '{role}' subset ({shape or '—'}) with seed={sinfo.get('seed')}, shuffle={sinfo.get('shuffle')}, and stratify={sinfo.get('stratify_applied')}."
             )
         if nk == "balance":
             binfo = params.get("balance_info") or {}
             return (
-                f"Balanced dataset using '{binfo.get('strategy', 'unknown')}' on columns "
-                f"{binfo.get('balance_columns') or []} (seed={binfo.get('seed')}, "
-                f"n_before={binfo.get('n_before')}, n_after={binfo.get('n_after')}, "
-                f"n_synthetic={binfo.get('n_synthetic', 0)})."
+                f"Sınıf dengesizliği '{binfo.get('strategy', 'unknown')}' stratejisi ile {binfo.get('balance_columns') or []} kolonları üzerinden giderildi "
+                f"(tohum={binfo.get('seed')}, n_önce={binfo.get('n_before')}, n_sonra={binfo.get('n_after')}, sentetik={binfo.get('n_synthetic', 0)})."
+                if is_tr
+                else f"Class distribution was balanced via '{binfo.get('strategy', 'unknown')}' on columns {binfo.get('balance_columns') or []} "
+                f"(seed={binfo.get('seed')}, n_before={binfo.get('n_before')}, n_after={binfo.get('n_after')}, n_synthetic={binfo.get('n_synthetic', 0)})."
             )
         if nk == "shuffle":
             shf_info = params.get("shuffle_info") or {}
             return (
-                f"Shuffled dataset {shf_info.get('n_shuffles', 1)}x using mode='{shf_info.get('mode', 'full')}' "
-                f"(seed={shf_info.get('seed')}, moved_count={shf_info.get('moved_count')}, "
-                f"displacement_mean={shf_info.get('displacement_mean')})."
+                f"Örnek sırası '{shf_info.get('mode', 'full')}' modunda {shf_info.get('n_shuffles', 1)} kez karıştırıldı "
+                f"(tohum={shf_info.get('seed')}, taşınan={shf_info.get('moved_count')}, ortalama yer değiştirme={shf_info.get('displacement_mean')})."
+                if is_tr
+                else f"Sample ordering was permuted {shf_info.get('n_shuffles', 1)} time(s) under mode='{shf_info.get('mode', 'full')}' "
+                f"(seed={shf_info.get('seed')}, moved_count={shf_info.get('moved_count')}, displacement_mean={shf_info.get('displacement_mean')})."
             )
         if nk == "model":
             return (
-                f"Built {params.get('task_type') or 'neural'} model '{node.get('label')}' "
-                f"with {params.get('layer_count', 0)} layer(s) ({shape or '0 params'})."
+                f"'{label}' {params.get('task_type') or 'sinir ağı'} mimarisi {params.get('layer_count', 0)} katman ile tanımlandı ({shape or '0 params'})."
+                if is_tr
+                else f"Constructed {params.get('task_type') or 'neural'} architecture '{label}' comprising {params.get('layer_count', 0)} layer(s) ({shape or '0 params'})."
             )
         if nk == "training_run":
+            status = (node.get("badges") or [""])[0]
             return (
-                f"Trained model for {params.get('epochs', '?')} epoch(s) "
-                f"(batch_size={params.get('batch_size', '?')}, optimizer={params.get('optimizer', '?')}, "
-                f"lr={params.get('learning_rate', '?')}, status={node.get('badges', [''])[0]})."
+                f"Model {params.get('epochs', '?')} epok boyunca optimize edildi "
+                f"(yığın boyutu={params.get('batch_size', '?')}, optimizasyon={params.get('optimizer', '?')}, öğrenme oranı={params.get('learning_rate', '?')}, durum={status})."
+                if is_tr
+                else f"Model parameters were optimized for {params.get('epochs', '?')} epoch(s) "
+                f"(batch_size={params.get('batch_size', '?')}, optimizer={params.get('optimizer', '?')}, lr={params.get('learning_rate', '?')}, status={status})."
             )
         if nk == "feature_extraction":
             return (
-                f"Extracted latent features from layer '{params.get('layer_id', '?')}' "
-                f"({shape or 'unknown shape'})."
+                f"'{params.get('layer_id', '?')}' katmanından gizli öznitelik temsilleri çıkarıldı ({shape or 'bilinmeyen boyut'})."
+                if is_tr
+                else f"Latent feature representations were extracted from layer '{params.get('layer_id', '?')}' ({shape or 'unspecified shape'})."
             )
         if nk == "feature_dataset":
-            return f"Saved extracted features as dataset '{node.get('label')}' ({shape or ''})."
-        if nk in ("clustering", "subclustering", "merged_clustering"):
-            algo = params.get("algorithm", "clustering")
-            red = params.get("reduction_method", "pca")
-            sil = metrics.get("silhouette_score")
-            sil_txt = f", silhouette={sil:.4f}" if isinstance(sil, (int, float)) else ""
             return (
-                f"Ran {nk} using {str(algo).upper()} "
-                f"(n_clusters={metrics.get('n_clusters', params.get('n_clusters', '?'))}, "
-                f"projection={str(red).upper()}{sil_txt})."
+                f"Çıkarılan öznitelikler '{label}' veri seti olarak kalıcı hale getirildi ({shape or '—'})."
+                if is_tr
+                else f"Extracted representations were persisted as feature dataset '{label}' ({shape or '—'})."
             )
-        return str(node.get("subtitle") or node.get("label") or "")
+        if nk in ("clustering", "subclustering", "merged_clustering"):
+            algo = str(params.get("algorithm", "clustering")).upper()
+            n_cl = metrics.get("n_clusters")
+            if n_cl is None:
+                n_cl = metrics.get("num_clusters")
+            if n_cl is None:
+                n_cl = params.get("n_clusters")
+            if n_cl is None:
+                n_cl = params.get("n_components")
+            sil = metrics.get("silhouette_score")
+            if is_tr:
+                kind_tr = {"clustering": "kümeleme", "subclustering": "alt kümeleme", "merged_clustering": "birleştirilmiş kümeleme"}.get(nk, nk)
+                detail_parts: List[str] = []
+                if n_cl is not None:
+                    detail_parts.append(f"küme sayısı={n_cl}")
+                if isinstance(sil, (int, float)):
+                    detail_parts.append(f"Silhouette={sil:.4f}")
+                detail_txt = f" ({', '.join(detail_parts)})" if detail_parts else ""
+                return f"{algo} algoritması ile doğrudan öznitelik/sinyal uzayında {kind_tr} gerçekleştirildi{detail_txt}."
+            detail_parts = []
+            if n_cl is not None:
+                detail_parts.append(f"n_clusters={n_cl}")
+            if isinstance(sil, (int, float)):
+                detail_parts.append(f"Silhouette={sil:.4f}")
+            detail_txt = f" ({', '.join(detail_parts)})" if detail_parts else ""
+            return f"Performed {nk} via {algo} directly on the feature/signal space{detail_txt}."
+        return str(node.get("subtitle") or label or "")
+
+    @staticmethod
+    def _build_methods_narrative(
+        target_node: Dict[str, Any],
+        steps: List[Dict[str, Any]],
+        ancestor_datasets: List[Dict[str, Any]],
+        lang: str = "en",
+    ) -> str:
+        """Synthesize a publication-ready Materials & Methods prose paragraph (EN or TR)."""
+        is_tr = _normalize_lang(lang) == "tr"
+        sentences: List[str] = []
+
+        # 1. Root dataset provenance
+        root_ds = ancestor_datasets[0] if ancestor_datasets else None
+        if root_ds:
+            rc = int(root_ds.get("row_count") or 0)
+            cc = int(root_ds.get("col_count") or 0)
+            src = root_ds.get("original_filename") or root_ds.get("name") or root_ds.get("dataset_id")
+            if is_tr:
+                sentences.append(
+                    f"Bu çalışmada bir boyutlu sinyal verileri `{src}` kaynağından elde edilmiş olup başlangıç veri seti "
+                    f"N = {rc:,} örnek ve L = {cc:,} sinyal noktasından oluşmaktadır."
+                )
+            else:
+                sentences.append(
+                    f"One-dimensional signal data were acquired from `{src}`, establishing an initial corpus of "
+                    f"N = {rc:,} samples across L = {cc:,} signal points."
+                )
+
+        # 2. Preprocessing, Split, Balance, Shuffle
+        preproc_ops: List[str] = []
+        split_desc: Optional[str] = None
+        balance_desc: Optional[str] = None
+        shuffle_desc: Optional[str] = None
+        model_desc: Optional[str] = None
+        train_desc: Optional[str] = None
+        feat_desc: Optional[str] = None
+        clust_desc: Optional[str] = None
+
+        for st in steps:
+            nk = st.get("node_kind", "")
+            params = st.get("parameters") or {}
+            metrics = st.get("metrics") or {}
+            if nk == "signal_processing":
+                for pstep in params.get("pipeline_steps") or []:
+                    if isinstance(pstep, dict):
+                        op_n = str(pstep.get("op") or pstep.get("name") or pstep.get("type") or "op")
+                        preproc_ops.append(op_n)
+            elif nk == "split":
+                sinfo = params.get("split_info") or {}
+                role = sinfo.get("split_role") or "subset"
+                seed = sinfo.get("seed")
+                strat = sinfo.get("stratify_applied")
+                if is_tr:
+                    split_desc = (
+                        f"Veri seti '{role}' alt kümesine ({st.get('shape') or '—'}) "
+                        f"tohum={seed} ve tabakalama={strat} ayarlarıyla bölünmüştür."
+                    )
+                else:
+                    split_desc = (
+                        f"The dataset was partitioned to obtain the '{role}' subset ({st.get('shape') or '—'}) "
+                        f"using random seed={seed} (stratified={strat})."
+                    )
+            elif nk == "balance":
+                binfo = params.get("balance_info") or {}
+                if is_tr:
+                    balance_desc = (
+                        f"Sınıf dağılımı '{binfo.get('strategy', 'unknown')}' yöntemiyle dengelenerek "
+                        f"örnek sayısı {binfo.get('n_before')} seviyesinden {binfo.get('n_after')} seviyesine getirilmiştir."
+                    )
+                else:
+                    balance_desc = (
+                        f"Class imbalance was mitigated using '{binfo.get('strategy', 'unknown')}', adjusting sample count "
+                        f"from {binfo.get('n_before')} to {binfo.get('n_after')} (synthetic={binfo.get('n_synthetic', 0)})."
+                    )
+            elif nk == "shuffle":
+                shf = params.get("shuffle_info") or {}
+                if is_tr:
+                    shuffle_desc = f"Örnek sıralaması '{shf.get('mode', 'full')}' modunda (tohum={shf.get('seed')}) karıştırılmıştır."
+                else:
+                    shuffle_desc = f"Sample order was randomized under '{shf.get('mode', 'full')}' mode (seed={shf.get('seed')})."
+            elif nk == "model":
+                mname = st.get("title") or st.get("entity_id")
+                lcnt = params.get("layer_count") or len(params.get("architecture_layers") or [])
+                ttype = params.get("task_type") or "neural"
+                mshape = st.get("shape") or ""
+                if is_tr:
+                    model_desc = (
+                        f"Temsil öğrenimi için {lcnt} katmanlı `{mname}` ({ttype}; {mshape}) sinir ağı mimarisi oluşturulmuştur."
+                    )
+                else:
+                    model_desc = (
+                        f"A {lcnt}-layer {ttype} neural network architecture (`{mname}`; {mshape}) was constructed."
+                    )
+            elif nk == "training_run":
+                opt = params.get("optimizer") or "adam"
+                lr = params.get("learning_rate")
+                bs = params.get("batch_size")
+                ep = params.get("epochs")
+                if is_tr:
+                    train_desc = (
+                        f"Model, {opt} optimizasyon algoritması (öğrenme oranı={lr}, yığın boyutu={bs}) ile "
+                        f"{ep} epok boyunca eğitilmiştir."
+                    )
+                else:
+                    train_desc = (
+                        f"Training was conducted for {ep} epoch(s) using the {opt} optimizer "
+                        f"(learning rate={lr}, batch size={bs})."
+                    )
+            elif nk == "feature_extraction":
+                ly = params.get("layer_id") or "latent"
+                fshape = st.get("shape") or "—"
+                if is_tr:
+                    feat_desc = f"Eğitilen modelin `{ly}` katmanından {fshape} boyutunda gizli öznitelik vektörleri çıkarılmıştır."
+                else:
+                    feat_desc = f"Latent feature embeddings ({fshape}) were extracted from intermediate layer `{ly}`."
+            elif nk in ("clustering", "subclustering", "merged_clustering"):
+                algo = str(params.get("algorithm") or "clustering").upper()
+                n_cl = metrics.get("n_clusters")
+                if n_cl is None:
+                    n_cl = metrics.get("num_clusters")
+                if n_cl is None:
+                    n_cl = params.get("n_clusters")
+                if n_cl is None:
+                    n_cl = params.get("n_components")
+                sil = metrics.get("silhouette_score")
+                sil_part = (
+                    (f" ve ortalama Silhouette katsayısı {sil:.4f} olarak hesaplanmıştır" if is_tr else f", achieving a mean Silhouette coefficient of {sil:.4f}")
+                    if isinstance(sil, (int, float))
+                    else ""
+                )
+                if is_tr:
+                    if n_cl is not None:
+                        clust_desc = (
+                            f"Son aşamada doğrudan öznitelik/sinyal uzayında {algo} kümeleme uygulanarak "
+                            f"{n_cl} küme belirlenmiştir{sil_part}."
+                        )
+                    else:
+                        clust_desc = (
+                            f"Son aşamada doğrudan öznitelik/sinyal uzayında {algo} kümeleme uygulanmıştır{sil_part}."
+                        )
+                else:
+                    k_part = f" (k = {n_cl})" if n_cl is not None else ""
+                    clust_desc = (
+                        f"Finally, unsupervised partitioning was executed with {algo}{k_part} "
+                        f"directly on the feature/signal space{sil_part}."
+                    )
+
+        if preproc_ops:
+            ops_joined = ", ".join(preproc_ops)
+            if is_tr:
+                sentences.append(
+                    f"Ham sinyaller sırasıyla şu ön işleme adımlarından geçirilmiştir: {ops_joined}."
+                )
+            else:
+                sentences.append(
+                    f"Raw waveforms underwent sequential preprocessing consisting of {ops_joined}."
+                )
+        for item in (split_desc, balance_desc, shuffle_desc, model_desc, train_desc, feat_desc, clust_desc):
+            if item:
+                sentences.append(item)
+
+        if not sentences:
+            lbl = target_node.get("label") or target_node.get("entity_id") or "artifact"
+            return (
+                f"Bu rapor, `{lbl}` varlığına ait doğrulanabilir hesaplamalı köken ve deneysel parametreleri belgelemektedir."
+                if is_tr
+                else f"This report documents the reproducible computational provenance and experimental configuration of `{lbl}`."
+            )
+        return " ".join(sentences)
 
     @staticmethod
     def _build_methods_markdown(
@@ -951,21 +1345,30 @@ class LineageService:
         ancestor_datasets: List[Dict[str, Any]],
         project_id: str,
         lang: str = "en",
+        methods_narrative: Optional[str] = None,
     ) -> str:
         is_tr = _normalize_lang(lang) == "tr"
-        title_prefix = "Yöntemler ve Köken Raporu" if is_tr else "Methods & Provenance Report"
+        title_prefix = "Hesaplamalı Yöntemler ve Köken Raporu" if is_tr else "Computational Methods & Provenance Report"
         lbl_proj = "Proje ID" if is_tr else "Project ID"
         lbl_target = "Hedef Varlık" if is_tr else "Target Entity"
         lbl_stage = "Aşama" if is_tr else "Stage"
         lbl_gen = "Oluşturulma (UTC)" if is_tr else "Generated (UTC)"
-        lbl_ds_sec = "## Sinyal Veri Seti Kökeni" if is_tr else "## Signal Dataset Lineage"
-        lbl_steps_sec = "## Kronolojik Süreç Adımları" if is_tr else "## Chronological Pipeline Steps"
+        lbl_abs_sec = "## Özet ve Yöntem Anlatımı" if is_tr else "## Abstract & Methods Narrative"
+        lbl_ds_sec = "## 1. Sinyal Veri Seti Kökeni" if is_tr else "## 1. Signal Dataset Lineage"
+        lbl_steps_sec = "## 2. Kronolojik Deney Protokolü" if is_tr else "## 2. Chronological Experimental Protocol"
+        lbl_repro_sec = "## 3. Tekrarlanabilirlik Beyanı" if is_tr else "## 3. Reproducibility Statement"
         lbl_step = "Adım" if is_tr else "Step"
         lbl_shape = "Boyut (Shape)" if is_tr else "Shape"
         lbl_created = "Oluşturulma" if is_tr else "Created"
-        lbl_arch = "Model Mimarisi (Katman Detayları)" if is_tr else "Model Architecture (Layer Details)"
-        lbl_params = "Parametreler" if is_tr else "Parameters"
-        lbl_metrics = "Metrikler" if is_tr else "Metrics"
+        lbl_tbl = "Tablo" if is_tr else "Table"
+
+        narrative = methods_narrative or LineageService._build_methods_narrative(
+            target_node=target_node,
+            steps=steps,
+            ancestor_datasets=ancestor_datasets,
+            lang=lang,
+        )
+        tbl_num = 0
 
         lines: List[str] = [
             f"# {title_prefix}: {target_node.get('label')}",
@@ -975,41 +1378,99 @@ class LineageService:
             f"- **{lbl_stage}**: {_stage_label(target_node.get('node_kind', ''), lang)}",
             f"- **{lbl_gen}**: `{datetime.now(timezone.utc).isoformat()}`",
             "",
+            lbl_abs_sec,
+            "",
+            narrative,
+            "",
         ]
+
         if ancestor_datasets:
+            tbl_num += 1
             lines.append(lbl_ds_sec)
             lines.append("")
+            cap = (
+                f"**{lbl_tbl} {tbl_num}.** Sinyal veri seti türetme zinciri ve boyut özeti."
+                if is_tr
+                else f"**{lbl_tbl} {tbl_num}.** Signal dataset derivation lineage and dimensional summary."
+            )
+            lines.append(cap)
+            lines.append("")
+            if is_tr:
+                lines.append("| # | Veri Seti | Aşama | Boyut | Rol | Kaynak / ID |")
+            else:
+                lines.append("| # | Dataset | Stage | Shape | Role | Source / ID |")
+            lines.append("|---:|---|---|---:|---|---|")
             for idx, ds in enumerate(ancestor_datasets, 1):
                 tags = []
                 if ds.get("is_root_raw"):
                     tags.append("Kök Ham" if is_tr else "Root Raw")
                 if ds.get("is_active_source"):
                     tags.append("Aktif Kaynak" if is_tr else "Active Source")
-                tag_str = f" _({', '.join(tags)})_" if tags else ""
-                shape_lbl = "boyut" if is_tr else "shape"
+                role_str = ", ".join(tags) if tags else "—"
+                shape_str = f"{int(ds.get('row_count') or 0):,} × {int(ds.get('col_count') or 0):,}"
+                src_str = ds.get("original_filename") or ds.get("dataset_id") or "—"
                 lines.append(
-                    f"{idx}. **{ds['name']}** (`{ds['dataset_id']}`){tag_str} — "
-                    f"{_stage_label(ds.get('kind', 'raw_dataset'), lang)}, {shape_lbl} `{ds.get('row_count', 0)} × {ds.get('col_count', 0)}`"
+                    f"| {idx} | {LineageService._format_md_cell(ds.get('name'))} | "
+                    f"{_stage_label(ds.get('kind', 'raw_dataset'), lang)} | `{shape_str}` | "
+                    f"{role_str} | `{LineageService._format_md_cell(src_str, 80)}` |"
                 )
             lines.append("")
 
         lines.append(lbl_steps_sec)
         lines.append("")
         for st in steps:
+            st_num = st["step_number"]
             stage_lbl = _stage_label(st.get("node_kind", ""), lang)
-            lines.append(f"### {lbl_step} {st['step_number']}: {stage_lbl} — {st['title']}")
+            lines.append(f"### 2.{st_num} {lbl_step} {st_num}: {stage_lbl} — {st['title']}")
             lines.append("")
             lines.append(st["summary_text"])
+            meta_parts: List[str] = []
             if st.get("shape"):
-                lines.append(f"- **{lbl_shape}**: `{st['shape']}`")
+                meta_parts.append(f"**{lbl_shape}**: `{st['shape']}`")
             if st.get("created_at"):
-                lines.append(f"- **{lbl_created}**: `{st['created_at']}`")
+                meta_parts.append(f"**{lbl_created}**: `{st['created_at']}`")
+            if meta_parts:
+                lines.append("")
+                lines.append(" · ".join(meta_parts))
+            lines.append("")
+
             params = dict(st.get("parameters") or {})
-            arch_layers = params.pop("architecture_layers", None) if st.get("node_kind") == "model" else None
-            params.pop("connections", None) if st.get("node_kind") == "model" else None
+            nk = st.get("node_kind")
+            arch_layers = params.pop("architecture_layers", None) if nk == "model" else None
+            if nk == "model":
+                params.pop("connections", None)
+            pipeline_steps = params.pop("pipeline_steps", None) if nk == "signal_processing" else None
+
+            if isinstance(pipeline_steps, list) and pipeline_steps:
+                tbl_num += 1
+                cap = (
+                    f"**{lbl_tbl} {tbl_num}.** Sinyal ön işleme dönüşüm adımları ({st['title']})."
+                    if is_tr
+                    else f"**{lbl_tbl} {tbl_num}.** Signal preprocessing operations ({st['title']})."
+                )
+                lines.append(cap)
+                lines.append("")
+                lines.append("| # | İşlem | Parametreler |" if is_tr else "| # | Operation | Parameters |")
+                lines.append("|---:|---|---|")
+                for p_idx, pstep in enumerate(pipeline_steps, 1):
+                    if isinstance(pstep, dict):
+                        op_n = str(pstep.get("op") or pstep.get("type") or pstep.get("name") or f"op_{p_idx}")
+                        op_p = pstep.get("params") if isinstance(pstep.get("params"), dict) else {
+                            k: v for k, v in pstep.items() if k not in ("op", "type", "name", "id", "enabled")
+                        }
+                        lines.append(f"| {p_idx} | `{op_n}` | {LineageService._format_md_cell(op_p)} |")
+                    else:
+                        lines.append(f"| {p_idx} | `{pstep}` | — |")
+                lines.append("")
 
             if isinstance(arch_layers, list) and arch_layers:
-                lines.append(f"- **{lbl_arch}**:")
+                tbl_num += 1
+                cap = (
+                    f"**{lbl_tbl} {tbl_num}.** Katman bazlı sinir ağı mimarisi ({st['title']})."
+                    if is_tr
+                    else f"**{lbl_tbl} {tbl_num}.** Layer-by-layer neural network architecture ({st['title']})."
+                )
+                lines.append(cap)
                 lines.append("")
                 if is_tr:
                     lines.append("| # | Katman | Tip | Giriş Şekli | Çıkış Şekli | Aktivasyon | Parametre | Eğitilebilir | Yapılandırma |")
@@ -1023,22 +1484,57 @@ class LineageService:
                     lines.append(
                         f"| {layer.get('index', '')} | `{layer.get('name', '')}` | `{layer.get('layer_type', '')}` | "
                         f"`{layer.get('input_shape') or '—'}` | `{layer.get('output_shape') or '—'}` | "
-                        f"`{layer.get('activation') or '—'}` | {int(layer.get('params') or 0):,} | {tr_val} | {cfg_str} |"
+                        f"`{layer.get('activation') or '—'}` | {int(layer.get('params') or 0):,} | {tr_val} | {LineageService._format_md_cell(cfg_str, 140)} |"
                     )
                 lines.append("")
 
-            if params:
-                lines.append(f"- **{lbl_params}**:")
-                lines.append("```json")
-                lines.append(json.dumps(sanitize_for_json(params), indent=2))
-                lines.append("```")
-            metrics = st.get("metrics") or {}
+            clean_params = {k: v for k, v in sanitize_for_json(params).items() if v not in (None, "", [], {})}
+            if clean_params:
+                tbl_num += 1
+                cap = (
+                    f"**{lbl_tbl} {tbl_num}.** Adım {st_num} yapılandırma parametreleri."
+                    if is_tr
+                    else f"**{lbl_tbl} {tbl_num}.** Configuration parameters for Step {st_num}."
+                )
+                lines.append(cap)
+                lines.append("")
+                lines.append("| Parametre | Değer |" if is_tr else "| Parameter | Value |")
+                lines.append("|---|---|")
+                for pk, pv in clean_params.items():
+                    lines.append(f"| `{pk}` | {LineageService._format_md_cell(pv)} |")
+                lines.append("")
+
+            metrics = {k: v for k, v in sanitize_for_json(st.get("metrics") or {}).items() if v not in (None, "", [], {})}
             if metrics:
-                lines.append(f"- **{lbl_metrics}**:")
-                lines.append("```json")
-                lines.append(json.dumps(sanitize_for_json(metrics), indent=2))
-                lines.append("```")
-            lines.append("")
+                tbl_num += 1
+                cap = (
+                    f"**{lbl_tbl} {tbl_num}.** Adım {st_num} nicel değerlendirme metrikleri."
+                    if is_tr
+                    else f"**{lbl_tbl} {tbl_num}.** Quantitative evaluation metrics for Step {st_num}."
+                )
+                lines.append(cap)
+                lines.append("")
+                lines.append("| Metrik | Değer |" if is_tr else "| Metric | Value |")
+                lines.append("|---|---:|")
+                for mk, mv in metrics.items():
+                    lines.append(f"| `{mk}` | {LineageService._format_md_cell(mv)} |")
+                lines.append("")
+
+        lines.append(lbl_repro_sec)
+        lines.append("")
+        if is_tr:
+            lines.append(
+                "Bu hesaplamalı yöntemler raporu, SignalML köken grafiğinden (DAG) deterministik olarak derlenmiştir. "
+                "Tüm veri seti sürümleri, ön işleme sıralamaları, rastgele tohum değerleri, katman hiperparametreleri ve "
+                "değerlendirme metrikleri bağımsız bilimsel doğrulama için eksiksiz biçimde kayıt altına alınmıştır."
+            )
+        else:
+            lines.append(
+                "This computational methods report was deterministically compiled from the SignalML provenance DAG. "
+                "All dataset revisions, preprocessing sequences, random seeds, architectural hyperparameters, and "
+                "quantitative evaluation metrics are preserved verbatim to support independent scientific verification."
+            )
+        lines.append("")
 
         return "\n".join(lines).strip() + "\n"
 
@@ -1110,19 +1606,20 @@ class LineageService:
             remaining = sorted([n["id"] for n in sub_nodes if n["id"] not in set(ordered_ids)], key=_sort_key)
             ordered_ids.extend(remaining)
 
+        norm_lang = _normalize_lang(lang)
         steps: List[Dict[str, Any]] = []
         for idx, nid in enumerate(ordered_ids, 1):
             nd = nodes_by_id[nid]
             nk = nd.get("node_kind", "")
             steps.append({
                 "step_number": idx,
-                "stage_label": _STAGE_LABELS.get(nk, nk.replace("_", " ").title()),
+                "stage_label": _stage_label(nk, norm_lang),
                 "node_kind": nk,
                 "entity_type": nd.get("entity_type"),
                 "entity_id": nd.get("entity_id"),
                 "title": nd.get("label"),
                 "created_at": nd.get("created_at"),
-                "summary_text": LineageService._build_step_summary_text(nd),
+                "summary_text": LineageService._build_step_summary_text(nd, lang=norm_lang),
                 "parameters": nd.get("params") or {},
                 "metrics": nd.get("metrics") or {},
                 "shape": nd.get("shape"),
@@ -1138,7 +1635,7 @@ class LineageService:
                 ancestor_datasets.append({
                     "dataset_id": item["dataset_id"],
                     "name": item["name"],
-                    "stage_label": _STAGE_LABELS.get(kind, kind.replace("_", " ").title()),
+                    "stage_label": _stage_label(kind, norm_lang),
                     "kind": kind,
                     "is_root_raw": (i == 0),
                     "is_active_source": (i == len(signal_chain) - 1),
@@ -1147,28 +1644,8 @@ class LineageService:
                     "original_filename": item.get("original_filename"),
                 })
 
-        norm_lang = _normalize_lang(lang)
         root_raw_dataset = ancestor_datasets[0] if ancestor_datasets else None
-        methods_markdown = LineageService._build_methods_markdown(
-            target_node=target_node,
-            steps=steps,
-            ancestor_datasets=ancestor_datasets,
-            project_id=project_id,
-            lang=norm_lang,
-        )
-        methods_json = {
-            "project_id": project_id,
-            "lang": norm_lang,
-            "entity_type": et,
-            "entity_id": entity_id,
-            "target_label": target_node.get("label"),
-            "target_node_kind": target_node.get("node_kind"),
-            "root_raw_dataset": root_raw_dataset,
-            "ancestor_datasets": ancestor_datasets,
-            "steps": steps,
-        }
-
-        return sanitize_for_json({
+        base_lineage = {
             "entity_type": et,
             "entity_id": entity_id,
             "project_id": project_id,
@@ -1181,6 +1658,39 @@ class LineageService:
             "steps": steps,
             "ancestor_datasets": ancestor_datasets,
             "root_raw_dataset": root_raw_dataset,
+        }
+        provenance_report = ProvenanceReportService.build_provenance_report(
+            base_lineage, lang=norm_lang
+        )
+        methods_narrative = provenance_report["narrative"]
+        methods_markdown = provenance_report["markdown"]
+        methods_json = {
+            "report_id": provenance_report["report_id"],
+            "linked_experiment_id": provenance_report["linked_experiment_id"],
+            "schema_version": provenance_report["schema_version"],
+            "project_id": project_id,
+            "lang": norm_lang,
+            "entity_type": et,
+            "entity_id": entity_id,
+            "target_label": target_node.get("label"),
+            "target_node_kind": target_node.get("node_kind"),
+            "methods_narrative": methods_narrative,
+            "root_raw_dataset": root_raw_dataset,
+            "ancestor_datasets": ancestor_datasets,
+            "steps": steps,
+            "sections": provenance_report["sections"],
+            "artifact_registry": provenance_report["artifact_registry"],
+        }
+
+        return sanitize_for_json({
+            **base_lineage,
+            "report_id": provenance_report["report_id"],
+            "experiment_id": provenance_report["linked_experiment_id"],
+            "provenance_report": {
+                k: v for k, v in provenance_report.items() if k != "markdown"
+            },
+            "artifact_registry": provenance_report["artifact_registry"],
+            "methods_narrative": methods_narrative,
             "methods_markdown": methods_markdown,
             "methods_json": methods_json,
         })

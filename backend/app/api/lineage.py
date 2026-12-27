@@ -15,6 +15,7 @@ from app.core.responses import SafeJSONResponse, sanitize_for_json
 from app.services.experiment_record_service import ExperimentRecordService
 from app.services.lineage_service import LineageService, _normalize_lang
 from app.services.pdf_report_service import render_experiment_record_pdf, render_methods_pdf
+from app.services.reporting.artifact_registry import ArtifactRegistryService
 
 
 router = APIRouter(
@@ -69,6 +70,18 @@ def get_entity_lineage(
         raise _to_http_exception(exc) from exc
 
 
+@router.get("/entity/{entity_type}/{entity_id}/artifacts", response_model=Dict[str, Any], response_class=SafeJSONResponse)
+def get_entity_artifact_registry(entity_type: str, entity_id: str):
+    """Returns the canonical, integrity-verified Artifact Registry for an entity's lineage subgraph."""
+    try:
+        lineage = LineageService.get_entity_lineage(entity_type, entity_id)
+        if lineage.get("artifact_registry") is not None:
+            return lineage["artifact_registry"]
+        return ArtifactRegistryService.build_registry(lineage)
+    except Exception as exc:
+        raise _to_http_exception(exc) from exc
+
+
 @router.get("/entity/{entity_type}/{entity_id}/report")
 def get_entity_lineage_report(
     entity_type: str,
@@ -76,7 +89,7 @@ def get_entity_lineage_report(
     format: str = Query(default="markdown"),
     lang: str = Query(default="en"),
 ):
-    """Downloads the academic Methods & Provenance report as Markdown, PDF, or JSON."""
+    """Downloads the 10-section Computational Methods & Provenance Report as Markdown, PDF, or JSON."""
     fmt = str(format or "markdown").strip().lower()
     norm_lang = _normalize_lang(lang)
     if fmt not in ("markdown", "md", "json", "pdf"):
@@ -127,13 +140,17 @@ def get_entity_experiment_record(
     entity_type: str,
     entity_id: str,
     lang: str = Query(default="en"),
+    include_model_artifact: bool = Query(default=True),
+    include_dim_reduction: bool = Query(default=True),
 ):
-    """Returns the detailed 11-section academic ML Experiment Record (JSON + Markdown)."""
+    """Returns the detailed 14-section task-aware ML Experiment Record (JSON + Markdown)."""
     try:
         return ExperimentRecordService.build_experiment_record(
             entity_type=entity_type,
             entity_id=entity_id,
             lang=_normalize_lang(lang),
+            include_model_artifact=include_model_artifact,
+            include_dim_reduction=include_dim_reduction,
         )
     except Exception as exc:
         raise _to_http_exception(exc) from exc
@@ -145,8 +162,10 @@ def get_entity_experiment_record_report(
     entity_id: str,
     format: str = Query(default="pdf"),
     lang: str = Query(default="en"),
+    include_model_artifact: bool = Query(default=True),
+    include_dim_reduction: bool = Query(default=True),
 ):
-    """Downloads the 11-section academic ML Experiment Record as PDF, Markdown, or JSON."""
+    """Downloads the 14-section task-aware ML Experiment Record as PDF, Markdown, or JSON."""
     fmt = str(format or "pdf").strip().lower()
     norm_lang = _normalize_lang(lang)
     if fmt not in ("pdf", "markdown", "md", "json"):
@@ -159,6 +178,8 @@ def get_entity_experiment_record_report(
             entity_type=entity_type,
             entity_id=entity_id,
             lang=norm_lang,
+            include_model_artifact=include_model_artifact,
+            include_dim_reduction=include_dim_reduction,
         )
     except Exception as exc:
         raise _to_http_exception(exc) from exc
@@ -186,7 +207,13 @@ def get_entity_experiment_record_report(
 
     try:
         lineage = LineageService.get_entity_lineage(entity_type, entity_id, lang=norm_lang)
-        pdf_bytes = render_experiment_record_pdf(record, lineage, lang=norm_lang)
+        pdf_bytes = render_experiment_record_pdf(
+            record,
+            lineage,
+            lang=norm_lang,
+            include_model_artifact=include_model_artifact,
+            include_dim_reduction=include_dim_reduction,
+        )
     except Exception as exc:
         raise _to_http_exception(exc) from exc
     return Response(
