@@ -447,7 +447,7 @@ def test_chained_lineage_research_flow_and_raw_alignment(isolated_env):
         for e in flow["edges"]
     )
     ent_lin = LineageService.get_entity_lineage("dataset", spl_shf["id"])
-    assert "Shuffled dataset 5x" in ent_lin["methods_markdown"]
+    assert "Permuted sample order 5 time(s)" in ent_lin["methods_markdown"]
 
     # 1:1 raw alignment check after clustering on raw -> split -> shuffle
     clust_id = str(uuid.uuid4())
