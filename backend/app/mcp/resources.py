@@ -95,7 +95,7 @@ def register_resources(mcp: FastMCP) -> None:
         "signalml://health",
         name="system_health",
         title="System Health",
-        description="System health, TensorFlow/GPU status, storage paths, and MCP mode flags.",
+        description="System health, TensorFlow op-placement GPU verification (verified_gpu_execution, execution_device, gpu_device_names, logical_gpu_devices, cuda_version, cudnn_version, gpu_memory_mb), storage paths, and MCP mode flags.",
         mime_type="application/json",
     )
     async def get_health_resource() -> str:
