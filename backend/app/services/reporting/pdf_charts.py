@@ -1232,6 +1232,7 @@ def _extract_waveform_series(
         return pts
 
     series: List[Dict[str, Any]] = []
+    non_noise_idx = 0
     for p in raw_profiles:
         if max_series is not None and len(series) >= max_series:
             break
@@ -1278,11 +1279,33 @@ def _extract_waveform_series(
                 if len(up_pts) >= 2:
                     std_band = (up_pts, lo_pts)
 
-        lbl = str(p.get("label") or f"Cluster {p.get('cluster_id', len(series))}").strip()
-        if is_tr and lbl.startswith("Cluster "):
-            lbl = "Küme " + lbl[len("Cluster "):]
-        elif is_tr and lbl.lower() in ("noise (-1)", "noise"):
-            lbl = "Gürültü (-1)"
+        raw_lbl = str(p.get("label") or "").strip()
+        is_noise = bool(
+            p.get("is_noise", False)
+            or p.get("cluster_id") == -1
+            or raw_lbl.lower() in ("noise", "noise (-1)", "gürültü", "gürültü (-1)")
+        )
+        if raw_lbl:
+            lbl = raw_lbl
+        elif is_noise:
+            lbl = "Noise (-1)"
+        else:
+            lbl = f"Cluster {p.get('cluster_id', len(series))}"
+
+        if is_tr:
+            if lbl.lower() in ("noise (-1)", "noise", "gürültü (-1)", "gürültü"):
+                lbl = "Gürültü (-1)"
+            elif lbl.startswith("Cluster "):
+                lbl = "Küme " + lbl[len("Cluster "):]
+
+        if is_noise:
+            color_idx = -1
+            color_hex = _NOISE_SLATE_HEX
+        else:
+            color_idx = non_noise_idx
+            color_hex = _CLUSTER_WAVEFORM_COLORS[color_idx % len(_CLUSTER_WAVEFORM_COLORS)]
+            non_noise_idx += 1
+
         sc_raw = p.get("sample_count")
         try:
             sc_int: Optional[int] = int(sc_raw) if sc_raw is not None else None
@@ -1291,11 +1314,47 @@ def _extract_waveform_series(
         series.append({
             "label": lbl,
             "sample_count": sc_int,
+            "is_noise": is_noise,
+            "color_idx": color_idx,
+            "color_hex": color_hex,
             "curves": curves,
             "std_band": std_band,
         })
 
     return series
+
+
+def _resolve_waveform_series_style(
+    item: Dict[str, Any],
+    fallback_color_idx: int = 0,
+) -> Tuple[Any, Optional[List[float]]]:
+    """Resolve ReportLab stroke Color and dash pattern (noise -> solid `#64748b`, valid -> non-noise palette)."""
+    if item.get("is_noise"):
+        return _pc.hex_color(_NOISE_SLATE_HEX), None
+    c_idx = item.get("color_idx")
+    idx = int(c_idx) if isinstance(c_idx, int) and c_idx >= 0 else max(0, int(fallback_color_idx))
+    c_hex = str(item.get("color_hex") or _CLUSTER_WAVEFORM_COLORS[idx % len(_CLUSTER_WAVEFORM_COLORS)])
+    dash = _CLUSTER_WAVEFORM_DASHES[idx % len(_CLUSTER_WAVEFORM_DASHES)]
+    return _pc.hex_color(c_hex), dash
+
+
+def _index_waveform_series_colors(raw_series: Sequence[Dict[str, Any]]) -> List[Tuple[int, Dict[str, Any]]]:
+    """Pair each series item with its dedicated non-noise palette index (-1 for noise)."""
+    indexed: List[Tuple[int, Dict[str, Any]]] = []
+    non_noise_idx = 0
+    for item in raw_series:
+        if item.get("is_noise"):
+            indexed.append((-1, item))
+        else:
+            c_idx = item.get("color_idx")
+            if isinstance(c_idx, int) and c_idx >= 0:
+                idx = c_idx
+                non_noise_idx = max(non_noise_idx, idx + 1)
+            else:
+                idx = non_noise_idx
+                non_noise_idx += 1
+            indexed.append((idx, item))
+    return indexed
 
 
 def _collect_series_xy(series_items: Sequence[Dict[str, Any]]) -> Tuple[List[float], List[float]]:
@@ -1490,6 +1549,7 @@ def _build_waveform_grid_chunk_drawing(
     c_pad_b = 14.0 if cols <= 4 else 12.0
     c_pad_t = hdr_h + 4.0
 
+    non_noise_cursor = 0
     for local_idx, (orig_idx, item) in enumerate(chunk_items):
         lbl = item["label"]
         sample_cnt = item.get("sample_count")
@@ -1501,8 +1561,12 @@ def _build_waveform_grid_chunk_drawing(
         cx = outer_pad + col_i * (cell_w + gap_x)
         cy = draw_h - outer_pad - style_key_h - (row_i + 1) * cell_h - row_i * gap_y
 
-        col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[orig_idx % len(_CLUSTER_WAVEFORM_COLORS)])
-        dash = _CLUSTER_WAVEFORM_DASHES[orig_idx % len(_CLUSTER_WAVEFORM_DASHES)]
+        if item.get("is_noise"):
+            col, dash = _pc.hex_color(_NOISE_SLATE_HEX), None
+        else:
+            fallback_idx = orig_idx if (isinstance(orig_idx, int) and orig_idx >= 0) else non_noise_cursor
+            col, dash = _resolve_waveform_series_style(item, fallback_idx)
+            non_noise_cursor += 1
 
         # Card frame + subtle header strip
         d.add(
@@ -1682,7 +1746,7 @@ def build_cluster_mean_waveforms_grid_drawings(
     x_bounds = (min(all_x), max(all_x))
     global_y_bounds = _pad_y_bounds(min(all_y), max(all_y))
 
-    indexed = list(enumerate(raw_series))
+    indexed = _index_waveform_series_colors(raw_series)
     drawings: List[Drawing] = []
     for start in range(0, len(indexed), per_chunk):
         chunk = indexed[start : start + per_chunk]
@@ -1737,7 +1801,7 @@ def build_cluster_mean_waveforms_chart(
         if not raw_series:
             return None
         all_x, all_y = _collect_series_xy(raw_series)
-        indexed = list(enumerate(raw_series))
+        indexed = _index_waveform_series_colors(raw_series)
         return _build_waveform_grid_chunk_drawing(
             indexed,
             x_bounds=(min(all_x), max(all_x)),
@@ -1860,8 +1924,7 @@ def build_cluster_mean_waveforms_chart(
         cx = pad_l + max(5.0, (plot_w - row_total_w) / 2.0)
         ry_mid = leg_box_y + leg_box_h - 2.25 - (r_idx + 0.5) * leg_row_h
         for fit_lbl, s_idx, item_w in row_items:
-            col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[s_idx % len(_CLUSTER_WAVEFORM_COLORS)])
-            dash = _CLUSTER_WAVEFORM_DASHES[s_idx % len(_CLUSTER_WAVEFORM_DASHES)]
+            col, dash = _resolve_waveform_series_style(raw_series[s_idx], s_idx)
             line_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.35}
             if dash and len(active_stats) <= 1:
                 line_kwargs["strokeDashArray"] = dash
@@ -1982,16 +2045,25 @@ def build_cluster_mean_waveforms_chart(
 
     # Draw ±1σ bands underneath all curves
     if show_std:
-        for s_idx, item in enumerate(raw_series):
+        non_noise_cursor = 0
+        for item in raw_series:
             band = item.get("std_band")
+            if item.get("is_noise"):
+                col = _pc.hex_color(_NOISE_SLATE_HEX)
+            else:
+                col, _ = _resolve_waveform_series_style(item, non_noise_cursor)
+                non_noise_cursor += 1
             if band is not None:
-                col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[s_idx % len(_CLUSTER_WAVEFORM_COLORS)])
                 _draw_std_band(d, band, col, _map_x, _map_y, fill_alpha=0.12, stroke_alpha=0.35)
 
     # Plot cluster waveforms for active stats
-    for s_idx, item in enumerate(raw_series):
-        col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[s_idx % len(_CLUSTER_WAVEFORM_COLORS)])
-        dash = _CLUSTER_WAVEFORM_DASHES[s_idx % len(_CLUSTER_WAVEFORM_DASHES)]
+    non_noise_cursor = 0
+    for item in raw_series:
+        if item.get("is_noise"):
+            col, dash = _pc.hex_color(_NOISE_SLATE_HEX), None
+        else:
+            col, dash = _resolve_waveform_series_style(item, non_noise_cursor)
+            non_noise_cursor += 1
         _draw_stat_curves(d, item.get("curves") or {}, active_stats, col, dash, _map_x, _map_y, base_width=1.25)
 
     return d
