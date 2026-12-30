@@ -25,8 +25,9 @@ if _pc.REPORTLAB_AVAILABLE:
         Rect,
         String,
     )
+    from reportlab.lib.colors import Color
 else:
-    Circle = Drawing = Line = Polygon = PolyLine = Rect = String = Any  # type: ignore
+    Circle = Drawing = Line = Polygon = PolyLine = Rect = String = Color = Any  # type: ignore
 
 
 # Colorblind-safe scholarly palette + dash styles for grayscale print readability
@@ -49,11 +50,11 @@ _CLUSTER_WAVEFORM_DASHES: Tuple[Optional[List[float]], ...] = (
     None,
     None,
     None,
-    [5, 2],
-    [2, 2],
-    [6, 2, 1.5, 2],
-    [4, 2],
-    [3, 1.5],
+    None,
+    None,
+    None,
+    None,
+    None,
 )
 
 _NOISE_SLATE_HEX = "#64748b"
@@ -1160,33 +1161,59 @@ def build_cluster_distribution_chart(
 # Figure 4: Colorblind-Safe Cluster Mean Waveforms Chart
 # ---------------------------------------------------------------------------
 
+_VALID_WAVEFORM_STATS: Tuple[str, ...] = ("mean", "median", "mode")
+
+
+def _normalize_waveform_stats(stats: Optional[Sequence[str]] = None) -> Tuple[str, ...]:
+    """Return canonical non-empty ordered subset of ('mean', 'median', 'mode')."""
+    if stats is None:
+        return ("mean",)
+    if isinstance(stats, str):
+        raw_items = [tok.strip().lower() for tok in stats.split(",") if tok.strip()]
+    else:
+        raw_items = [str(tok or "").strip().lower() for tok in stats if str(tok or "").strip()]
+    picked = set(raw_items)
+    ordered = tuple(k for k in _VALID_WAVEFORM_STATS if k in picked)
+    return ordered if ordered else ("mean",)
+
+
+def _alpha_color(col: Any, alpha: float) -> Any:
+    try:
+        return Color(float(col.red), float(col.green), float(col.blue), alpha=float(alpha))
+    except Exception:
+        return col
+
+
 def _extract_waveform_series(
     profiles_info: Dict[str, Any],
     lang: str = "en",
     max_series: Optional[int] = None,
-) -> List[Tuple[str, Optional[int], List[Tuple[float, float]]]]:
-    """Extract plottable (label, sample_count, [(x, y), ...]) tuples from cluster_signal_profiles."""
+    stats: Optional[Sequence[str]] = None,
+    show_std: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Extract plottable cluster waveform entries from `cluster_signal_profiles`.
+    Each entry dict contains:
+      - `label`: localized cluster label
+      - `sample_count`: Optional[int]
+      - `curves`: Dict[str, List[Tuple[float, float]]] for active stats (mean/median/mode)
+      - `std_band`: Optional[Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]] (upper, lower)
+    """
     if not isinstance(profiles_info, dict) or not profiles_info.get("available"):
         return []
     raw_profiles = profiles_info.get("profiles")
     if not isinstance(raw_profiles, list) or not raw_profiles:
         return []
 
+    active_stats = _normalize_waveform_stats(stats)
     raw_x = profiles_info.get("x_axis_indices")
     sig_len_val = _pc.to_finite_float(profiles_info.get("signal_length"))
     sig_len = int(sig_len_val) if (sig_len_val is not None and sig_len_val > 1) else None
     is_tr = _pc.normalize_lang(lang) == "tr"
 
-    series: List[Tuple[str, Optional[int], List[Tuple[float, float]]]] = []
-    for p in raw_profiles:
-        if max_series is not None and len(series) >= max_series:
-            break
-        if not isinstance(p, dict):
-            continue
-        wf = p.get("mean_waveform")
+    def _to_pts(wf: Any) -> List[Tuple[float, float]]:
         if not isinstance(wf, list) or not wf:
-            continue
-
+            return []
         pts: List[Tuple[float, float]] = []
         use_raw_x = isinstance(raw_x, list) and len(raw_x) == len(wf)
         for i, y_raw in enumerate(wf):
@@ -1202,9 +1229,55 @@ def _extract_waveform_series(
             else:
                 xv = float(i)
             pts.append((xv, yv))
+        return pts
 
-        if not pts:
+    series: List[Dict[str, Any]] = []
+    for p in raw_profiles:
+        if max_series is not None and len(series) >= max_series:
+            break
+        if not isinstance(p, dict):
             continue
+
+        curves: Dict[str, List[Tuple[float, float]]] = {}
+        for st in active_stats:
+            key = "median_waveform" if st == "median" else ("mode_waveform" if st == "mode" else "mean_waveform")
+            pts = _to_pts(p.get(key))
+            if pts:
+                curves[st] = pts
+        if not curves:
+            fallback_pts = _to_pts(p.get("mean_waveform"))
+            if fallback_pts:
+                curves["mean"] = fallback_pts
+        if not curves:
+            continue
+
+        std_band: Optional[Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]] = None
+        if show_std:
+            mean_wf = p.get("mean_waveform")
+            std_wf = p.get("std_waveform")
+            if isinstance(mean_wf, list) and isinstance(std_wf, list) and len(mean_wf) == len(std_wf) and len(mean_wf) >= 2:
+                use_raw_x = isinstance(raw_x, list) and len(raw_x) == len(mean_wf)
+                up_pts: List[Tuple[float, float]] = []
+                lo_pts: List[Tuple[float, float]] = []
+                for i, (m_raw, s_raw) in enumerate(zip(mean_wf, std_wf)):
+                    mv = _pc.to_finite_float(m_raw)
+                    sv = _pc.to_finite_float(s_raw)
+                    if mv is None or sv is None:
+                        continue
+                    sv = max(0.0, sv)
+                    if use_raw_x:
+                        xv = _pc.to_finite_float(raw_x[i])
+                        if xv is None:
+                            xv = float(i)
+                    elif sig_len is not None and len(mean_wf) > 1 and len(mean_wf) != sig_len:
+                        xv = i * (float(sig_len - 1) / float(len(mean_wf) - 1))
+                    else:
+                        xv = float(i)
+                    up_pts.append((xv, mv + sv))
+                    lo_pts.append((xv, mv - sv))
+                if len(up_pts) >= 2:
+                    std_band = (up_pts, lo_pts)
+
         lbl = str(p.get("label") or f"Cluster {p.get('cluster_id', len(series))}").strip()
         if is_tr and lbl.startswith("Cluster "):
             lbl = "Küme " + lbl[len("Cluster "):]
@@ -1215,9 +1288,121 @@ def _extract_waveform_series(
             sc_int: Optional[int] = int(sc_raw) if sc_raw is not None else None
         except Exception:
             sc_int = None
-        series.append((lbl, sc_int, pts))
+        series.append({
+            "label": lbl,
+            "sample_count": sc_int,
+            "curves": curves,
+            "std_band": std_band,
+        })
 
     return series
+
+
+def _collect_series_xy(series_items: Sequence[Dict[str, Any]]) -> Tuple[List[float], List[float]]:
+    all_x: List[float] = []
+    all_y: List[float] = []
+    for item in series_items:
+        for pts in (item.get("curves") or {}).values():
+            for xv, yv in pts:
+                all_x.append(xv)
+                all_y.append(yv)
+        band = item.get("std_band")
+        if band is not None:
+            for xv, yv in band[0]:
+                all_x.append(xv)
+                all_y.append(yv)
+            for xv, yv in band[1]:
+                all_x.append(xv)
+                all_y.append(yv)
+    return all_x, all_y
+
+
+def _waveform_style_key_text(active_stats: Tuple[str, ...], show_std: bool, lang: str) -> str:
+    if len(active_stats) <= 1 and not show_std:
+        return ""
+    is_tr = _pc.normalize_lang(lang) == "tr"
+    parts: List[str] = []
+    multi = len(active_stats) > 1
+    if "mean" in active_stats:
+        parts.append("Mean: düz" if is_tr else "Mean: solid")
+    if "median" in active_stats:
+        parts.append(("Median: kesikli" if is_tr else "Median: dashed") if multi else ("Median: düz" if is_tr else "Median: solid"))
+    if "mode" in active_stats:
+        parts.append(("Mode: noktalı" if is_tr else "Mode: dotted") if multi else ("Mode: düz" if is_tr else "Mode: solid"))
+    if show_std:
+        parts.append("±1σ: taralı bant" if is_tr else "±1σ: shaded band")
+    return "  ·  ".join(parts)
+
+
+def _draw_std_band(
+    d: Drawing,
+    band: Tuple[List[Tuple[float, float]], List[Tuple[float, float]]],
+    col: Any,
+    map_x: Any,
+    map_y: Any,
+    fill_alpha: float = 0.14,
+    stroke_alpha: float = 0.45,
+) -> None:
+    up_pts, lo_pts = band
+    if len(up_pts) < 2 or len(lo_pts) < 2:
+        return
+    poly_pts: List[float] = []
+    up_flat: List[float] = []
+    lo_flat: List[float] = []
+    for xv, yv in up_pts:
+        mx, my = map_x(xv), map_y(yv)
+        poly_pts.extend([mx, my])
+        up_flat.extend([mx, my])
+    for xv, yv in reversed(lo_pts):
+        poly_pts.extend([map_x(xv), map_y(yv)])
+    for xv, yv in lo_pts:
+        lo_flat.extend([map_x(xv), map_y(yv)])
+
+    d.add(
+        Polygon(
+            poly_pts,
+            fillColor=_alpha_color(col, fill_alpha),
+            strokeColor=None,
+            strokeWidth=0,
+        )
+    )
+    bnd_col = _alpha_color(col, stroke_alpha)
+    d.add(PolyLine(up_flat, strokeColor=bnd_col, strokeWidth=0.55, strokeDashArray=[2.5, 2.0]))
+    d.add(PolyLine(lo_flat, strokeColor=bnd_col, strokeWidth=0.55, strokeDashArray=[2.5, 2.0]))
+
+
+def _draw_stat_curves(
+    d: Drawing,
+    curves: Dict[str, List[Tuple[float, float]]],
+    active_stats: Tuple[str, ...],
+    col: Any,
+    base_dash: Any,
+    map_x: Any,
+    map_y: Any,
+    base_width: float = 1.2,
+) -> None:
+    multi = len(active_stats) > 1
+    for st in active_stats:
+        pts = curves.get(st)
+        if not pts:
+            continue
+        if multi:
+            dash = [4.0, 2.0] if st == "median" else ([1.2, 2.0] if st == "mode" else None)
+            width = base_width if st == "mean" else max(0.85, base_width - 0.15)
+        else:
+            dash = base_dash
+            width = base_width
+        if len(pts) >= 2:
+            flat_pts: List[float] = []
+            for xv, yv in pts:
+                flat_pts.extend([map_x(xv), map_y(yv)])
+            pl_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": width}
+            if dash:
+                pl_kwargs["strokeDashArray"] = dash
+            d.add(PolyLine(flat_pts, **pl_kwargs))
+        else:
+            xv, yv = pts[0]
+            d.add(Circle(map_x(xv), map_y(yv), 1.8, fillColor=col, strokeColor=_pc.COLOR_WHITE, strokeWidth=0.35))
 
 
 def _pad_y_bounds(y_min_raw: float, y_max_raw: float) -> Tuple[float, float]:
@@ -1229,13 +1414,15 @@ def _pad_y_bounds(y_min_raw: float, y_max_raw: float) -> Tuple[float, float]:
 
 
 def _build_waveform_grid_chunk_drawing(
-    chunk_items: Sequence[Tuple[int, str, Optional[int], List[Tuple[float, float]]]],
+    chunk_items: Sequence[Tuple[int, Dict[str, Any]]],
     x_bounds: Tuple[float, float],
     global_y_bounds: Tuple[float, float],
     max_width: float = _pc.CONTENT_WIDTH,
     lang: str = "en",
     grid_cols: int = 2,
     shared_y: bool = True,
+    active_stats: Tuple[str, ...] = ("mean",),
+    show_std: bool = False,
 ) -> Optional[Drawing]:
     """Render a single page-safe Drawing containing a `grid_cols`-column grid of cluster waveform cards."""
     if not _pc.REPORTLAB_AVAILABLE or not chunk_items:
@@ -1246,6 +1433,9 @@ def _build_waveform_grid_chunk_drawing(
     n_items = len(chunk_items)
     n_rows = int(math.ceil(n_items / float(cols)))
 
+    style_key_txt = _waveform_style_key_text(active_stats, show_std, lang)
+    style_key_h = 11.5 if style_key_txt else 0.0
+
     draw_w = float(max_width)
     outer_pad = 6.0
     gap_x = 6.0 if cols <= 4 else 4.0
@@ -1254,7 +1444,7 @@ def _build_waveform_grid_chunk_drawing(
     cell_w = (avail_w - max(0, cols - 1) * gap_x) / float(cols)
     cell_h = 104.0 if cols <= 3 else (92.0 if cols <= 5 else 82.0)
 
-    draw_h = 2 * outer_pad + n_rows * cell_h + max(0, n_rows - 1) * gap_y
+    draw_h = 2 * outer_pad + style_key_h + n_rows * cell_h + max(0, n_rows - 1) * gap_y
 
     x_min_raw, x_max_raw = x_bounds
     if abs(x_max_raw - x_min_raw) < 1e-12:
@@ -1278,6 +1468,19 @@ def _build_waveform_grid_chunk_drawing(
         )
     )
 
+    if style_key_txt:
+        d.add(
+            String(
+                draw_w / 2.0,
+                draw_h - outer_pad - 7.5,
+                style_key_txt,
+                fontName=_pc.FONT_SANS,
+                fontSize=5.8,
+                fillColor=_pc.COLOR_CHARCOAL,
+                textAnchor="middle",
+            )
+        )
+
     title_fs = 6.2 if cols <= 3 else (5.5 if cols <= 5 else 4.9)
     tick_fs = 5.3 if cols <= 3 else (4.7 if cols <= 5 else 4.2)
     swatch_w = 10.0 if cols <= 4 else 7.0
@@ -1287,11 +1490,16 @@ def _build_waveform_grid_chunk_drawing(
     c_pad_b = 14.0 if cols <= 4 else 12.0
     c_pad_t = hdr_h + 4.0
 
-    for local_idx, (orig_idx, lbl, sample_cnt, pts) in enumerate(chunk_items):
+    for local_idx, (orig_idx, item) in enumerate(chunk_items):
+        lbl = item["label"]
+        sample_cnt = item.get("sample_count")
+        curves = item.get("curves") or {}
+        std_band = item.get("std_band")
+
         row_i = local_idx // cols
         col_i = local_idx % cols
         cx = outer_pad + col_i * (cell_w + gap_x)
-        cy = draw_h - outer_pad - (row_i + 1) * cell_h - row_i * gap_y
+        cy = draw_h - outer_pad - style_key_h - (row_i + 1) * cell_h - row_i * gap_y
 
         col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[orig_idx % len(_CLUSTER_WAVEFORM_COLORS)])
         dash = _CLUSTER_WAVEFORM_DASHES[orig_idx % len(_CLUSTER_WAVEFORM_DASHES)]
@@ -1329,7 +1537,7 @@ def _build_waveform_grid_chunk_drawing(
         sw_x = cx + 4.5
         sw_y = hdr_y + hdr_h / 2.0
         sw_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.4}
-        if dash:
+        if dash and len(active_stats) <= 1:
             sw_kwargs["strokeDashArray"] = dash
         d.add(Line(sw_x, sw_y, sw_x + swatch_w, sw_y, **sw_kwargs))
 
@@ -1356,8 +1564,8 @@ def _build_waveform_grid_chunk_drawing(
         if shared_y:
             y_min, y_max = global_y_bounds
         else:
-            ys = [y for _, y in pts]
-            y_min, y_max = _pad_y_bounds(min(ys), max(ys))
+            _, cell_ys = _collect_series_xy([item])
+            y_min, y_max = _pad_y_bounds(min(cell_ys), max(cell_ys))
         y_span = max(1e-12, y_max - y_min)
 
         def _mx(xv: float) -> float:
@@ -1428,18 +1636,12 @@ def _build_waveform_grid_chunk_drawing(
         d.add(Line(plot_x, plot_y, plot_x + plot_w, plot_y, strokeColor=_pc.COLOR_INK, strokeWidth=0.65))
         d.add(Line(plot_x, plot_y, plot_x, plot_y + plot_h, strokeColor=_pc.COLOR_INK, strokeWidth=0.65))
 
-        # Waveform curve
-        if len(pts) >= 2:
-            flat_pts: List[float] = []
-            for xv, yv in pts:
-                flat_pts.extend([_mx(xv), _my(yv)])
-            pl_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.15}
-            if dash:
-                pl_kwargs["strokeDashArray"] = dash
-            d.add(PolyLine(flat_pts, **pl_kwargs))
-        else:
-            xv, yv = pts[0]
-            d.add(Circle(_mx(xv), _my(yv), 1.8, fillColor=col, strokeColor=_pc.COLOR_WHITE, strokeWidth=0.35))
+        # ±1σ shaded band underneath curves
+        if show_std and std_band is not None:
+            _draw_std_band(d, std_band, col, _mx, _my, fill_alpha=0.15, stroke_alpha=0.45)
+
+        # Active stat waveform curves
+        _draw_stat_curves(d, curves, active_stats, col, dash, _mx, _my, base_width=1.15)
 
     return d
 
@@ -1451,15 +1653,24 @@ def build_cluster_mean_waveforms_grid_drawings(
     grid_cols: int = 2,
     shared_y: bool = True,
     max_rows_per_drawing: int = 4,
+    stats: Optional[Sequence[str]] = None,
+    show_std: bool = False,
 ) -> List[Drawing]:
     """
     Build one or more page-safe ReportLab Drawings showing all plottable cluster
-    mean waveforms in a `grid_cols`-column grid (clamped 1..8), chunked by
-    `grid_cols * max_rows_per_drawing` so every Drawing fits comfortably on A4.
+    waveforms (selected mean/median/mode + optional ±1σ band) in a `grid_cols`-column
+    grid (clamped 1..8), chunked by `grid_cols * max_rows_per_drawing`.
     """
     if not _pc.REPORTLAB_AVAILABLE:
         return []
-    raw_series = _extract_waveform_series(profiles_info, lang=lang, max_series=None)
+    active_stats = _normalize_waveform_stats(stats)
+    raw_series = _extract_waveform_series(
+        profiles_info,
+        lang=lang,
+        max_series=None,
+        stats=active_stats,
+        show_std=bool(show_std),
+    )
     if not raw_series:
         return []
 
@@ -1467,12 +1678,11 @@ def build_cluster_mean_waveforms_grid_drawings(
     max_rows = max(1, int(max_rows_per_drawing or 4))
     per_chunk = cols * max_rows
 
-    all_x = [x for _, _, pts in raw_series for x, _ in pts]
-    all_y = [y for _, _, pts in raw_series for _, y in pts]
+    all_x, all_y = _collect_series_xy(raw_series)
     x_bounds = (min(all_x), max(all_x))
     global_y_bounds = _pad_y_bounds(min(all_y), max(all_y))
 
-    indexed = [(idx, lbl, sc, pts) for idx, (lbl, sc, pts) in enumerate(raw_series)]
+    indexed = list(enumerate(raw_series))
     drawings: List[Drawing] = []
     for start in range(0, len(indexed), per_chunk):
         chunk = indexed[start : start + per_chunk]
@@ -1484,6 +1694,8 @@ def build_cluster_mean_waveforms_grid_drawings(
             lang=lang,
             grid_cols=cols,
             shared_y=shared_y,
+            active_stats=active_stats,
+            show_std=bool(show_std),
         )
         if drw is not None:
             drawings.append(drw)
@@ -1497,10 +1709,12 @@ def build_cluster_mean_waveforms_chart(
     layout: str = "overlay",
     grid_cols: int = 2,
     shared_y: bool = True,
+    stats: Optional[Sequence[str]] = None,
+    show_std: bool = False,
 ) -> Optional[Drawing]:
     """
-    Build a publication-grade ReportLab vector chart showing mean signal waveforms
-    per cluster.
+    Build a publication-grade ReportLab vector chart showing cluster signal waveforms
+    (selectable mean/median/mode + optional ±1σ band).
       - layout="overlay": up to 10 clusters overlaid on a single chart with
         colorblind-safe palette + dash patterns and wrapped top legend.
       - layout="grid": `grid_cols`-column grid of subplot cards (1..8 cols) with
@@ -1510,14 +1724,20 @@ def build_cluster_mean_waveforms_chart(
         return None
     _pc.register_unicode_fonts()
 
+    active_stats = _normalize_waveform_stats(stats)
     norm_layout = str(layout or "overlay").strip().lower()
     if norm_layout == "grid":
-        raw_series = _extract_waveform_series(profiles_info, lang=lang, max_series=None)
+        raw_series = _extract_waveform_series(
+            profiles_info,
+            lang=lang,
+            max_series=None,
+            stats=active_stats,
+            show_std=bool(show_std),
+        )
         if not raw_series:
             return None
-        all_x = [x for _, _, pts in raw_series for x, _ in pts]
-        all_y = [y for _, _, pts in raw_series for _, y in pts]
-        indexed = [(idx, lbl, sc, pts) for idx, (lbl, sc, pts) in enumerate(raw_series)]
+        all_x, all_y = _collect_series_xy(raw_series)
+        indexed = list(enumerate(raw_series))
         return _build_waveform_grid_chunk_drawing(
             indexed,
             x_bounds=(min(all_x), max(all_x)),
@@ -1526,12 +1746,18 @@ def build_cluster_mean_waveforms_chart(
             lang=lang,
             grid_cols=grid_cols,
             shared_y=shared_y,
+            active_stats=active_stats,
+            show_std=bool(show_std),
         )
 
-    raw_series = _extract_waveform_series(profiles_info, lang=lang, max_series=10)
-    series: List[Tuple[str, List[Tuple[float, float]]]] = [(lbl, pts) for lbl, _, pts in raw_series]
-
-    if not series:
+    raw_series = _extract_waveform_series(
+        profiles_info,
+        lang=lang,
+        max_series=10,
+        stats=active_stats,
+        show_std=bool(show_std),
+    )
+    if not raw_series:
         return None
 
     draw_w = float(max_width)
@@ -1551,7 +1777,8 @@ def build_cluster_mean_waveforms_chart(
     curr_row_w = 0.0
     leg_inner_max_w = max(120.0, plot_w - 10.0)
 
-    for s_idx, (lbl, _) in enumerate(series):
+    for s_idx, item in enumerate(raw_series):
+        lbl = item["label"]
         fit_lbl = _pc.fit_text_to_width(lbl, _pc.FONT_SANS, leg_fs, max_lbl_w)
         item_w = swatch_w + swatch_gap + _pc.measure_text(fit_lbl, _pc.FONT_SANS, leg_fs)
         needed = item_w if not curr_row else (item_gap + item_w)
@@ -1565,16 +1792,18 @@ def build_cluster_mean_waveforms_chart(
     if curr_row:
         leg_rows.append(curr_row)
 
+    style_key_txt = _waveform_style_key_text(active_stats, bool(show_std), lang)
+    style_key_h = 9.5 if style_key_txt else 0.0
+
     leg_row_h = 10.0
-    leg_box_h = len(leg_rows) * leg_row_h + 4.5
+    leg_box_h = len(leg_rows) * leg_row_h + 4.5 + style_key_h
     top_margin = 6.0
     y_lbl_h = 11.5
     pad_t = top_margin + leg_box_h + 3.5 + y_lbl_h + 2.5
     draw_h = max(188.0, pad_t + pad_b + 96.0)
     plot_h = max(60.0, draw_h - pad_t - pad_b)
 
-    all_x = [x for _, pts in series for x, _ in pts]
-    all_y = [y for _, pts in series for _, y in pts]
+    all_x, all_y = _collect_series_xy(raw_series)
 
     x_min_raw, x_max_raw = min(all_x), max(all_x)
     if abs(x_max_raw - x_min_raw) < 1e-12:
@@ -1583,13 +1812,7 @@ def build_cluster_mean_waveforms_chart(
         x_min, x_max = x_min_raw, x_max_raw
     x_span = max(1e-12, x_max - x_min)
 
-    y_min_raw, y_max_raw = min(all_y), max(all_y)
-    if abs(y_max_raw - y_min_raw) < 1e-12:
-        pad_val = max(abs(y_min_raw) * 0.15, 0.05)
-        y_min, y_max = y_min_raw - pad_val, y_max_raw + pad_val
-    else:
-        margin_y = (y_max_raw - y_min_raw) * 0.08
-        y_min, y_max = y_min_raw - margin_y, y_max_raw + margin_y
+    y_min, y_max = _pad_y_bounds(min(all_y), max(all_y))
     y_span = max(1e-12, y_max - y_min)
 
     def _map_x(xv: float) -> float:
@@ -1640,7 +1863,7 @@ def build_cluster_mean_waveforms_chart(
             col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[s_idx % len(_CLUSTER_WAVEFORM_COLORS)])
             dash = _CLUSTER_WAVEFORM_DASHES[s_idx % len(_CLUSTER_WAVEFORM_DASHES)]
             line_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.35}
-            if dash:
+            if dash and len(active_stats) <= 1:
                 line_kwargs["strokeDashArray"] = dash
             d.add(Line(cx, ry_mid, cx + swatch_w, ry_mid, **line_kwargs))
             d.add(
@@ -1654,6 +1877,19 @@ def build_cluster_mean_waveforms_chart(
                 )
             )
             cx += item_w + item_gap
+
+    if style_key_txt:
+        d.add(
+            String(
+                pad_l + plot_w / 2.0,
+                leg_box_y + 3.0,
+                style_key_txt,
+                fontName=_pc.FONT_SANS,
+                fontSize=5.5,
+                fillColor=_pc.COLOR_CHARCOAL,
+                textAnchor="middle",
+            )
+        )
 
     # Y-axis label cleanly between legend and plot area
     d.add(
@@ -1744,20 +1980,18 @@ def build_cluster_mean_waveforms_chart(
         )
     )
 
-    # Plot cluster mean waveforms
-    for s_idx, (_, pts) in enumerate(series):
+    # Draw ±1σ bands underneath all curves
+    if show_std:
+        for s_idx, item in enumerate(raw_series):
+            band = item.get("std_band")
+            if band is not None:
+                col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[s_idx % len(_CLUSTER_WAVEFORM_COLORS)])
+                _draw_std_band(d, band, col, _map_x, _map_y, fill_alpha=0.12, stroke_alpha=0.35)
+
+    # Plot cluster waveforms for active stats
+    for s_idx, item in enumerate(raw_series):
         col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[s_idx % len(_CLUSTER_WAVEFORM_COLORS)])
         dash = _CLUSTER_WAVEFORM_DASHES[s_idx % len(_CLUSTER_WAVEFORM_DASHES)]
-        if len(pts) >= 2:
-            flat_pts: List[float] = []
-            for xv, yv in pts:
-                flat_pts.extend([_map_x(xv), _map_y(yv)])
-            pl_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.25}
-            if dash:
-                pl_kwargs["strokeDashArray"] = dash
-            d.add(PolyLine(flat_pts, **pl_kwargs))
-        else:
-            xv, yv = pts[0]
-            d.add(Circle(_map_x(xv), _map_y(yv), 2.0, fillColor=col, strokeColor=_pc.COLOR_WHITE, strokeWidth=0.4))
+        _draw_stat_curves(d, item.get("curves") or {}, active_stats, col, dash, _map_x, _map_y, base_width=1.25)
 
     return d

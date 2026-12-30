@@ -884,6 +884,41 @@
         color: var(--rf-paper-ink);
         background: rgba(17, 24, 39, 0.06);
     }
+    .rf-wf-stat-legend {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: wrap;
+        gap: 6px 14px;
+        margin: 0 0 8px 0;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 11px;
+        color: var(--rf-paper-muted);
+    }
+    .rf-wf-stat-legend-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+    }
+    .rf-wf-stat-swatch {
+        display: inline-block;
+        width: 18px;
+        height: 0;
+        border-top: 2px solid var(--rf-paper-ink);
+        vertical-align: middle;
+    }
+    .rf-wf-stat-swatch.is-dashed {
+        border-top-style: dashed;
+    }
+    .rf-wf-stat-swatch.is-dotted {
+        border-top-style: dotted;
+    }
+    .rf-wf-stat-swatch.is-band {
+        height: 8px;
+        border-top: 1px dashed var(--rf-paper-ink);
+        border-bottom: 1px dashed var(--rf-paper-ink);
+        background: rgba(100, 116, 139, 0.22);
+    }
     .rf-digest-chip {
         display: inline-flex;
         align-items: center;
