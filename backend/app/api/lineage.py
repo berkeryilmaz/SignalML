@@ -164,6 +164,9 @@ def get_entity_experiment_record_report(
     lang: str = Query(default="en"),
     include_model_artifact: bool = Query(default=True),
     include_dim_reduction: bool = Query(default=True),
+    waveform_layout: str = Query(default="overlay"),
+    waveform_grid_cols: int = Query(default=2, ge=1, le=12),
+    waveform_shared_y: bool = Query(default=True),
 ):
     """Downloads the 14-section task-aware ML Experiment Record as PDF, Markdown, or JSON."""
     fmt = str(format or "pdf").strip().lower()
@@ -172,6 +175,12 @@ def get_entity_experiment_record_report(
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported report format '{format}'. Expected 'pdf', 'markdown', or 'json'.",
+        )
+    norm_wf_layout = str(waveform_layout or "overlay").strip().lower()
+    if norm_wf_layout not in ("overlay", "grid"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported waveform_layout '{waveform_layout}'. Expected 'overlay' or 'grid'.",
         )
     try:
         record = ExperimentRecordService.build_experiment_record(
@@ -213,6 +222,9 @@ def get_entity_experiment_record_report(
             lang=norm_lang,
             include_model_artifact=include_model_artifact,
             include_dim_reduction=include_dim_reduction,
+            waveform_layout=norm_wf_layout,
+            waveform_grid_cols=waveform_grid_cols,
+            waveform_shared_y=waveform_shared_y,
         )
     except Exception as exc:
         raise _to_http_exception(exc) from exc
