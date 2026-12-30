@@ -454,8 +454,6 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
             profiles: List[Dict[str, Any]] = []
             for c in all_cids:
                 disp_label, disp_token, is_noise = _format_cluster_display_label(c, label_map)
-                if is_noise:
-                    continue
                 x_c = signals[labels == c]
                 n_c = int(x_c.shape[0])
                 if n_c == 0:
@@ -473,7 +471,7 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
                     "cluster_id": int(c),
                     "label": disp_label,
                     "display_token": disp_token,
-                    "is_noise": False,
+                    "is_noise": bool(is_noise),
                     "sample_count": n_c,
                     "mean_val": float(np.mean(m)),
                     "mean_val_std": float(np.std(m)),
@@ -492,6 +490,8 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
 
             if not profiles:
                 continue
+
+            profiles.sort(key=lambda prof: (bool(prof.get("is_noise")), int(prof["cluster_id"])))
 
             target_ds = aligned.get("target_dataset") or {}
             return {

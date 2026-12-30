@@ -333,3 +333,184 @@ def test_frontend_html_and_js_waveform_grid_controls():
         "waveformPrefsByCluster",
     ):
         assert token in js_src, f"Missing JS token '{token}' in research_flow.js"
+
+
+def test_cluster_signal_profiles_include_noise_cluster_at_end(monkeypatch):
+    import numpy as np
+    from app.services.lineage_service import LineageService
+    from app.services.reporting.experiment_record import _compute_cluster_signal_profiles
+
+    # Put noise (-1) samples first in the dataset so np.unique encounters -1 before 0 and 1
+    c_noise = np.vstack([
+        np.full((4, 16), -12.0, dtype=np.float64),
+        np.full((2, 16), -6.0, dtype=np.float64),
+    ])
+    c0 = np.full((8, 16), 2.5, dtype=np.float64)
+    c1 = np.full((6, 16), 7.5, dtype=np.float64)
+    signals = np.vstack([c_noise, c0, c1])
+    labels = np.array([-1] * len(c_noise) + [0] * len(c0) + [1] * len(c1), dtype=np.int64)
+
+    monkeypatch.setattr(
+        LineageService,
+        "align_clustering_to_dataset",
+        staticmethod(lambda clustering_id, signal_source="raw": {
+            "aligned_signals": signals,
+            "cluster_labels": labels,
+            "lineage_meta": {},
+            "matched_mask": np.ones(len(labels), dtype=bool),
+            "target_dataset": {"name": "NoiseTestDS", "is_root_raw": True},
+        }),
+    )
+
+    info = _compute_cluster_signal_profiles("dummy-noise-cid")
+    assert info["available"] is True
+    profiles = info["profiles"]
+    assert [p["cluster_id"] for p in profiles] == [0, 1, -1]
+    assert [p["is_noise"] for p in profiles] == [False, False, True]
+
+    p_noise = profiles[-1]
+    assert p_noise["cluster_id"] == -1
+    assert p_noise["is_noise"] is True
+    assert p_noise["label"] == "Noise (-1)"
+    assert p_noise["display_token"] == "Noise"
+    assert p_noise["sample_count"] == 6
+    for wf_key in ("mean_waveform", "median_waveform", "mode_waveform", "std_waveform"):
+        assert isinstance(p_noise[wf_key], list)
+        assert len(p_noise[wf_key]) == 16
+    assert p_noise["mean_waveform"][0] == pytest.approx(-10.0)
+    assert p_noise["std_waveform"][0] > 0.0
+
+
+def test_cluster_waveforms_overlay_and_grid_render_noise_slate_and_tr_localization():
+    from reportlab.graphics.shapes import Line, PolyLine
+    from app.services.reporting import pdf_experiment_template
+
+    profiles_info = _make_profiles_info(n_clusters=2, signal_length=16)
+    noise_wf = [-3.0 + 0.1 * i for i in range(16)]
+    noise_profile = {
+        "cluster_id": -1,
+        "label": "Noise (-1)",
+        "is_noise": True,
+        "sample_count": 9,
+        "mean_waveform": noise_wf,
+        "median_waveform": [v * 0.95 for v in noise_wf],
+        "mode_waveform": [v * 0.9 for v in noise_wf],
+        "std_waveform": [0.25 for _ in range(16)],
+        "mean_val": sum(noise_wf) / len(noise_wf),
+        "mean_val_std": 0.25,
+        "rms_mean": 2.4,
+        "rms_std": 0.1,
+        "peak_abs_mean": 3.0,
+        "peak_abs_std": 0.1,
+        "min_val": min(noise_wf),
+        "max_val": max(noise_wf),
+        "peak_index": 0,
+    }
+    # Insert Noise at index 0 to also verify valid cluster colors do NOT shift from palette[0], palette[1]
+    profiles_with_noise_first = dict(
+        profiles_info,
+        profiles=[noise_profile] + list(profiles_info["profiles"]),
+    )
+
+    expected_noise_col = pdf_components.hex_color(pdf_charts._NOISE_SLATE_HEX)
+    expected_c0_col = pdf_components.hex_color(pdf_charts._CLUSTER_WAVEFORM_COLORS[0])
+    expected_c1_col = pdf_components.hex_color(pdf_charts._CLUSTER_WAVEFORM_COLORS[1])
+
+    def _rgb(col: Any) -> tuple:
+        return (round(float(col.red), 4), round(float(col.green), 4), round(float(col.blue), 4))
+
+    # 1. Overlay chart in TR
+    d_overlay = pdf_charts.build_cluster_mean_waveforms_chart(
+        profiles_with_noise_first,
+        max_width=pdf_components.CONTENT_WIDTH,
+        lang="tr",
+        layout="overlay",
+        stats=["mean"],
+        show_std=False,
+    )
+    assert d_overlay is not None
+    ov_texts = _extract_drawing_strings(d_overlay)
+    assert any("Gürültü (-1)" in t for t in ov_texts)
+    assert any("Küme 0" in t for t in ov_texts)
+    assert any("Küme 1" in t for t in ov_texts)
+
+    ov_polylines = [el for el in d_overlay.contents if isinstance(el, PolyLine)]
+    assert len(ov_polylines) == 3
+    assert [_rgb(pl.strokeColor) for pl in ov_polylines] == [
+        _rgb(expected_noise_col),
+        _rgb(expected_c0_col),
+        _rgb(expected_c1_col),
+    ]
+    assert all(getattr(pl, "strokeDashArray", None) is None for pl in ov_polylines)
+
+    # Legend swatch for noise also uses _NOISE_SLATE_HEX solid line
+    ov_noise_swatches = [
+        el
+        for el in d_overlay.contents
+        if isinstance(el, Line)
+        and getattr(el, "strokeColor", None) is not None
+        and _rgb(el.strokeColor) == _rgb(expected_noise_col)
+    ]
+    assert len(ov_noise_swatches) >= 1
+    assert all(getattr(el, "strokeDashArray", None) is None for el in ov_noise_swatches)
+
+    # 2. Grid drawings in TR (chunked across 2 pages: max_rows_per_drawing=1, grid_cols=2 -> 2 cards + 1 card)
+    profiles_noise_at_end = dict(
+        profiles_info,
+        profiles=list(profiles_info["profiles"]) + [dict(noise_profile, label="Noise")],
+    )
+    grid_drawings = pdf_charts.build_cluster_mean_waveforms_grid_drawings(
+        profiles_noise_at_end,
+        max_width=pdf_components.CONTENT_WIDTH,
+        lang="tr",
+        grid_cols=2,
+        shared_y=True,
+        max_rows_per_drawing=1,
+        stats=["mean"],
+        show_std=False,
+    )
+    assert len(grid_drawings) == 2
+    p1_texts = _extract_drawing_strings(grid_drawings[0])
+    p2_texts = _extract_drawing_strings(grid_drawings[1])
+    assert any("Küme 0" in t for t in p1_texts)
+    assert any("Küme 1" in t for t in p1_texts)
+    assert any("Gürültü (-1)" in t for t in p2_texts)
+
+    p1_curves = [el for el in grid_drawings[0].contents if isinstance(el, PolyLine)]
+    p2_curves = [el for el in grid_drawings[1].contents if isinstance(el, PolyLine)]
+    assert [_rgb(pl.strokeColor) for pl in p1_curves] == [_rgb(expected_c0_col), _rgb(expected_c1_col)]
+    assert [_rgb(pl.strokeColor) for pl in p2_curves] == [_rgb(expected_noise_col)]
+    assert getattr(p2_curves[0], "strokeDashArray", None) is None
+
+    # 3. Verify pdf_experiment_template._render_clustering_entries localizes Noise / Noise (-1) -> Gürültü (-1)
+    pdf_components.register_unicode_fonts()
+    styles = pdf_components.build_styles()
+    counters = {"table": 0, "figure": 0}
+    flowables = pdf_experiment_template._render_clustering_entries(
+        [
+            {
+                "clustering_id": "cl-noise-tr",
+                "name": "DBSCAN Noise TR",
+                "algorithm": "dbscan",
+                "n_clusters": 2,
+                "noise_records": {"has_noise": True, "noise_count": 9, "noise_ratio": 0.2},
+                "cluster_labels": [
+                    {"cluster_id": 0, "label": "Cluster 0", "is_noise": False, "count": 15, "ratio": 0.4},
+                    {"cluster_id": 1, "label": "Cluster 1", "is_noise": False, "count": 20, "ratio": 0.4},
+                    {"cluster_id": -1, "label": "Noise", "is_noise": True, "count": 9, "ratio": 0.2},
+                ],
+                "cluster_signal_profiles": profiles_noise_at_end,
+            }
+        ],
+        sec_n=10,
+        styles=styles,
+        counters=counters,
+        lang="tr",
+    )
+    assert len(flowables) > 0
+    from reportlab.platypus import SimpleDocTemplate
+
+    pdf_buf = io.BytesIO()
+    SimpleDocTemplate(pdf_buf).build(flowables)
+    rendered_tr_txt = _extract_pdf_text(pdf_buf.getvalue())
+    assert rendered_tr_txt.count("Gürültü (-1)") >= 2

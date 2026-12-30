@@ -375,9 +375,17 @@ def test_merged_and_subcluster_canonical_labels_in_reports_and_pdf(tmp_path):
     assert cl_entry["n_clusters"] == 3
     assert cl_entry["noise_records"]["noise_count"] == 9  # 5 (-1) + 4 (Noise.Noise)
 
-    # 3. Signal profiles include valid canonical clusters and exclude Noise / Noise.Noise
-    prof_labels = [p["label"] for p in cl_entry["cluster_signal_profiles"]["profiles"]]
-    assert prof_labels == ["Cluster 339", "Cluster Micro<32", "Cluster Noise.0"]
+    # 3. Signal profiles include valid canonical clusters first, followed by noise clusters (Noise / *.Noise)
+    profs = cl_entry["cluster_signal_profiles"]["profiles"]
+    prof_labels = [p["label"] for p in profs]
+    assert prof_labels == [
+        "Cluster 339",
+        "Cluster Micro<32",
+        "Cluster Noise.0",
+        "Noise (-1)",
+        "Cluster Noise.Noise",
+    ]
+    assert [p["is_noise"] for p in profs] == [False, False, False, True, True]
 
     # 4. PDF chart bar normalization preserves Noise.0 as non-noise & localizes in TR
     bars_tr, _ = charts_mod._normalize_cluster_bars(cl_entry["cluster_labels"], lang="tr")
