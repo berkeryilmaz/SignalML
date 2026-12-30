@@ -19,6 +19,10 @@ class TrainingConfig(BaseModel):
     stratify: bool = Field(default=False)
     early_stopping: bool = Field(default=True)
     patience: int = Field(default=5, ge=1)
+    restore_best_weights: bool = Field(
+        default=True,
+        description="If True, restore weights from the best epoch (lowest val_loss, or lowest loss if no validation split); if False, keep final epoch weights.",
+    )
     seed: Optional[int] = Field(default=42, ge=0)
     resume: bool = Field(default=False)
     frozen_layers: Optional[List[str]] = None
