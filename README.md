@@ -111,6 +111,7 @@ Visual Keras Functional API architecture studio:
 - Asynchronous background training jobs with real-time loss/accuracy curves and live **Compute Device & Peak VRAM** telemetry (`execution_device`, `gpu_device_name`, `gpu_memory_mb`).
 - Optimizers: `Adam`, `SGD`, `RMSprop`, `AdamW`.
 - **Final Model Weights Selection (`restore_best_weights`)**: Choose between **Restore best epoch weights** (`lowest val_loss / loss`) and **Keep final epoch weights** (`end of training`), operating independently of Early Stopping across both standard Keras and IDEC training.
+- **Weight Reset**: Re-initialize a model's weights and optimizer state from scratch via `POST /api/models/{model_id}/reset_weights`, the UI **Reset weights** header button, or the `reset_weights` training flag before starting a new training run.
 - **Resume & Transfer Learning**: Resume training from checkpoints and selectively freeze/unfreeze layers (`POST /api/models/{model_id}/freeze`).
 - **IDEC Deep Clustering Mode**: Jointly optimizes KL-divergence clustering loss and autoencoder reconstruction MSE loss.
 

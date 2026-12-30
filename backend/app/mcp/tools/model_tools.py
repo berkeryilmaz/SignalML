@@ -208,6 +208,24 @@ def register_model_tools(mcp: FastMCP) -> None:
         }
         return await run_sync(api_models.freeze_model_layers, model_id, payload)
 
+    async def reset_model_weights(
+        model_id: str,
+        seed: Optional[int] = None,
+        preserve_freeze_state: bool = True,
+        optimizer: Optional[str] = None,
+        learning_rate: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Re-initializes a saved model's weights and optimizer state from scratch while preserving its architecture (and optionally its layer freeze state). Fails with an error if a training job is currently active for the model."""
+        payload: Dict[str, Any] = {
+            "seed": seed,
+            "preserve_freeze_state": preserve_freeze_state,
+        }
+        if optimizer is not None:
+            payload["optimizer"] = optimizer
+        if learning_rate is not None:
+            payload["learning_rate"] = learning_rate
+        return await run_sync(lambda: unwrap_response_data(api_models.reset_model_weights(model_id, payload)))
+
     async def import_model_from_file(
         project_id: str,
         file_path: str,
@@ -574,6 +592,7 @@ def register_model_tools(mcp: FastMCP) -> None:
     register_tool(mcp, get_model, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, update_model, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, freeze_model_layers, annotations=UPDATE_ANNOTATIONS, mutating=True)
+    register_tool(mcp, reset_model_weights, annotations=UPDATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, import_model_from_file, annotations=CREATE_ANNOTATIONS, mutating=True)
     register_tool(mcp, export_model_python, annotations=READ_ONLY_ANNOTATIONS, mutating=False)
     register_tool(mcp, delete_model, annotations=DESTRUCTIVE_ANNOTATIONS, mutating=True)

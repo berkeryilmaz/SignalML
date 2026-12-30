@@ -45,6 +45,7 @@ def register_training_tools(mcp: FastMCP) -> None:
         restore_best_weights: bool = True,
         seed: Optional[int] = 42,
         resume: bool = False,
+        reset_weights: bool = False,
         frozen_layers: Optional[List[str]] = None,
         idec_mode: bool = False,
         n_clusters: int = 5,
@@ -52,7 +53,7 @@ def register_training_tools(mcp: FastMCP) -> None:
         pretrain_epochs: int = 5,
         update_interval: int = 1,
     ) -> Dict[str, Any]:
-        """Starts asynchronous model training in a background worker thread with configurable train/val/test splits (or optional external val/test datasets), deterministic seed, and final weight selection via restore_best_weights (True to restore best-epoch weights with lowest val_loss/loss, False to keep final-epoch weights; operates independently of early_stopping across both standard Keras and IDEC deep clustering training)."""
+        """Starts asynchronous model training in a background worker thread with configurable train/val/test splits (or optional external val/test datasets), deterministic seed, final weight selection via restore_best_weights (True to restore best-epoch weights with lowest val_loss/loss, False to keep final-epoch weights; operates independently of early_stopping across both standard Keras and IDEC deep clustering training), and optional pre-training weight reset via reset_weights (True to re-initialize model weights from scratch before training; cannot be combined with resume=True)."""
 
         def _do_start() -> Dict[str, Any]:
             cfg = TrainingConfig(
@@ -75,6 +76,7 @@ def register_training_tools(mcp: FastMCP) -> None:
                 restore_best_weights=restore_best_weights,
                 seed=seed,
                 resume=resume,
+                reset_weights=reset_weights,
                 frozen_layers=frozen_layers,
                 idec_mode=idec_mode,
                 n_clusters=n_clusters,

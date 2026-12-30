@@ -940,6 +940,243 @@ def freeze_model_layers(
     }
 
 
+@router.post("/{model_id}/reset_weights")
+def reset_model_weights(
+    model_id: str,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+):
+    """
+    Re-initializes all model weights from scratch without changing the model architecture.
+    Refuses to run while a training job is active for the model.
+    Optionally accepts seed, preserve_freeze_state (default True), optimizer, and learning_rate.
+    """
+    payload = payload or {}
+
+    raw_seed = payload.get("seed")
+    if raw_seed is not None and str(raw_seed).strip() != "":
+        if isinstance(raw_seed, bool):
+            raise HTTPException(status_code=400, detail="seed must be a non-negative integer")
+        try:
+            if isinstance(raw_seed, float) and not raw_seed.is_integer():
+                raise ValueError("seed must be an integer")
+            seed: Optional[int] = int(raw_seed)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="seed must be a non-negative integer")
+        if seed < 0:
+            raise HTTPException(status_code=400, detail="seed must be a non-negative integer")
+    else:
+        seed = None
+
+    preserve_freeze_state = bool(payload.get("preserve_freeze_state", True))
+    req_optimizer = (
+        str(payload.get("optimizer")).strip()
+        if payload.get("optimizer") is not None and str(payload.get("optimizer")).strip()
+        else None
+    )
+
+    req_lr_raw = payload.get("learning_rate")
+    if req_lr_raw is not None:
+        if isinstance(req_lr_raw, bool):
+            raise HTTPException(status_code=400, detail="learning_rate must be a positive number")
+        try:
+            req_lr: Optional[float] = float(req_lr_raw)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="learning_rate must be a positive number")
+        if not (np.isfinite(req_lr) and req_lr > 0):
+            raise HTTPException(status_code=400, detail="learning_rate must be a positive number")
+    else:
+        req_lr = None
+
+    with get_db_connection() as conn:
+        row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Model not found")
+        model_record = dict(row)
+
+    if TrainingService.has_active_job_for_model(model_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot reset weights while a training job is active for this model. Stop training first.",
+        )
+
+    weights_path = resolve_storage_path(model_record.get("weights_path"))
+    if weights_path is None:
+        raise HTTPException(status_code=404, detail="Model weights path is invalid")
+
+    custom_objs = getattr(TrainingService, "_build_custom_objects", _build_custom_objects)(model_record)
+
+    with get_model_file_lock(model_id):
+        loaded_model = None
+        if weights_path.exists():
+            try:
+                loaded_model = keras.models.load_model(
+                    str(weights_path),
+                    custom_objects=custom_objs,
+                    safe_mode=True,
+                )
+            except Exception:
+                loaded_model = None
+
+        existing_opt_name = "adam"
+        existing_lr = 0.001
+        existing_loss = None
+        existing_compile_cfg = None
+        if loaded_model is not None:
+            opt = getattr(loaded_model, "optimizer", None)
+            if opt is not None:
+                opt_cls = opt.__class__.__name__.lower()
+                if opt_cls in ("adam", "sgd", "rmsprop", "adamw"):
+                    existing_opt_name = opt_cls
+                try:
+                    lr_val = float(keras.ops.convert_to_numpy(opt.learning_rate))
+                    if np.isfinite(lr_val) and lr_val > 0:
+                        existing_lr = lr_val
+                except Exception:
+                    pass
+            existing_loss = getattr(loaded_model, "loss", None)
+            try:
+                existing_compile_cfg = (
+                    loaded_model.get_compile_config()
+                    if hasattr(loaded_model, "get_compile_config")
+                    else None
+                )
+            except Exception:
+                existing_compile_cfg = None
+
+        opt_name = req_optimizer or existing_opt_name
+        lr = req_lr if req_lr is not None else existing_lr
+
+        try:
+            fresh_model, reset_method = TrainingService.reinitialize_model(
+                loaded_model,
+                model_record=model_record,
+                preserve_freeze_state=preserve_freeze_state,
+                seed=seed,
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to re-initialize model weights: {str(e)}")
+
+        task_type = model_record.get("task_type", "classification")
+        is_idec = (task_type == "idec_clustering") or any(
+            isinstance(l, ClusteringLayer) or "clustering" in l.__class__.__name__.lower()
+            for l in fresh_model.layers
+        )
+
+        loss_weights = None
+        if is_idec:
+            outputs = fresh_model.outputs if isinstance(fresh_model.outputs, list) else [fresh_model.output]
+            clustering_idx = 0
+            for idx, out_tensor in enumerate(outputs):
+                hist = getattr(out_tensor, "_keras_history", None)
+                layer = hist[0] if isinstance(hist, tuple) else getattr(hist, "operation", None)
+                if isinstance(layer, ClusteringLayer) or (layer and "clustering" in getattr(layer, "name", "").lower()):
+                    clustering_idx = idx
+                    break
+            if clustering_idx == 0:
+                loss = ["kld", "mse"]
+                loss_weights = [0.1, 1.0]
+                metrics = [["accuracy"], ["mae"]]
+            else:
+                loss = ["mse", "kld"]
+                loss_weights = [1.0, 0.1]
+                metrics = [["mae"], ["accuracy"]]
+        elif isinstance(existing_loss, (str, list, dict)) and existing_loss:
+            loss = (
+                list(existing_loss)
+                if isinstance(existing_loss, list)
+                else (dict(existing_loss) if isinstance(existing_loss, dict) else existing_loss)
+            )
+            if isinstance(existing_loss, (list, dict)) and isinstance(existing_compile_cfg, dict):
+                lw = existing_compile_cfg.get("loss_weights")
+                if lw is not None:
+                    loss_weights = lw
+            base_metrics = ["mae"] if task_type in ("regression", "reconstruction") else ["accuracy"]
+            if isinstance(loss, dict):
+                metrics = {k: list(base_metrics) for k in loss}
+            elif isinstance(loss, list):
+                metrics = [list(base_metrics) for _ in loss]
+            else:
+                metrics = base_metrics
+        else:
+            loss = "mse" if task_type in ("regression", "reconstruction") else "sparse_categorical_crossentropy"
+            metrics = ["mae"] if task_type in ("regression", "reconstruction") else ["accuracy"]
+
+        try:
+            compiled_model = KerasModelBuilder.compile_model(
+                model=fresh_model,
+                optimizer=opt_name,
+                learning_rate=lr,
+                loss=loss,
+                metrics=metrics,
+                loss_weights=loss_weights,
+            )
+            weights_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_keras_model(compiled_model, weights_path)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to recompile/save reset model: {str(e)}")
+
+        try:
+            from app.services import workflow_model_ops
+            invalidate_fn = getattr(workflow_model_ops, "invalidate_model_cache", None)
+            if callable(invalidate_fn):
+                invalidate_fn(weights_path)
+        except Exception:
+            pass
+
+        total_params = int(compiled_model.count_params())
+        trainable_params = int(sum(np.prod(p.shape) for p in compiled_model.trainable_weights))
+        non_trainable_params = total_params - trainable_params
+
+        try:
+            summary = json.loads(model_record.get("summary_json") or "{}")
+        except Exception:
+            summary = {}
+        if not isinstance(summary, dict):
+            summary = {}
+
+        summary["total_params"] = total_params
+        summary["trainable_params"] = trainable_params
+        summary["non_trainable_params"] = non_trainable_params
+
+        layer_trainable_map = {
+            layer.name: bool(getattr(layer, "trainable", True))
+            for layer in compiled_model.layers
+        }
+        summary_layers = summary.get("layers", [])
+        for l_info in summary_layers:
+            l_name = l_info.get("layer_name") or l_info.get("name")
+            if l_name and l_name in layer_trainable_map:
+                l_info["trainable"] = layer_trainable_map[l_name]
+        summary["layers"] = summary_layers
+
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db_connection() as conn:
+            conn.execute(
+                """
+                UPDATE models
+                SET trainable_params = ?, non_trainable_params = ?, summary_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (trainable_params, non_trainable_params, json.dumps(summary), now, model_id),
+            )
+            conn.commit()
+
+    return SafeJSONResponse(content={
+        "success": True,
+        "model_id": model_id,
+        "name": model_record.get("name"),
+        "task_type": task_type,
+        "reset_method": reset_method,
+        "seed": seed,
+        "preserve_freeze_state": preserve_freeze_state,
+        "trainable_params": trainable_params,
+        "non_trainable_params": non_trainable_params,
+        "total_params": total_params,
+        "updated_at": now,
+        "summary": summary,
+    })
+
+
 # =====================================================================
 # Custom Layer CRUD Endpoints
 # =====================================================================

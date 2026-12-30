@@ -25,6 +25,10 @@ class TrainingConfig(BaseModel):
     )
     seed: Optional[int] = Field(default=42, ge=0)
     resume: bool = Field(default=False)
+    reset_weights: bool = Field(
+        default=False,
+        description="If True (and resume is False), re-initialize all model weights from scratch before training instead of continuing from saved weights.",
+    )
     frozen_layers: Optional[List[str]] = None
     idec_mode: bool = Field(default=False, description="Force or enable IDEC clustering training")
     n_clusters: int = Field(default=5, ge=2, le=100, description="Number of clusters for IDEC")
@@ -41,6 +45,8 @@ class TrainingConfig(BaseModel):
 
         effective_val = 0.0 if self.val_dataset_id else self.val_split
         effective_test = 0.0 if self.test_dataset_id else self.test_split
+        if self.resume and self.reset_weights:
+            raise ValueError("Cannot set both resume=True and reset_weights=True.")
         if (effective_val + effective_test) >= 1.0:
             raise ValueError(
                 f"val_split ({effective_val}) + test_split ({effective_test}) must be less than 1.0 "

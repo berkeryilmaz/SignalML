@@ -91,9 +91,10 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
         full_tools = await full_server.list_tools()
         full_names = {t.name for t in full_tools}
 
-        assert len(full_tools) == 98
-        assert len(full_names) == 98
+        assert len(full_tools) == 99
+        assert len(full_names) == 99
         assert "read_export_file" in full_names
+        assert "reset_model_weights" in full_names
         assert "split_dataset" in full_names
         assert "get_dataset_balance_preview" in full_names
         assert "balance_dataset" in full_names
@@ -138,6 +139,7 @@ def test_mcp_registry_and_read_only_mode(monkeypatch):
             "shuffle_dataset",
             "delete_dataset",
             "build_model",
+            "reset_model_weights",
             "delete_model",
             "start_training",
             "run_clustering",
@@ -375,6 +377,11 @@ def test_mcp_end_to_end_pipeline():
 
         # Unfreeze before training
         await _call_tool(mcp, "freeze_model_layers", {"model_id": model_id, "frozen_layers": []})
+
+        reset_res = await _call_tool(mcp, "reset_model_weights", {"model_id": model_id, "seed": 42})
+        assert reset_res["success"] is True
+        assert reset_res["model_id"] == model_id
+        assert reset_res["seed"] == 42
 
         py_code = await _call_tool(mcp, "export_model_python", {"model_id": model_id})
         assert "keras.Model" in py_code["code"]
@@ -903,7 +910,7 @@ def test_stdio_subprocess_mcp_transport():
                 assert init_res.serverInfo.name == "SignalML"
 
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 98
+                assert len(tools_res.tools) == 99
 
                 health_res = await session.call_tool("get_system_health", {})
                 assert health_res.isError is not True

@@ -220,16 +220,16 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 ## 7. Model Training (`/training`) & Evaluation (`/model-evaluation`)
 
 ### What It Does
-- **Training (`/training`):** Runs asynchronous background Keras training jobs with live loss/accuracy plots, live **Compute Device & Peak VRAM** telemetry, configurable **Final model weights** selection (`Restore best epoch weights` vs. `Keep final epoch weights`), deterministic seeds, stratified splits, checkpoint resumption, layer freezing, and optional IDEC deep clustering mode.
+- **Training (`/training`):** Runs asynchronous background Keras training jobs with live loss/accuracy plots, live **Compute Device & Peak VRAM** telemetry, configurable **Final model weights** selection (`Restore best epoch weights` vs. `Keep final epoch weights`), standalone **Reset weights** (`POST /api/models/{model_id}/reset_weights`) and pre-training **Reset weights before training** (`reset_weights`) options, deterministic seeds, stratified splits, checkpoint resumption, layer freezing, and optional IDEC deep clustering mode.
 - **Model Evaluation (`/model-evaluation`):** Inspects completed training runs, plots loss and metric curves, computes classification/regression validation metrics, and exports **Batch Predictions CSV** with original sample IDs and `export_only` metadata columns.
 
 ### Step-by-Step Instructions
 1. Open **Modeling → Training** (`/training`).
-2. Select model `TransientCNN_1D` and dataset `processed_waveforms`.
+2. Select model `TransientCNN_1D` and dataset `processed_waveforms` (optionally click **Reset weights** in the page header to re-initialize the model's saved weights and optimizer state from scratch via `POST /api/models/{model_id}/reset_weights` before configuring a fresh run).
 3. Configure training hyperparameters:
    - `epochs = 18`, `batch_size = 16`, `optimizer = adam`, `learning_rate = 0.003`
    - `val_split = 0.20`, `shuffle = true`, `stratify = true`, `seed = 42`
-   - *(Optional)* Enable **Early Stopping** (`patience = 5`) or select external pre-split validation/test datasets (`raw_sensor_val` / `raw_sensor_test`).
+   - *(Optional)* Enable **Early Stopping** (`patience = 5`), check **Reset weights before training** (`reset_weights`, mutually exclusive with **Resume Training**), or select external pre-split validation/test datasets (`raw_sensor_val` / `raw_sensor_test`).
    - Choose **Final model weights**: **`Restore best epoch weights (lowest val_loss / loss)`** (default, `restore_best_weights = true`) or **`Keep final epoch weights (end of training)`** (`restore_best_weights = false`).
 4. Click **Start Training** and monitor real-time epoch progress, loss, validation accuracy, and the live **Compute Device / Peak VRAM** badge (showing verified GPU model name + `Peak VRAM … MB` or `CPU`) until status shows **Completed**.
 5. Open **Analysis → Evaluation** (`/model-evaluation`), select `TransientCNN_1D`, and review the loss/accuracy curves, saved weights epoch (`weight_selection` / `#epoch`), compute device summary, and run metrics.
@@ -237,6 +237,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 
 ### Key Parameters & Tips
 - **Reproducibility:** Set an explicit `seed` (e.g., `42`) and enable `stratify` for imbalanced datasets.
+- **Saved Weight Continuity vs. Fresh Reset (`reset_weights`):** Clicking **Start Training** continues from the model's currently saved weights by default; check **Reset weights before training** (`reset_weights`) in Training Configuration or click **Reset weights** in the page header beforehand when you want to train from freshly initialized weights.
 - **Final Model Weights (`restore_best_weights`):** Works independently of **Early Stopping** across both standard Keras training and **IDEC** deep clustering training—so you can run all `N` epochs with Early Stopping disabled while still automatically restoring the best epoch's weights, or disable weight restoration to inspect the exact final-epoch state.
 - **Compute Device & Peak VRAM Telemetry:** Every training run records `execution_device`, `gpu_used`, `gpu_device_name`, and `gpu_memory_mb` (`current_mb` and `peak_mb`), persisting device provenance into SQLite history and downstream Experiment Records.
 - **Transfer Learning / Fine-Tuning:** Use **Resume Training** from checkpoints or freeze specific layers before fine-tuning on a new domain.

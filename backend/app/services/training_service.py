@@ -597,6 +597,97 @@ class TrainingService:
         return cancelled
 
     @classmethod
+    def has_active_job_for_model(cls, model_id: str) -> bool:
+        """Returns True if any pending or running job targets model_id."""
+        with cls._lock:
+            for job in cls._active_jobs.values():
+                if job.model_id == model_id:
+                    with job._lock:
+                        if job.status in ("pending", "running"):
+                            return True
+        return False
+
+    @classmethod
+    def reinitialize_model(
+        cls,
+        model: Optional[keras.Model],
+        model_record: Optional[Dict[str, Any]] = None,
+        preserve_freeze_state: bool = True,
+        seed: Optional[int] = None,
+    ) -> tuple[keras.Model, str]:
+        """Re-initializes all model weights via clone_model or graph rebuild fallback."""
+        if seed is not None:
+            apply_random_seed(seed)
+
+        custom_objs = _build_custom_objects(model_record)
+
+        frozen_names = set()
+        if preserve_freeze_state:
+            if model is not None:
+                frozen_names = {
+                    l.name
+                    for l in model.layers
+                    if not getattr(l, "trainable", True)
+                    and not isinstance(l, keras.layers.InputLayer)
+                }
+            elif model_record:
+                raw_summary = model_record.get("summary_json")
+                try:
+                    summary = json.loads(raw_summary) if isinstance(raw_summary, str) else (raw_summary or {})
+                except Exception:
+                    summary = {}
+                if isinstance(summary, dict):
+                    for l_info in summary.get("layers", []) or []:
+                        if isinstance(l_info, dict) and l_info.get("trainable") is False:
+                            l_name = l_info.get("layer_name") or l_info.get("name")
+                            if l_name:
+                                frozen_names.add(l_name)
+
+        fresh_model: Optional[keras.Model] = None
+        reset_method = "clone_model"
+
+        if model is not None:
+            try:
+                with keras.saving.custom_object_scope(custom_objs):
+                    fresh_model = keras.models.clone_model(model)
+            except Exception as exc:
+                logger.warning(
+                    "clone_model failed for model %s; falling back to rebuild_from_graph: %s",
+                    (model_record or {}).get("id"),
+                    exc,
+                )
+                fresh_model = None
+
+        if fresh_model is None and model_record:
+            raw_graph = model_record.get("graph_json")
+            if raw_graph:
+                try:
+                    graph_json = json.loads(raw_graph) if isinstance(raw_graph, str) else raw_graph
+                    if isinstance(graph_json, dict) and graph_json:
+                        fresh_model, _ = KerasModelBuilder.build_model(graph_json)
+                        reset_method = "rebuild_from_graph"
+                except Exception as exc:
+                    logger.warning(
+                        "rebuild_from_graph failed for model %s: %s",
+                        model_record.get("id"),
+                        exc,
+                    )
+                    fresh_model = None
+
+        if fresh_model is None:
+            raise ValueError("Unable to re-initialize model weights")
+
+        for layer in fresh_model.layers:
+            if isinstance(layer, keras.layers.InputLayer):
+                continue
+            if preserve_freeze_state:
+                layer.trainable = (layer.name not in frozen_names)
+            else:
+                layer.trainable = True
+
+        return fresh_model, reset_method
+
+    @classmethod
     def start_training(
         cls,
         project_id: str,
@@ -1110,6 +1201,10 @@ class TrainingService:
         restore_best_weights = bool(job.config.get("restore_best_weights", True))
         weights_epoch: Optional[int] = None
         weights_restored: bool = False
+        weights_reset_before_training: bool = False
+        reset_weights = bool(job.config.get("reset_weights", False))
+        saved_existing_loss = None
+        saved_compile_cfg = None
 
         with job._lock:
             if job.cancel_requested.is_set() or job.status == "stopped":
@@ -1172,6 +1267,8 @@ class TrainingService:
             model = keras.models.load_model(str(weights_path), custom_objects=_build_custom_objects(model_record))
 
             is_resumed = bool(job.config.get("resume", False))
+            if is_resumed and reset_weights:
+                raise ValueError("Cannot set both resume=True and reset_weights=True.")
             epoch_offset = 0
 
             if is_resumed:
@@ -1200,15 +1297,30 @@ class TrainingService:
                 with job._lock:
                     job.total_epochs = int(job.config.get("epochs", 20)) + epoch_offset
             else:
-                # Weight sanity check: if fresh training and loaded model has NaN weights, rebuild from graph
-                has_corrupt_weights = any(
-                    np.isnan(w).any() or np.isinf(w).any()
-                    for layer in model.layers
-                    for w in layer.get_weights()
-                )
-                if has_corrupt_weights:
-                    graph_json = json.loads(model_record.get("graph_json", "{}"))
-                    model, _ = KerasModelBuilder.build_model(graph_json)
+                if reset_weights:
+                    saved_existing_loss = getattr(model, "loss", None)
+                    try:
+                        saved_compile_cfg = model.get_compile_config() if hasattr(model, "get_compile_config") else None
+                    except Exception:
+                        saved_compile_cfg = None
+                    model, _ = cls.reinitialize_model(
+                        model,
+                        model_record=model_record,
+                        preserve_freeze_state=True,
+                        seed=None,
+                    )
+                    weights_reset_before_training = True
+                else:
+                    # Weight sanity check: if fresh training and loaded model has NaN weights, rebuild from graph
+                    has_corrupt_weights = any(
+                        np.isnan(w).any() or np.isinf(w).any()
+                        for layer in model.layers
+                        for w in layer.get_weights()
+                    )
+                    if has_corrupt_weights:
+                        graph_json = json.loads(model_record.get("graph_json", "{}"))
+                        model, _ = KerasModelBuilder.build_model(graph_json)
+                        weights_reset_before_training = True
 
             # Apply frozen_layers if provided
             frozen_layers = job.config.get("frozen_layers")
@@ -1655,7 +1767,7 @@ class TrainingService:
                         callbacks[0].y_val_var = float(np.var(y_vl_arr))
 
                 # Resolve loss, task type mode, and metrics before always recompiling (preserving weights)
-                existing_loss = getattr(model, "loss", None)
+                existing_loss = getattr(model, "loss", None) or saved_existing_loss
                 existing_loss_str = _loss_to_str(existing_loss)
                 requested_loss = job.config.get("loss")
                 if requested_loss is not None and str(requested_loss).strip().lower() != "auto":
@@ -1712,7 +1824,7 @@ class TrainingService:
                 loss_weights_cfg = None
                 if (requested_loss is None or str(requested_loss).strip().lower() == "auto") and isinstance(loss_name, (list, dict)):
                     try:
-                        compile_cfg = model.get_compile_config() if hasattr(model, "get_compile_config") else None
+                        compile_cfg = (model.get_compile_config() if hasattr(model, "get_compile_config") else None) or saved_compile_cfg
                         if isinstance(compile_cfg, dict) and compile_cfg.get("loss_weights") is not None:
                             loss_weights_cfg = compile_cfg["loss_weights"]
                     except Exception:
@@ -1873,6 +1985,7 @@ class TrainingService:
                 "restore_best_weights": restore_best_weights,
                 "weight_selection": "best_epoch" if restore_best_weights else "final_epoch",
                 "weights_restored": weights_restored,
+                "weights_reset_before_training": bool(weights_reset_before_training),
                 "weights_epoch": weights_epoch if weights_epoch is not None else (best_epoch if restore_best_weights else (completed_epochs or None)),
                 "elapsed_seconds": elapsed_seconds,
                 "execution_device": exec_device,

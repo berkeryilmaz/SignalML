@@ -322,6 +322,7 @@ def _derive_training_history_summary(
         "best_metric_value": best_metric_value,
         "weight_selection": weight_selection,
         "weights_epoch": weights_epoch,
+        "weights_reset_before_training": bool(persisted.get("weights_reset_before_training", cfg.get("reset_weights", False))),
         "metric_names": metric_keys,
         "epochs_table": epochs_table,
         "final_metrics": final_metrics,
@@ -1005,6 +1006,7 @@ class ExperimentRecordService:
                 "restore_best_weights": restore_best,
                 "weight_selection": "best_epoch" if restore_best else "final_epoch",
                 "resume": bool(cfg.get("resume", False)),
+                "reset_weights": bool(cfg.get("reset_weights", False)),
                 "idec_mode": bool(cfg.get("idec_mode", False)),
                 "callbacks": callbacks_info,
                 "split_configuration": {

@@ -12,6 +12,7 @@
     <div class="page-actions">
         <span id="train-compute-device-badge" class="badge badge-neutral" title="TensorFlow compute device">Checking device...</span>
         <button class="btn btn-danger" id="cancel-train-btn">Stop training</button>
+        <button class="btn btn-secondary" id="reset-weights-btn" title="Re-initialize all model weights to fresh initial values">{{ icon('refresh-cw') }} <span>Reset weights</span></button>
         <button class="btn btn-secondary" id="resume-train-btn">{{ icon('rotate-ccw') }} <span>Resume training</span></button>
         <button class="btn btn-primary" id="start-train-btn">{{ icon('play') }} <span>Start training</span></button>
     </div>
@@ -124,7 +125,7 @@
                     <option value="last">Keep final epoch weights (end of training)</option>
                 </select>
             </div>
-            <div class="row gap-4 text-xs">
+            <div class="row gap-4 text-xs flex-wrap">
                 <label class="check m-0">
                     <input type="checkbox" id="train-shuffle" checked>
                     <span>Shuffle samples</span>
@@ -132,6 +133,10 @@
                 <label class="check m-0" title="Preserve class proportions across Train/Val/Test splits (classification datasets)">
                     <input type="checkbox" id="train-stratify">
                     <span>Stratify split</span>
+                </label>
+                <label class="check m-0" title="Re-initialize model weights from scratch before starting training (ignored when resuming)">
+                    <input type="checkbox" id="train-reset-weights">
+                    <span>Reset weights before training</span>
                 </label>
             </div>
 
@@ -857,6 +862,7 @@
                 patience: 5,
                 restore_best_weights: (document.getElementById("train-weight-strategy")?.value || "best") === "best",
                 resume: Boolean(isResume),
+                reset_weights: isResume ? false : Boolean(document.getElementById("train-reset-weights")?.checked),
                 frozen_layers: getFrozenLayers(),
                 idec_mode: idecMode,
                 n_clusters: nClusters,
@@ -881,6 +887,60 @@
 
         document.getElementById("cancel-train-btn").onclick = () => {
             if (monitor) monitor.cancelJob();
+        };
+
+        document.getElementById("reset-weights-btn").onclick = async () => {
+            const modelId = document.getElementById("train-model-select").value;
+            if (!modelId) {
+                SignalML.toast("Please select a model first", "error");
+                return;
+            }
+            if (!window.confirm("Reset all weights for this model to fresh initial values? Previous training runs remain in history, but saved model weights will be overwritten.")) {
+                return;
+            }
+            const rawSeed = (document.getElementById("train-seed")?.value ?? "").trim();
+            let seedVal = null;
+            if (rawSeed !== "") {
+                const parsed = parseInt(rawSeed, 10);
+                if (!Number.isFinite(parsed) || parsed < 0) {
+                    SignalML.toast("Random seed must be a non-negative integer (or empty for random)", "error");
+                    return;
+                }
+                seedVal = parsed;
+            }
+            const opt = document.getElementById("train-opt")?.value || "adam";
+            const lr = Number(document.getElementById("train-lr")?.value) || 0.001;
+
+            const resetBtn = document.getElementById("reset-weights-btn");
+            resetBtn.disabled = true;
+            try {
+                const res = await fetch(`/api/models/${modelId}/reset_weights`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        seed: seedVal,
+                        preserve_freeze_state: true,
+                        optimizer: opt,
+                        learning_rate: lr
+                    })
+                });
+                const data = await SignalML.safeJson(res);
+                if (res.ok) {
+                    await loadModelLayers(modelId);
+                    SignalML.toast(
+                        seedVal !== null
+                            ? `Model weights reset (seed ${seedVal})`
+                            : "Model weights reset to fresh initial values",
+                        "success"
+                    );
+                } else {
+                    SignalML.toast((data && data.detail) || "Failed to reset model weights", "error");
+                }
+            } catch (e) {
+                SignalML.toast(`Error: ${e.message}`, "error");
+            } finally {
+                resetBtn.disabled = false;
+            }
         };
     }
 

@@ -417,6 +417,7 @@ class TrainingMonitor {
             const badgeCls = isBest ? "badge-success" : "badge-neutral";
             weightBadgeHtml = `<span class="badge ${badgeCls}">${this.escapeHtml(label)}</span>`;
         }
+        const freshWeightsBadgeHtml = ts.weights_reset_before_training ? '<span class="badge badge-info">Fresh Weights</span>' : "";
         const mem = (ts.gpu_memory_mb && typeof ts.gpu_memory_mb === "object") ? ts.gpu_memory_mb : null;
         const peakMbTxt = (mem && typeof mem.peak_mb === "number" && isFinite(mem.peak_mb))
             ? ` · Peak VRAM ${mem.peak_mb.toFixed(0)} MB`
@@ -444,16 +445,18 @@ class TrainingMonitor {
                     <div class="row gap-2 flex-wrap">
                         ${devicePillHtml}
                         ${weightBadgeHtml}
+                        ${freshWeightsBadgeHtml}
                         <span class="badge badge-mono">Seed: ${this.escapeHtml(seedTxt)}</span>
                         ${si.stratify_applied ? `<span class="badge badge-success">Stratified</span>` : ""}
                     </div>
                 </div>
             `;
-        } else if (weightBadgeHtml || devicePillHtml) {
+        } else if (weightBadgeHtml || devicePillHtml || freshWeightsBadgeHtml) {
             html += `
                 <div class="tile p-2 px-3 mb-4 row gap-2 flex-wrap text-xs">
                     ${devicePillHtml}
                     ${weightBadgeHtml}
+                    ${freshWeightsBadgeHtml}
                 </div>
             `;
         }
