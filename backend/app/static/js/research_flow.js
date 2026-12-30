@@ -87,6 +87,8 @@
         clusterLabelMap: {},
         selectedExportClusters: new Set(),
         exportAllClusters: true,
+        lastDagClick: { nodeId: null, time: 0 },
+        lastDagDblClick: { nodeId: null, time: 0 },
     };
 
     /* ------------------------------------------------------------------------
@@ -799,7 +801,7 @@
     function buildDagSvgContents(svgEl, layout, options = {}) {
         const pal = getPalette(options.forceTheme);
         const isExport = Boolean(options.isExport);
-        const isOrthogonal = state.mode === "isolated";
+        const isOrthogonal = true;
         const bgColor = options.backgroundColor || pal.surface1;
         const highlight = isExport ? null : computeConnectedPathSet(state.selectedNodeId, layout.edges);
 
@@ -931,8 +933,38 @@
         });
         viewport.appendChild(colsGroup);
 
-        // 2. Edges (rectangular orthogonal in Isolated mode; obstacle-aware cubic Bézier in Overview mode)
+        // 2. Edges (100% rectangular 90-degree orthogonal connectors in Overview + Isolated modes)
         const edgesGroup = createSvgEl("g", { class: "rf-edges-layer" });
+        const getObstructedMaxY = (e) => {
+            if (e.src.colIdx === e.tgt.colIdx) return null;
+            const colSpan = Math.abs(e.tgt.colIdx - e.src.colIdx);
+            if (colSpan < 2) return null;
+            const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
+            const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
+            const y1 = e.src.y + e.src.h / 2;
+            const y2 = e.tgt.y + e.tgt.h / 2;
+            const bandTop = Math.min(y1, y2) - 18;
+            const bandBot = Math.max(y1, y2) + 18;
+            const midNodes = layout.nodes.filter((nd) => nd.colIdx > minCol && nd.colIdx < maxCol);
+            const hits = midNodes.some((nd) => nd.y <= bandBot && nd.y + nd.h >= bandTop);
+            if (hits && midNodes.length > 0) {
+                return Math.max(...midNodes.map((nd) => nd.y + nd.h));
+            }
+            return null;
+        };
+
+        // Pre-count non-obstructed cross-stage edges per (minCol, maxCol) gap to stagger parallel vertical segments
+        const gapTotals = new Map();
+        const gapCursors = new Map();
+        layout.edges.forEach((e) => {
+            if (e.src.colIdx === e.tgt.colIdx) return;
+            if (getObstructedMaxY(e) !== null) return;
+            const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
+            const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
+            const gapKey = `${minCol}:${maxCol}`;
+            gapTotals.set(gapKey, (gapTotals.get(gapKey) || 0) + 1);
+        });
+
         let skipLaneIdx = 0;
         layout.edges.forEach((e) => {
             const isHighlighted = highlight ? highlight.edges.has(e.id) : false;
@@ -963,17 +995,10 @@
                     const y1 = e.src.y + e.src.h / 2;
                     const x2 = e.tgt.x + e.tgt.w;
                     const y2 = e.tgt.y + e.tgt.h / 2;
-                    if (isOrthogonal) {
-                        const ox = x1 + 28;
-                        pathD = `M ${x1} ${y1} L ${ox} ${y1} L ${ox} ${y2} L ${x2} ${y2}`;
-                        midX = ox;
-                        midY = (y1 + y2) / 2;
-                    } else {
-                        const loopX = x1 + 32;
-                        pathD = `M ${x1} ${y1} C ${loopX} ${y1}, ${loopX} ${y2}, ${x2} ${y2}`;
-                        midX = loopX - 4;
-                        midY = (y1 + y2) / 2;
-                    }
+                    const ox = x1 + 28;
+                    pathD = `M ${x1} ${y1} L ${ox} ${y1} L ${ox} ${y2} L ${x2} ${y2}`;
+                    midX = ox;
+                    midY = (y1 + y2) / 2;
                 }
             } else {
                 const forward = e.tgt.x >= e.src.x;
@@ -981,21 +1006,9 @@
                 const y1 = e.src.y + e.src.h / 2;
                 const x2 = forward ? e.tgt.x : e.tgt.x + e.tgt.w;
                 const y2 = e.tgt.y + e.tgt.h / 2;
-                const colSpan = Math.abs(e.tgt.colIdx - e.src.colIdx);
 
                 // Check if intermediate stage cards obstruct a direct horizontal path
-                let obstructedMaxY = null;
-                if (colSpan >= 2) {
-                    const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
-                    const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
-                    const bandTop = Math.min(y1, y2) - 18;
-                    const bandBot = Math.max(y1, y2) + 18;
-                    const midNodes = layout.nodes.filter((nd) => nd.colIdx > minCol && nd.colIdx < maxCol);
-                    const hits = midNodes.some((nd) => nd.y <= bandBot && nd.y + nd.h >= bandTop);
-                    if (hits && midNodes.length > 0) {
-                        obstructedMaxY = Math.max(...midNodes.map((nd) => nd.y + nd.h));
-                    }
-                }
+                const obstructedMaxY = getObstructedMaxY(e);
 
                 if (obstructedMaxY !== null) {
                     const laneY = Math.max(obstructedMaxY, Math.max(e.src.y + e.src.h, e.tgt.y + e.tgt.h)) + 20 + skipLaneIdx * 16;
@@ -1004,28 +1017,30 @@
                     const sy = e.src.y + e.src.h;
                     const tx = e.tgt.x + e.tgt.w / 2;
                     const ty = e.tgt.y + e.tgt.h + 2;
-                    if (isOrthogonal) {
-                        pathD = `M ${sx} ${sy} L ${sx} ${laneY} L ${tx} ${laneY} L ${tx} ${ty}`;
-                        midX = (sx + tx) / 2;
-                        midY = laneY - 8;
+                    pathD = `M ${sx} ${sy} L ${sx} ${laneY} L ${tx} ${laneY} L ${tx} ${ty}`;
+                    midX = (sx + tx) / 2;
+                    midY = laneY - 8;
+                } else {
+                    const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
+                    const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
+                    const gapKey = `${minCol}:${maxCol}`;
+                    const totalInGap = gapTotals.get(gapKey) || 1;
+                    const slotIdx = gapCursors.get(gapKey) || 0;
+                    gapCursors.set(gapKey, slotIdx + 1);
+
+                    const loX = Math.min(x1, x2) + 14;
+                    const hiX = Math.max(x1, x2) - 14;
+                    const baseMidX = (x1 + x2) / 2;
+                    if (totalInGap > 1 && hiX > loX) {
+                        const span = hiX - loX;
+                        const step = Math.min(12, span / Math.max(1, totalInGap - 1));
+                        const startX = baseMidX - (step * (totalInGap - 1)) / 2;
+                        midX = Math.max(loX, Math.min(hiX, startX + slotIdx * step));
                     } else {
-                        const c1y = laneY;
-                        const c2y = laneY;
-                        pathD = `M ${sx} ${sy} C ${sx} ${c1y}, ${tx} ${c2y}, ${tx} ${ty}`;
-                        midX = (sx + tx) / 2;
-                        midY = laneY - 6;
+                        midX = baseMidX;
                     }
-                } else if (isOrthogonal) {
-                    midX = (x1 + x2) / 2;
                     midY = (y1 + y2) / 2;
                     pathD = `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}`;
-                } else {
-                    const dx = Math.max(40, Math.abs(x2 - x1) * 0.48);
-                    const c1x = forward ? x1 + dx : x1 - dx;
-                    const c2x = forward ? x2 - dx : x2 + dx;
-                    pathD = `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
-                    midX = (x1 + x2) / 2;
-                    midY = (y1 + y2) / 2;
                 }
             }
 
@@ -1286,16 +1301,34 @@
         applyViewportTransform();
     }
 
-    async function onDagNodeClick(node) {
+    function onDagNodeClick(node) {
         if (!node) return;
+        const now = Date.now();
+        if (state.lastDagClick.nodeId === node.id && (now - state.lastDagClick.time) <= 380) {
+            state.lastDagClick = { nodeId: null, time: 0 };
+            onDagNodeDblClick(node);
+            return;
+        }
+        state.lastDagClick = { nodeId: node.id, time: now };
         state.selectedNodeId = node.id;
         renderInspector(node);
         renderActiveGraph(false);
+    }
+
+    async function onDagNodeDblClick(node) {
+        if (!node) return;
+        const now = Date.now();
+        if (state.lastDagDblClick.nodeId === node.id && (now - state.lastDagDblClick.time) <= 400) {
+            return;
+        }
+        state.lastDagDblClick = { nodeId: node.id, time: now };
+        state.selectedNodeId = node.id;
+        renderInspector(node);
 
         if (VALID_LINEAGE_TYPES.has(node.entity_type) && node.entity_id) {
-            if (state.activeEntityType !== node.entity_type || state.activeEntityId !== node.entity_id) {
-                await selectTargetEntity(node.entity_type, node.entity_id, { autoFit: false });
-            }
+            state.mode = "isolated";
+            syncModeButtonsUI();
+            await selectTargetEntity(node.entity_type, node.entity_id, { autoFit: true });
         }
     }
 
@@ -2031,6 +2064,21 @@
         return out.length > 0 ? out : ["mean"];
     }
 
+    function formatClusterProfileLabel(p, isTr) {
+        const rawLbl = String(p && p.label ? p.label : "").trim();
+        const isNoise = Boolean(p && p.is_noise) || (p && p.cluster_id === -1) || /^(noise|gürültü)/i.test(rawLbl);
+        if (isNoise) {
+            if (!rawLbl) {
+                return isTr ? "Gürültü (-1)" : "Noise (-1)";
+            }
+            if (isTr && /^noise(\s*\(-1\))?$/i.test(rawLbl)) {
+                return "Gürültü (-1)";
+            }
+            return rawLbl;
+        }
+        return rawLbl || `Cluster ${p.cluster_id}`;
+    }
+
     function buildClusterWaveformsSvgHtml(profilesInfo, isTr, figNum, clName, opts = {}) {
         const profiles = Array.isArray(profilesInfo && profilesInfo.profiles) ? profilesInfo.profiles : [];
         const plottable = profiles.filter((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0);
@@ -2056,6 +2104,7 @@
         const showStd = Boolean(opts.showStd !== undefined ? opts.showStd : state.waveformShowStd) && hasStdData;
 
         const COLORS = ["#1e40af", "#b91c1c", "#15803d", "#b45309", "#6d28d9", "#0f766e", "#be185d", "#374151"];
+        const NOISE_COLOR = "#64748b";
         const xIndices = Array.isArray(profilesInfo.x_axis_indices) ? profilesInfo.x_axis_indices : null;
 
         const extractPts = (wfArr) => {
@@ -2071,7 +2120,10 @@
             return pts;
         };
 
-        const seriesList = plottable.map((p, idx) => {
+        let colorIdx = 0;
+        const seriesList = plottable.map((p) => {
+            const isNoise = Boolean(p.is_noise) || p.cluster_id === -1 || /^(noise|gürültü)/i.test(String(p.label || "").trim());
+            const color = isNoise ? NOISE_COLOR : COLORS[colorIdx++ % COLORS.length];
             const curves = {};
             activeStats.forEach((st) => {
                 const rawArr = st === "median"
@@ -2105,7 +2157,8 @@
 
             return {
                 profile: p,
-                color: COLORS[idx % COLORS.length],
+                isNoise,
+                color,
                 curves,
                 stdBand,
             };
@@ -2263,7 +2316,7 @@
                 const lx = padL + col * colW;
                 const ly = 15 + row * 16;
                 const p = s.profile;
-                const baseLbl = p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`);
+                const baseLbl = formatClusterProfileLabel(p, isTr);
                 const legTxt = truncateText(`${baseLbl} (n=${Number(p.sample_count || 0)})`, 22);
                 legendSvg += `<line x1="${lx}" y1="${ly - 3.5}" x2="${lx + 16}" y2="${ly - 3.5}" stroke="${s.color}" stroke-width="2.2"/>`;
                 legendSvg += `<text x="${lx + 21}" y="${ly}" font-size="10.2" font-family="Inter, sans-serif" fill="currentColor">${esc(legTxt)}</text>`;
@@ -2300,7 +2353,7 @@
 
             const cellsHtml = seriesList.map((s) => {
                 const p = s.profile;
-                const baseLbl = p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`);
+                const baseLbl = formatClusterProfileLabel(p, isTr);
                 const headTxt = `${baseLbl} (n=${Number(p.sample_count || 0)})`;
 
                 let cyMin = globalYMin;
@@ -3514,7 +3567,7 @@
                         ? ["Küme", "N", "Ort. ± SS", "RMS ± SS", "Tepe |x| ± SS", "Min / Maks", "Tepe İnd."]
                         : ["Cluster", "N", "Mean ± SD", "RMS ± SD", "Peak |x| ± SD", "Min / Max", "Peak Idx"];
                     const pRows = spInfo.profiles.map((p) => [
-                        p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`),
+                        formatClusterProfileLabel(p, isTr),
                         Number(p.sample_count || 0).toLocaleString("en-US"),
                         fmtPm(p.mean_val, p.mean_val_std),
                         fmtPm(p.rms_mean, p.rms_std),
@@ -4628,6 +4681,24 @@
         });
         document.getElementById("rf-export-svg-btn")?.addEventListener("click", exportDagSvg);
         document.getElementById("rf-export-png-btn")?.addEventListener("click", exportDagPng2x);
+
+        // Delegated dblclick on SVG DAG nodes to isolate lineage
+        const dagSvg = document.getElementById("rf-dag-svg");
+        if (dagSvg) {
+            dagSvg.addEventListener("dblclick", (evt) => {
+                const nodeEl = evt.target && evt.target.closest ? evt.target.closest(".rf-dag-node[data-node-id]") : null;
+                if (!nodeEl) return;
+                evt.stopPropagation();
+                const nodeId = nodeEl.getAttribute("data-node-id");
+                if (!nodeId) return;
+                const matchedNode = (state.layout && Array.isArray(state.layout.nodes) ? state.layout.nodes : []).find(
+                    (nd) => nd.id === nodeId
+                );
+                if (matchedNode) {
+                    onDagNodeDblClick(matchedNode);
+                }
+            });
+        }
 
         // SVG Pan & Wheel Zoom
         const stageWrap = document.getElementById("rf-dag-stage-wrap");
