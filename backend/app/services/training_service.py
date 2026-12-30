@@ -517,7 +517,7 @@ class CancelCallback(keras.callbacks.Callback):
                 if np.isfinite(monitored_f) and monitored_f < self.best_metric_value:
                     self.best_metric_value = monitored_f
                     self.best_epoch = actual_epoch
-                    if self.track_best_weights:
+                    if self.track_best_weights and callable(getattr(self.model, "get_weights", None)):
                         self.best_weights = [np.array(w, copy=True) for w in self.model.get_weights()]
             except (TypeError, ValueError):
                 pass
