@@ -364,6 +364,18 @@ class TrainingMonitor {
                 <div class="card-title">Model Evaluation Metrics</div>
         `;
 
+        const ts = (evalData.training_summary && typeof evalData.training_summary === "object")
+            ? evalData.training_summary
+            : null;
+        let weightBadgeHtml = "";
+        if (ts && ts.weight_selection) {
+            const isBest = ts.weight_selection === "best_epoch";
+            const epSuffix = ts.weights_epoch != null ? ` (#${ts.weights_epoch})` : "";
+            const label = isBest ? `Weights: Best Epoch${epSuffix}` : `Weights: Final Epoch${epSuffix}`;
+            const badgeCls = isBest ? "badge-success" : "badge-neutral";
+            weightBadgeHtml = `<span class="badge ${badgeCls}">${this.escapeHtml(label)}</span>`;
+        }
+
         if (evalData.split_info && typeof evalData.split_info === "object") {
             const si = evalData.split_info;
             const evalOn = String(si.evaluated_on || evalData.evaluated_on || "val").toUpperCase();
@@ -378,10 +390,17 @@ class TrainingMonitor {
                             · Test: <strong>${si.test_count ?? 0}</strong> (${Math.round((si.test_ratio || 0) * 100)}%)
                         </span>
                     </div>
-                    <div class="row gap-2">
+                    <div class="row gap-2 flex-wrap">
+                        ${weightBadgeHtml}
                         <span class="badge badge-mono">Seed: ${this.escapeHtml(seedTxt)}</span>
                         ${si.stratify_applied ? `<span class="badge badge-success">Stratified</span>` : ""}
                     </div>
+                </div>
+            `;
+        } else if (weightBadgeHtml) {
+            html += `
+                <div class="tile p-2 px-3 mb-4 row gap-2 flex-wrap text-xs">
+                    ${weightBadgeHtml}
                 </div>
             `;
         }

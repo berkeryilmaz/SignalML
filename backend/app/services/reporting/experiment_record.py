@@ -300,6 +300,16 @@ def _derive_training_history_summary(
         except Exception:
             elapsed = None
 
+    restore_best = bool(
+        persisted.get("restore_best_weights")
+        if persisted.get("restore_best_weights") is not None
+        else cfg.get("restore_best_weights", True)
+    )
+    weight_selection = persisted.get("weight_selection") or ("best_epoch" if restore_best else "final_epoch")
+    weights_epoch = persisted.get("weights_epoch")
+    if weights_epoch is None:
+        weights_epoch = best_epoch if weight_selection == "best_epoch" else (completed_epochs or None)
+
     return {
         "training_run_id": str(tr_row["id"]),
         "model_id": str(tr_row.get("model_id") or ""),
@@ -310,6 +320,8 @@ def _derive_training_history_summary(
         "best_epoch": best_epoch,
         "best_metric_name": best_metric_name,
         "best_metric_value": best_metric_value,
+        "weight_selection": weight_selection,
+        "weights_epoch": weights_epoch,
         "metric_names": metric_keys,
         "epochs_table": epochs_table,
         "final_metrics": final_metrics,
@@ -950,13 +962,14 @@ class ExperimentRecordService:
                 eval_res = {}
 
             split_info = eval_res.get("split_info") if isinstance(eval_res.get("split_info"), dict) else {}
+            restore_best = bool(cfg.get("restore_best_weights", True))
             callbacks_info: List[Dict[str, Any]] = []
             if cfg.get("early_stopping"):
                 callbacks_info.append({
                     "name": "EarlyStopping",
                     "patience": cfg.get("patience", 5),
                     "monitor": "val_loss" if (cfg.get("val_split") or cfg.get("val_dataset_id")) else "loss",
-                    "restore_best_weights": True,
+                    "restore_best_weights": restore_best,
                 })
             if cfg.get("frozen_layers"):
                 callbacks_info.append({
@@ -983,6 +996,8 @@ class ExperimentRecordService:
                 "seed": tr_seed,
                 "shuffle": cfg.get("shuffle"),
                 "metrics": cfg.get("metrics"),
+                "restore_best_weights": restore_best,
+                "weight_selection": "best_epoch" if restore_best else "final_epoch",
                 "resume": bool(cfg.get("resume", False)),
                 "idec_mode": bool(cfg.get("idec_mode", False)),
                 "callbacks": callbacks_info,

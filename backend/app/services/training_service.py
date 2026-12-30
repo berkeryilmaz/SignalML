@@ -385,6 +385,8 @@ class CancelCallback(keras.callbacks.Callback):
         is_idec: bool = False,
         initial_epoch_applied: bool = False,
         best_checkpoint_path: Optional[Path] = None,
+        monitor_metric: str = "val_loss",
+        track_best_weights: bool = True,
     ):
         super().__init__()
         self.job = job
@@ -395,6 +397,11 @@ class CancelCallback(keras.callbacks.Callback):
         self.is_idec = is_idec
         self.initial_epoch_applied = initial_epoch_applied
         self.best_checkpoint_path = Path(best_checkpoint_path) if best_checkpoint_path is not None else None
+        self.monitor_metric: str = monitor_metric
+        self.track_best_weights: bool = bool(track_best_weights)
+        self.best_metric_value: float = float("inf")
+        self.best_epoch: Optional[int] = None
+        self.best_weights: Optional[List[np.ndarray]] = None
         self.best_val_loss: float = float("inf")
         self.completed_epochs: int = 0
         self.cancelled_mid_epoch: bool = False
@@ -487,6 +494,20 @@ class CancelCallback(keras.callbacks.Callback):
             return
 
         self.completed_epochs += 1
+
+        monitored_raw = logs.get(self.monitor_metric)
+        if monitored_raw is None and self.monitor_metric != "loss":
+            monitored_raw = logs.get("loss")
+        if monitored_raw is not None:
+            try:
+                monitored_f = float(monitored_raw)
+                if np.isfinite(monitored_f) and monitored_f < self.best_metric_value:
+                    self.best_metric_value = monitored_f
+                    self.best_epoch = actual_epoch
+                    if self.track_best_weights:
+                        self.best_weights = [np.array(w, copy=True) for w in self.model.get_weights()]
+            except (TypeError, ValueError):
+                pass
 
         val_loss_raw = logs.get("val_loss")
         if self.best_checkpoint_path is not None and val_loss_raw is not None:
@@ -1073,6 +1094,9 @@ class TrainingService:
         encoder = None
         ae_model = None
         tf_acquired = False
+        restore_best_weights = bool(job.config.get("restore_best_weights", True))
+        weights_epoch: Optional[int] = None
+        weights_restored: bool = False
 
         with job._lock:
             if job.cancel_requested.is_set() or job.status == "stopped":
@@ -1266,6 +1290,7 @@ class TrainingService:
             callbacks = [cancel_cb]
 
             if is_idec:
+                cancel_cb.track_best_weights = False
                 recon_out_idx = 1 - clustering_out_idx
                 gamma = float(job.config.get("gamma", 0.1))
                 pretrain_epochs = int(job.config.get("pretrain_epochs", 5))
@@ -1386,7 +1411,9 @@ class TrainingService:
                 patience = int(job.config.get("patience", 5))
                 best_monitor_loss = float("inf")
                 wait_patience = 0
+                best_tracked_loss = float("inf")
                 best_weights = None
+                best_weights_epoch: Optional[int] = None
 
                 current_epoch = epoch_offset
                 target_total_epochs = epoch_offset + epochs
@@ -1447,29 +1474,40 @@ class TrainingService:
                             while len(job.history["val_accuracy"]) < cur_ep:
                                 job.history["val_accuracy"].append(round(cl_conf_val, 4) if cl_conf_val is not None else None)
 
-                        # Early stopping check
+                        # Early stopping / best-weight check
                         current_loss = None
                         if val_data is not None and "val_loss" in job.history and job.history["val_loss"]:
                             current_loss = job.history["val_loss"][-1]
                         elif "loss" in job.history and job.history["loss"]:
                             current_loss = job.history["loss"][-1]
 
+                    if restore_best_weights and current_loss is not None and np.isfinite(current_loss):
+                        if current_loss < best_tracked_loss:
+                            best_tracked_loss = current_loss
+                            best_weights = [np.array(w, copy=True) for w in model.get_weights()]
+                            best_weights_epoch = cur_ep
+
                     if early_stopping and current_loss is not None and np.isfinite(current_loss):
                         if current_loss < best_monitor_loss - 1e-4:
                             best_monitor_loss = current_loss
                             wait_patience = 0
-                            best_weights = model.get_weights()
                         else:
                             wait_patience += step
                             if wait_patience >= patience:
-                                if best_weights is not None:
-                                    model.set_weights(best_weights)
                                 break
 
                     current_epoch = next_epoch
 
                 if job.status == "failed":
                     return
+
+                if restore_best_weights and best_weights is not None:
+                    model.set_weights(best_weights)
+                    weights_epoch = best_weights_epoch
+                    weights_restored = True
+                else:
+                    weights_epoch = job.current_epoch if job.current_epoch > 0 else None
+                    weights_restored = False
 
                 # 5. Rich IDEC Evaluation Metrics (prefer held-out test set, then val, then train)
                 eval_X = X_test if X_test is not None else (X_val if X_val is not None else X_train)
@@ -1659,13 +1697,16 @@ class TrainingService:
                     loss_weights=loss_weights_cfg,
                 )
 
+                monitor = "val_loss" if validation_data is not None else "loss"
+                cancel_cb.monitor_metric = monitor
+                cancel_cb.track_best_weights = restore_best_weights
+
                 if job.config.get("early_stopping", False):
                     patience = int(job.config.get("patience", 5))
-                    monitor = "val_loss" if validation_data is not None else "loss"
                     callbacks.append(keras.callbacks.EarlyStopping(
                         monitor=monitor,
                         patience=patience,
-                        restore_best_weights=True
+                        restore_best_weights=False
                     ))
 
                 model.fit(
@@ -1681,6 +1722,14 @@ class TrainingService:
 
                 if job.status == "failed":
                     return
+
+                if restore_best_weights and cancel_cb.best_weights is not None:
+                    model.set_weights(cancel_cb.best_weights)
+                    weights_epoch = cancel_cb.best_epoch
+                    weights_restored = True
+                else:
+                    weights_epoch = job.current_epoch if job.current_epoch > 0 else None
+                    weights_restored = False
 
                 # Run evaluation on held-out test set if present, else validation set, else training set
                 if X_test is not None:
@@ -1787,6 +1836,10 @@ class TrainingService:
                 "best_epoch": best_epoch,
                 "best_metric_name": best_metric_name,
                 "best_metric_value": best_metric_value,
+                "restore_best_weights": restore_best_weights,
+                "weight_selection": "best_epoch" if restore_best_weights else "final_epoch",
+                "weights_restored": weights_restored,
+                "weights_epoch": weights_epoch if weights_epoch is not None else (best_epoch if restore_best_weights else (completed_epochs or None)),
                 "elapsed_seconds": elapsed_seconds,
             }
             final_eval["execution_environment"] = collect_execution_environment()

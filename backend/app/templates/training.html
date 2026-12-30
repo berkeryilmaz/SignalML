@@ -116,6 +116,13 @@
                     </select>
                 </div>
             </div>
+            <div class="form-group">
+                <label class="form-label" for="train-weight-strategy">Final model weights</label>
+                <select id="train-weight-strategy" class="form-control">
+                    <option value="best" selected>Restore best epoch weights (lowest val_loss / loss)</option>
+                    <option value="last">Keep final epoch weights (end of training)</option>
+                </select>
+            </div>
             <div class="row gap-4 text-xs">
                 <label class="check m-0">
                     <input type="checkbox" id="train-shuffle" checked>
@@ -807,6 +814,7 @@
                 stratify: stratifyVal,
                 early_stopping: document.getElementById("train-es").value === "true",
                 patience: 5,
+                restore_best_weights: (document.getElementById("train-weight-strategy")?.value || "best") === "best",
                 resume: Boolean(isResume),
                 frozen_layers: getFrozenLayers(),
                 idec_mode: idecMode,
