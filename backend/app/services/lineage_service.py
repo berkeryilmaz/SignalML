@@ -322,7 +322,7 @@ class LineageService:
         )
         reset_timestamps = LineageService._extract_model_reset_timestamps(model_row)
 
-        # Explicit non-empty pin: walk backwards along contiguous resume chain
+        # Explicit non-empty pin: walk backwards along all contributing runs until a weight-reset boundary
         if pin is not None:
             idx: Optional[int] = None
             for i, r in enumerate(sorted_runs):
@@ -334,11 +334,7 @@ class LineageService:
                 curr_idx = idx
                 while curr_idx > 0:
                     curr = sorted_runs[curr_idx]
-                    curr_cfg = _safe_json_loads(curr.get("config_json"), {})
-                    if (
-                        not (isinstance(curr_cfg, dict) and bool(curr_cfg.get("resume", False)))
-                        or LineageService._is_reset_training_run(curr)
-                    ):
+                    if LineageService._is_reset_training_run(curr):
                         break
                     prev_idx: Optional[int] = None
                     for j in range(curr_idx - 1, -1, -1):

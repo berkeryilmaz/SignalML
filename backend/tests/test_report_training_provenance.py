@@ -572,3 +572,57 @@ def test_duplicate_project_clones_training_runs_and_isolates_provenance(tmp_path
     assert [m["id"] for m in orig_models_after] == [orig_model_id]
     orig_summary = json.loads(orig_models_after[0]["summary_json"] or "{}")
     assert not orig_summary.get("last_weights_reset_at")
+
+
+def test_continued_training_on_new_dataset_without_reset_includes_both_runs(tmp_path: Path):
+    """
+    Test 7: Continuing training on a new dataset via Start training (resume=False,
+    reset_weights=False) without resetting weights builds on Run 1's weights, so
+    post-Run-2 reports include BOTH [run1_id, run2_id] while pre-Run-2 reports keep
+    ONLY [run1_id].
+    """
+    proj_id = _create_project("ContinueNewDataset")
+    ds_a_id = _create_classification_dataset(tmp_path, proj_id, "ds_a")
+    ds_b_id = _create_classification_dataset(tmp_path, proj_id, "ds_b")
+    model_id, layer_name, _ = _build_and_register_mlp(proj_id, name="ContinueNet")
+
+    run1_id = _run_training(
+        proj_id,
+        model_id,
+        ds_a_id,
+        epochs=2,
+        learning_rate=0.01,
+        optimizer="sgd",
+        reset_weights=False,
+        resume=False,
+        seed=1,
+    )
+    _, c1_id = _extract_and_cluster(proj_id, model_id, ds_a_id, layer_name)
+
+    run2_id = _run_training(
+        proj_id,
+        model_id,
+        ds_b_id,
+        epochs=3,
+        learning_rate=0.002,
+        optimizer="adam",
+        reset_weights=False,
+        resume=False,
+        seed=2,
+    )
+    _, c2_id = _extract_and_cluster(proj_id, model_id, ds_b_id, layer_name)
+
+    # Clustering 1 (taken after Run 1, before Run 2) includes ONLY Run 1
+    lin_c1 = LineageService.get_entity_lineage("clustering", c1_id)
+    rec_c1 = ExperimentRecordService.build_experiment_record("clustering", c1_id)
+    assert _lineage_training_run_ids(lin_c1) == [run1_id]
+    assert [r["training_run_id"] for r in rec_c1["sections"]["training_configuration"]["runs"]] == [run1_id]
+
+    # Clustering 2 (taken after non-reset Run 2 on Dataset B) includes BOTH Run 1 and Run 2
+    lin_c2 = LineageService.get_entity_lineage("clustering", c2_id)
+    rec_c2 = ExperimentRecordService.build_experiment_record("clustering", c2_id)
+    assert _lineage_training_run_ids(lin_c2) == [run1_id, run2_id]
+    assert [r["training_run_id"] for r in rec_c2["sections"]["training_configuration"]["runs"]] == [run1_id, run2_id]
+    assert [r["dataset_id"] for r in rec_c2["sections"]["training_configuration"]["runs"]] == [ds_a_id, ds_b_id]
+    assert [r["training_run_id"] for r in rec_c2["sections"]["training_history"]["runs"]] == [run1_id, run2_id]
+
