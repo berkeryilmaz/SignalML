@@ -52,7 +52,7 @@ def register_training_tools(mcp: FastMCP) -> None:
         pretrain_epochs: int = 5,
         update_interval: int = 1,
     ) -> Dict[str, Any]:
-        """Starts asynchronous model training in a background worker thread with configurable train/val/test splits (or optional external val/test datasets) and deterministic seed."""
+        """Starts asynchronous model training in a background worker thread with configurable train/val/test splits (or optional external val/test datasets), deterministic seed, and final weight selection via restore_best_weights (True to restore best-epoch weights with lowest val_loss/loss, False to keep final-epoch weights; operates independently of early_stopping across both standard Keras and IDEC deep clustering training)."""
 
         def _do_start() -> Dict[str, Any]:
             cfg = TrainingConfig(
@@ -87,7 +87,7 @@ def register_training_tools(mcp: FastMCP) -> None:
         return await run_sync(_do_start)
 
     async def get_training_status(job_id: str) -> Dict[str, Any]:
-        """Returns live or persisted training progress, loss/metric history, and evaluation results."""
+        """Returns live or persisted training progress, loss/metric history, evaluation results, compute device & VRAM telemetry (execution_device, gpu_used, gpu_device_name, and evaluation.training_summary.gpu_memory_mb), and weight restoration summary (weight_selection, weights_epoch, restore_best_weights)."""
         return await run_sync(api_training.get_training_status, job_id)
 
     async def cancel_training(job_id: str) -> Dict[str, Any]:

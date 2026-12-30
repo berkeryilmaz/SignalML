@@ -53,7 +53,7 @@ def register_lineage_tools(mcp: FastMCP) -> None:
         lang: str = "en",
         include_markdown: bool = True,
     ) -> Dict[str, Any]:
-        """Returns the full 11-section academic ML Experiment Record (Dataset Provenance, Preprocessing, Model Architecture, Training Config & History, Model Artifact, Feature Extraction, Dimensionality Reduction, Clustering Config, Evaluation, Execution Environment) in EN or TR."""
+        """Returns the full 14-section task-aware academic ML Experiment Record (1. Experiment Identification, 2. Executive Summary, 3. Dataset Reference, 4. Preprocessing Configuration, 5. Model Architecture, 6. Training Configuration, 7. Training History, 8. Feature Extraction, 9. Dimensionality Reduction, 10. Clustering / Prediction / Analysis with noise-inclusive (-1) cluster signal profiles [mean_waveform, median_waveform, mode_waveform, std_waveform], 11. Evaluation, 12. Execution Environment, 13. Artifacts & Reproducibility, 14. Limitations & Notes) in EN or TR."""
 
         def _run() -> Dict[str, Any]:
             res = ExperimentRecordService.build_experiment_record(
@@ -81,7 +81,7 @@ def register_lineage_tools(mcp: FastMCP) -> None:
         waveform_stats: Optional[List[str]] = None,
         waveform_show_std: bool = False,
     ) -> Dict[str, Any]:
-        """Exports either the Academic Methods & Provenance report ('methods') or the ML Experiment Record ('experiment_record') as PDF, Markdown, or JSON (in 'en' or 'tr') to EXPORTS_DIR. Supports overlay/grid cluster waveform layouts for Experiment Record PDFs."""
+        """Exports either the Academic Methods & Provenance report ('methods') or the 14-section ML Experiment Record ('experiment_record') as PDF, Markdown, or JSON (in 'en' or 'tr') to EXPORTS_DIR. For 'experiment_record' PDFs, supports noise-inclusive (-1) cluster signal waveform rendering with all-solid cluster lines via waveform_layout ('overlay' or 'grid'), waveform_grid_cols (1..12), waveform_shared_y (bool), waveform_stats (multi-selectable subset of ['mean', 'median', 'mode'], default ['mean']), and waveform_show_std (bool, +-1 sigma band)."""
 
         def _run() -> Dict[str, Any]:
             kind = str(report_kind or "experiment_record").strip().lower()

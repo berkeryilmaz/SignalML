@@ -41,6 +41,10 @@ If NVIDIA drivers and NVIDIA Container Toolkit are installed on the host:
 docker compose -f compose.yaml -f compose.gpu.yaml up --build
 ```
 
+- **Hardened CUDA/XLA Container Wiring**: `Dockerfile.gpu` registers both `nvidia/*/lib` and `nvidia/*/lib64` pip wheel directories with `ldconfig` (`/etc/ld.so.conf.d/nvidia-pip.conf`) and symlinks `ptxas` to `/usr/local/bin/ptxas` for XLA/CUDA JIT compilation.
+- **Verified GPU Execution Probe**: `/health`, `/api/health`, and MCP `get_system_health` / `signalml://health` run a real TensorFlow `tf.matmul` op-placement probe (`verified_gpu_execution`, `execution_device`, `gpu_device_names`, `logical_gpu_devices`, `cuda_version`, `cudnn_version`, `gpu_memory_mb`).
+- **GPU vs. CPU Workload Split**: **TensorFlow / Keras** workloads (standard & IDEC model training, evaluation, batch prediction, intermediate feature extraction) execute on GPU when verified; **NumPy / SciPy / scikit-learn / UMAP** workloads (signal preprocessing, classical clustering, PCA/t-SNE/UMAP projections, validity metrics, and reporting) run on CPU.
+
 ### 3. Mounting Local Host Signal Data (`/data`)
 
 Place signal files directly in `./data` or mount any host directory in `compose.yaml`:
@@ -104,8 +108,9 @@ Visual Keras Functional API architecture studio:
 - **4-Way Canvas Layout & Grid Snapping**: Supports `LR`, `RL`, `TB`, and `BT` flow orientations with 20px grid snapping and one-click Python Functional API code export.
 
 ### 8. Training (`/training`)
-- Asynchronous background training jobs with real-time loss/accuracy curves.
+- Asynchronous background training jobs with real-time loss/accuracy curves and live **Compute Device & Peak VRAM** telemetry (`execution_device`, `gpu_device_name`, `gpu_memory_mb`).
 - Optimizers: `Adam`, `SGD`, `RMSprop`, `AdamW`.
+- **Final Model Weights Selection (`restore_best_weights`)**: Choose between **Restore best epoch weights** (`lowest val_loss / loss`) and **Keep final epoch weights** (`end of training`), operating independently of Early Stopping across both standard Keras and IDEC training.
 - **Resume & Transfer Learning**: Resume training from checkpoints and selectively freeze/unfreeze layers (`POST /api/models/{model_id}/freeze`).
 - **IDEC Deep Clustering Mode**: Jointly optimizes KL-divergence clustering loss and autoencoder reconstruction MSE loss.
 
@@ -127,10 +132,10 @@ Visual Keras Functional API architecture studio:
 ### 12. Model Evaluation (`/model-evaluation`)
 - Confusion matrix, precision/recall/F1 classification report, regression metrics ($R^2$, MSE, MAE), historical run comparison, and batch prediction CSV export (`GET /api/training/predict_csv/{model_id}/{dataset_id}`).
 
-### 13. Research Flow, Academic Methods PDF & 11-Section ML Experiment Record (`/research-flow`)
-- **Chronological Provenance DAG**: Interactive 100% offline SVG DAG connecting Raw Files → Raw Datasets → Signal Processing / Split / Balance / Shuffle → **Model Architecture (Stage 3)** → **Model Training (Stage 4)** → Feature Extraction → Clustering → Sub-Clustering/Merges, with SVG & 2x PNG export.
+### 13. Research Flow, Academic Methods PDF & 14-Section ML Experiment Record (`/research-flow`)
+- **Chronological Provenance DAG**: Interactive 100% offline SVG DAG with **rectangular orthogonal edges** across both **Project Overview** and **Isolated** modes connecting Raw Files → Raw Datasets → Signal Processing / Split / Balance / Shuffle → **Model Architecture (Stage 3)** → **Model Training (Stage 4)** → Feature Extraction → Clustering → Sub-Clustering/Merges (**single-click node** to inspect parameters in the side panel, **double-click node** to isolate lineage as the final step, plus SVG & 2x PNG export).
 - **Model Architecture Tables & Academic Methods PDF**: Full layer-by-layer model architecture tables (input/output shapes, activations, parameter counts, trainability) and one-click **PDF / Markdown / JSON** export with selectable **EN / TR** language.
-- **11-Section ML Experiment Record**: Reproducible academic report covering Dataset Provenance (SHA-256 checksums, shape, dtype, missing values), Preprocessing Configuration, Model Architecture, Training Configuration (with split indices hashes), Training History (epoch table, stop reason, best epoch, vector loss curve), Model Artifact, Feature Extraction, Dimensionality Reduction (PCA variance & scaler), Clustering Configuration (cluster distribution & noise records), Evaluation, and Execution Environment (Python, TF/Keras, scikit-learn, CUDA/GPU, hardware) — available in the UI, REST API, and MCP (`get_experiment_record`, `export_lineage_report`).
+- **14-Section ML Experiment Record & Cluster Waveform Figures**: Task-aware reproducible academic report (Identification, Executive Summary, Dataset Reference & SHA-256 checksums, Preprocessing, Model Architecture, Training Configuration & History with weight-restore epoch and vector loss curves, Feature Extraction, Dimensionality Reduction, Clustering / Prediction / Analysis, Evaluation, Execution Environment with verified GPU/VRAM diagnostics, Artifacts & Reproducibility, and Limitations & Notes). Includes noise-inclusive (**Noise `-1` cluster included**) cluster signal waveform figures with **Overlay / Grid** layout, selectable columns (`1..12`), **Shared Y**, multi-selectable **Mean / Median / Mode**, toggleable **`±1σ`** band, all-solid cluster lines, and matching PDF export (`waveform_layout`, `waveform_grid_cols`, `waveform_shared_y`, `waveform_stats`, `waveform_show_std`) across UI, REST API, and MCP (`get_experiment_record`, `export_lineage_report`).
 
 ### 14. Exports (`/exports`)
 Centralized download and model import hub for `.keras` weights, architecture JSON, Python scripts, preprocessed signals, extracted feature sets, and exported academic reports.

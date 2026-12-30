@@ -36,7 +36,7 @@ Launches the self-contained Python/FastAPI backend and 100% offline-ready web UI
    cd SignalML
    docker compose up --build
    ```
-   For **NVIDIA GPU Mode** (requires NVIDIA Container Toolkit):
+   For **NVIDIA GPU Mode** (requires NVIDIA drivers + NVIDIA Container Toolkit; `Dockerfile.gpu` automatically registers NVIDIA pip `lib` and `lib64` shared libraries via `ldconfig` and wires `ptxas` to `/usr/local/bin/ptxas` for XLA/CUDA JIT compilation):
    ```bash
    docker compose -f compose.yaml -f compose.gpu.yaml up --build
    ```
@@ -46,16 +46,19 @@ Launches the self-contained Python/FastAPI backend and 100% offline-ready web UI
    # Or specify a custom port / isolated storage directory:
    SIGNALML_STORAGE_DIR=/path/to/storage PORT=8080 ./run.sh
    ```
-3. **Verify Health:**
-   Open [http://localhost:8080/health](http://localhost:8080/health) (or `/api/health`) to confirm `"status": "healthy"`, TensorFlow version, GPU/CPU runtime status, writable storage, and MCP availability.
+3. **Verify Health & GPU Op-Placement:**
+   Open [http://localhost:8080/health](http://localhost:8080/health) (or `/api/health`) to confirm `"status": "healthy"`, TensorFlow version, writable storage, MCP availability, and **verified GPU execution**: SignalML runs a real TensorFlow `tf.matmul` op-placement probe and reports `verified_gpu_execution`, `execution_device` (e.g., `/job:localhost/replica:0/task:0/device:GPU:0`), `gpu_device_names`, `logical_gpu_devices`, `cuda_version`, `cudnn_version`, and `gpu_memory_mb` (`current_mb` and `peak_mb` VRAM).
 4. **Navigate the Top Bar:**
    - **Theme Toggle (Sun/Moon icon, top-right):** Switch between **Dark** and **Light** technical themes at any time (or append `?theme=light` / `?theme=dark` to any URL).
    - **Global Project Selector (top-right pill):** Click the active project badge to switch workspaces or create a new project from any screen.
-   - **Engine Pill:** Displays `CPU Mode` or detected `GPU` acceleration status.
+   - **Engine Pill:** Displays `CPU Mode` or verified `GPU` acceleration status (with detected GPU model name and VRAM telemetry).
 
 ### Key Parameters & Tips
 - **`SIGNALML_STORAGE_DIR`** (default `./storage`): Root directory for `signalml.db`, datasets, `.keras` models, features, clusterings, and exports. Point this to an isolated directory whenever you want a clean sandbox.
 - **`SIGNALML_DATA_DIR`** (default `./data`): Host folder mounted read-only into Data Manager's **Mounted Host Directory (`/data`)** browser for large datasets without browser upload overhead.
+- **GPU vs. CPU Workload Breakdown:**
+  - **GPU-Accelerated (`TensorFlow / Keras`):** Neural network forward/backward training passes (both standard Keras and IDEC deep clustering), validation/test evaluation, batch predictions, and intermediate layer feature extraction.
+  - **CPU-Executed (`NumPy / SciPy / scikit-learn / UMAP`):** Raw dataset ingestion, splitting, balancing & shuffling, 1D signal preprocessing filters, classical clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`), 2D/3D projections (`PCA`, `t-SNE`, `UMAP`), clustering validity metrics, and pivot/PDF report rendering.
 - **OpenAPI / Swagger Docs:** Interactive REST documentation is always available at `http://localhost:8080/docs`.
 
 ---
@@ -217,7 +220,7 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
 ## 7. Model Training (`/training`) & Evaluation (`/model-evaluation`)
 
 ### What It Does
-- **Training (`/training`):** Runs asynchronous background Keras training jobs with live loss/accuracy plots, deterministic seeds, stratified splits, checkpoint resumption, layer freezing, and optional IDEC deep clustering mode.
+- **Training (`/training`):** Runs asynchronous background Keras training jobs with live loss/accuracy plots, live **Compute Device & Peak VRAM** telemetry, configurable **Final model weights** selection (`Restore best epoch weights` vs. `Keep final epoch weights`), deterministic seeds, stratified splits, checkpoint resumption, layer freezing, and optional IDEC deep clustering mode.
 - **Model Evaluation (`/model-evaluation`):** Inspects completed training runs, plots loss and metric curves, computes classification/regression validation metrics, and exports **Batch Predictions CSV** with original sample IDs and `export_only` metadata columns.
 
 ### Step-by-Step Instructions
@@ -227,12 +230,15 @@ Projects isolate datasets, preprocessing pipelines, neural architectures, traini
    - `epochs = 18`, `batch_size = 16`, `optimizer = adam`, `learning_rate = 0.003`
    - `val_split = 0.20`, `shuffle = true`, `stratify = true`, `seed = 42`
    - *(Optional)* Enable **Early Stopping** (`patience = 5`) or select external pre-split validation/test datasets (`raw_sensor_val` / `raw_sensor_test`).
-4. Click **Start Training** and monitor real-time epoch progress, loss, and validation accuracy until status shows **Completed**.
-5. Open **Analysis → Evaluation** (`/model-evaluation`), select `TransientCNN_1D`, and review the loss/accuracy curves and run metrics.
+   - Choose **Final model weights**: **`Restore best epoch weights (lowest val_loss / loss)`** (default, `restore_best_weights = true`) or **`Keep final epoch weights (end of training)`** (`restore_best_weights = false`).
+4. Click **Start Training** and monitor real-time epoch progress, loss, validation accuracy, and the live **Compute Device / Peak VRAM** badge (showing verified GPU model name + `Peak VRAM … MB` or `CPU`) until status shows **Completed**.
+5. Open **Analysis → Evaluation** (`/model-evaluation`), select `TransientCNN_1D`, and review the loss/accuracy curves, saved weights epoch (`weight_selection` / `#epoch`), compute device summary, and run metrics.
 6. In the **Batch Prediction** panel, select `processed_waveforms`, check any `export_only` columns (`source`) you want included, and download the prediction CSV.
 
 ### Key Parameters & Tips
 - **Reproducibility:** Set an explicit `seed` (e.g., `42`) and enable `stratify` for imbalanced datasets.
+- **Final Model Weights (`restore_best_weights`):** Works independently of **Early Stopping** across both standard Keras training and **IDEC** deep clustering training—so you can run all `N` epochs with Early Stopping disabled while still automatically restoring the best epoch's weights, or disable weight restoration to inspect the exact final-epoch state.
+- **Compute Device & Peak VRAM Telemetry:** Every training run records `execution_device`, `gpu_used`, `gpu_device_name`, and `gpu_memory_mb` (`current_mb` and `peak_mb`), persisting device provenance into SQLite history and downstream Experiment Records.
 - **Transfer Learning / Fine-Tuning:** Use **Resume Training** from checkpoints or freeze specific layers before fine-tuning on a new domain.
 - **IDEC Mode:** When training an autoencoder with a `ClusteringLayer`, toggle **IDEC Mode** to configure `n_clusters`, `pretrain_epochs`, KL-divergence weight `gamma`, and target distribution `update_interval`. Multi-channel `(N, L, C)` reconstruction targets are aligned automatically.
 - **Input Compatibility Strip:** Below the **Training dataset** selector, SignalML compares the selected model's expected `(seq_len, channels, channel_list)` against the dataset's `(seq_len, raw_channels, channel_names)` and warns if a multi-channel dataset is paired with a 1-channel model or if expanded channel counts conflict.
@@ -344,20 +350,25 @@ Performs unsupervised clustering (`K-Means`, `DBSCAN`, `HDBSCAN`, `OPTICS`, or d
 ## 11. Research Flow & Signal Lineage (`/research-flow`)
 
 ### What It Does
-**Research Flow & Signal Lineage** visualizes the entire project provenance as an interactive multi-stage SVG DAG (Stage 0 Raw File → Stage 1 Raw Dataset → Stage 2 Processing/Split/Balance/Shuffle → Stage 3 Model Architecture → Stage 4 Model Training → Stage 5 Feature Extraction → Stage 6 Clustering → Stage 7+ Sub-Cluster/Merge), displays full layer-by-layer **Model Architecture** tables, generates reproducible **Academic Methods (Markdown / PDF / JSON)** reports, builds a comprehensive **11-Section ML Experiment Record (UI / Markdown / JSON / PDF)** with selectable **EN / TR** language support, and exports **1:1 Aligned Raw Signals + Cluster Labels (CSV/NPZ)**.
+**Research Flow & Signal Lineage** visualizes the entire project provenance as an interactive multi-stage SVG DAG with **rectangular orthogonal edges** across both Overview and Isolated modes (Stage 0 Raw File → Stage 1 Raw Dataset → Stage 2 Processing/Split/Balance/Shuffle → Stage 3 Model Architecture → Stage 4 Model Training → Stage 5 Feature Extraction → Stage 6 Clustering → Stage 7+ Sub-Cluster/Merge), displays full layer-by-layer **Model Architecture** tables, generates reproducible **Academic Methods (Markdown / PDF / JSON)** reports, builds a comprehensive task-aware **14-Section ML Experiment Record (UI / Markdown / JSON / PDF)** with interactive cluster signal waveform controls and selectable **EN / TR** language support, and exports **1:1 Aligned Raw Signals + Cluster Labels (CSV/NPZ)**.
 
 ### Step-by-Step Instructions
 1. Open **Analysis → Research Flow & Lineage** (`/research-flow`).
-2. Inspect the **Project Overview (Full DAG)** showing every dataset, model architecture, training run, feature set, and clustering run in `Acoustic Transient Study`.
-3. Select the merged clustering run from the entity dropdown (or click its node directly on the canvas) to highlight its exact upstream path and inspect step-by-step **Parameters & Metrics** (including the layer-by-layer **Model Architecture** table) in the right-hand panel.
-4. Click **Isolated Experiment Lineage** to filter the DAG strictly to the selected experiment's ancestors, or click **Export SVG** / **Export PNG (2x)** to save the provenance diagram.
-5. Switch to the **Academic Methods (MD / PDF / JSON)** tab to choose **EN / TR**, preview, copy, or download a structured Methods & Provenance report (including vector Lineage DAG in `.pdf`) detailing every preprocessing step, neural architecture layer table, training seed, and clustering metric.
-6. Switch to the **ML Experiment Record (11-Section)** tab to inspect all 11 academic reproducibility sections (*1. Dataset Provenance, 2. Preprocessing Configuration, 3. Model Architecture, 4. Training Configuration, 5. Training History, 6. Model Artifact, 7. Feature Extraction, 8. Dimensionality Reduction, 9. Clustering Configuration, 10. Evaluation, 11. Execution Environment*) in structured or Markdown view, switch between **EN / TR**, and download `.pdf` (with embedded vector Lineage DAG and Training History loss curves), `.md`, or `.json`.
+2. Inspect the **Project Overview (Full DAG)** showing every dataset, model architecture, training run, feature set, and clustering run in `Acoustic Transient Study`, routed with clean **rectangular orthogonal edges**.
+3. **Single-Click vs. Double-Click Node Navigation:**
+   - **Single-click any node** on the DAG canvas to highlight its upstream lineage path and inspect its step-by-step **Parameters & Metrics** (including the layer-by-layer **Model Architecture** table) in the right-hand side panel while keeping your current view mode.
+   - **Double-click any node** on the DAG canvas (or select an entity and click **Isolated Experiment Lineage**) to isolate the DAG strictly to that node's upstream provenance with the double-clicked node as the final target step, rendered with the same rectangular orthogonal edges. Click **Export SVG** / **Export PNG (2x)** anytime to save the provenance diagram.
+4. Switch to the **Computational Methods & Provenance** tab to choose **EN / TR**, preview, copy, or download a structured Methods & Provenance report (including vector Lineage DAG in `.pdf`) detailing every preprocessing step, neural architecture layer table, training seed, and clustering metric.
+5. Switch to the **ML Experiment Record** tab to inspect all **14 academic reproducibility sections** (*1. Experiment Identification, 2. Executive Summary, 3. Dataset Reference, 4. Preprocessing Configuration, 5. Model Architecture, 6. Training Configuration, 7. Training History, 8. Feature Extraction, 9. Dimensionality Reduction, 10. Clustering / Prediction / Analysis, 11. Evaluation, 12. Execution Environment, 13. Artifacts & Reproducibility, 14. Limitations & Notes*) in structured Academic Report or Raw Markdown view, and toggle **EN / TR**.
+6. **Cluster Signal Waveform Controls & Matching PDF Export (Section 10):**
+   - For clustering experiments, configure the interactive **Cluster Signal Waveforms** figure directly inside Section 10: toggle **Overlay / Grid** layout, choose the grid column count (`1..12`), toggle **Shared Y**, multi-select **Mean / Median / Mode** pulse shape statistics, and toggle the **`±1σ`** standard deviation band.
+   - Cluster waveform curves use **all-solid cluster lines** and include the **Noise (`-1`) cluster** alongside regular clusters so density-based outlier morphologies (`DBSCAN`, `HDBSCAN`, `OPTICS`) are preserved in both the UI and exported reports.
+   - Click **Download .pdf** (or `.md` / `.json`)—PDF generation automatically honors your active waveform controls (`waveform_layout`, `waveform_grid_cols`, `waveform_shared_y`, `waveform_stats`, `waveform_show_std`) alongside the embedded vector Lineage DAG and Training History curves.
 7. Switch to **Raw Signal Trace & Export** to verify 1:1 alignment statistics (matched count, synthetic count, unmatched count) and export **Raw Signal + Cluster Labels** as **CSV** or compressed **NPZ**.
 
 ### Key Parameters & Tips
 - **Deep Links:** Both **Clustering** and **Pivot & Charts** include a **Research Flow** button that jumps directly to `/research-flow` with that specific clustering pre-selected.
-- **Manuscript Readiness:** Both the **Academic Methods** and **11-Section ML Experiment Record** exports include exact checksums (SHA-256), layer-by-layer model architecture tables, split indices summaries, epoch-by-epoch training history, PCA explained variance, clustering/noise counts, metric computation methods, and execution environment specs (Python, TensorFlow/Keras, scikit-learn, CUDA/GPU, hardware) ready for papers and lab notebooks.
+- **Manuscript Readiness:** Both the **Academic Methods** and **14-Section ML Experiment Record** exports include exact checksums (SHA-256), layer-by-layer model architecture tables, split indices summaries, epoch-by-epoch training history and weight restoration epoch, PCA explained variance, noise-inclusive cluster signal profiles, metric computation methods, and verified execution environment specs (Python, TensorFlow/Keras, scikit-learn, verified GPU op-placement & peak VRAM, CUDA/cuDNN, hardware) ready for papers and lab notebooks.
 
 ### Screenshots
 

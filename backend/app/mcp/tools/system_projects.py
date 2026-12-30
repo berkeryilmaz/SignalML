@@ -137,7 +137,7 @@ def register_system_and_project_tools(mcp: FastMCP) -> None:
     """Registers system health, project workspace, and export management tools."""
 
     async def get_system_health() -> Dict[str, Any]:
-        """Returns TensorFlow version, GPU availability, storage/data paths, and MCP mode flags."""
+        """Returns TensorFlow version, real op-placement GPU verification (verified_gpu_execution, execution_device, gpu_available, gpu_devices, logical_gpu_devices, gpu_device_names, cuda_version, cudnn_version, gpu_memory_mb), storage/data paths, and MCP mode flags."""
         return await run_sync(_collect_system_health)
 
     async def list_projects() -> List[Dict[str, Any]]:

@@ -86,7 +86,7 @@ def register_prompts(mcp: FastMCP) -> None:
             f"Design, build, train, and evaluate a `{task_type}` neural network for dataset `{dataset_id}` in project `{project_id}`.\n\n"
             "Follow these steps using SignalML MCP resources and tools:\n"
             "1. Inspect hardware and dataset IO requirements:\n"
-            "   - Read `signalml://health` to check TensorFlow version and GPU availability.\n"
+            "   - Read `signalml://health` (or call `get_system_health`) to check TensorFlow version and verified GPU execution status (`verified_gpu_execution`, `execution_device`, `gpu_device_names`, `gpu_memory_mb`).\n"
             f"   - Read `signalml://datasets/{dataset_id}/schema` to determine exact input shapes (sequence length, channels, tabular dimensions) and target structure (number of classes, label keys).\n"
             "2. Design and create the Keras Functional API model:\n"
             f"   - Choose an architecture suited to `{task_type}` and the dataset's input shapes (e.g., 1D Conv/ResNet/BiGRU encoder for waveforms, optional tabular branch, Dense bottleneck, and task-appropriate head: softmax/sigmoid for classification, linear for regression, reconstruction decoder for autoencoder).\n"
@@ -94,8 +94,8 @@ def register_prompts(mcp: FastMCP) -> None:
             "   - Call `validate_model_graph` to verify intermediate tensor shapes, then call `build_model` to compile and persist the model in project `{project_id}` (`build_model` automatically normalizes and wires NNBuilder slot links and layout so the model opens connected in NNBuilder).\n"
             "   - Read `signalml://models/{model_id}` and `signalml://models/{model_id}/layers` to verify layer shapes, parameter counts, and bottleneck/embedding layer names.\n"
             "3. Train and evaluate the model:\n"
-            f"   - Launch `start_training` with dataset `{dataset_id}`, specifying optimizer, loss, metrics, batch size, epochs, and validation/test splits (`val_split`/`test_split` or `val_dataset_id`/`test_dataset_id`).\n"
-            "   - Poll `get_training_status` (or inspect `get_training_history`) until completion and read final train, validation, and test evaluation metrics.\n"
+            f"   - Launch `start_training` with dataset `{dataset_id}`, specifying optimizer, loss, metrics, batch size, epochs, validation/test splits (`val_split`/`test_split` or `val_dataset_id`/`test_dataset_id`), `early_stopping`/`patience`, and `restore_best_weights` (`True` to restore best-epoch weights vs `False` to keep final-epoch weights, independent of `early_stopping` for standard and IDEC training).\n"
+            "   - Poll `get_training_status` (or inspect `get_training_history`) until completion to verify compute device/VRAM telemetry (`execution_device`, `gpu_used`, `gpu_device_name`, `gpu_memory_mb`), weight restoration (`weight_selection`, `weights_epoch`), and final train, validation, and test evaluation metrics.\n"
             "4. Run batch inference and summarize results:\n"
             "   - Call `run_batch_predictions` on target or test datasets to generate prediction CSVs in `EXPORTS_DIR` (inspecting via `read_export_file` if needed) and summarize key performance metrics."
         )
@@ -129,7 +129,10 @@ def register_prompts(mcp: FastMCP) -> None:
             "4. Inspect waveforms and sample-aligned cluster analysis:\n"
             "   - Use `get_cluster_group_waveforms` (and `export_cluster_waveforms_csv`) to compare per-cluster waveform envelopes, metadata-filtered overlays/pooled groups, and smoothed averages.\n"
             "   - Read `signalml://clusterings/{clustering_id}/schema` to inspect available categorical, numeric, and metadata columns.\n"
-            "   - Use `get_clustering_analysis_rows`, `compute_clustering_pivot`, and `export_clustering_csv` to compare cluster distributions against ground-truth labels or metadata attributes."
+            "   - Use `get_clustering_analysis_rows`, `compute_clustering_pivot`, and `export_clustering_csv` to compare cluster distributions against ground-truth labels or metadata attributes.\n"
+            "5. Generate reproducible academic experiment records and PDF reports:\n"
+            "   - Call `get_experiment_record` on the clustering run to inspect the 14-section ML Experiment Record, including noise-inclusive (`-1`) per-cluster signal profiles (`mean_waveform`, `median_waveform`, `mode_waveform`, `std_waveform`).\n"
+            "   - Call `export_lineage_report` (`report_kind=\"experiment_record\"`, `output_format=\"pdf\"`) with `waveform_layout` (`\"overlay\"` or `\"grid\"`), `waveform_grid_cols` (`1..12`), `waveform_shared_y`, `waveform_stats` (subset of `[\"mean\", \"median\", \"mode\"]`), and `waveform_show_std` (`±1σ` band) to export publication-ready PDFs to `EXPORTS_DIR`."
         )
 
     @mcp.prompt(
