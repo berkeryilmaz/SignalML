@@ -53,6 +53,11 @@
         paperPrintMode: false,
         includeModelArtifact: false,
         includeDimReduction: false,
+        waveformLayout: "overlay", // "overlay" | "grid"
+        waveformGridCols: 2, // 1..12
+        waveformGridSharedY: true,
+        waveformPrefsByCluster: {},
+        waveformFigureRegistry: {},
         // SVG layout & viewport state
         layout: {
             width: 900,
@@ -96,6 +101,9 @@
         params.push(`lang=${encodeURIComponent(state.reportLang || "en")}`);
         params.push(`include_model_artifact=${state.includeModelArtifact ? "true" : "false"}`);
         params.push(`include_dim_reduction=${state.includeDimReduction ? "true" : "false"}`);
+        params.push(`waveform_layout=${encodeURIComponent(state.waveformLayout || "overlay")}`);
+        params.push(`waveform_grid_cols=${encodeURIComponent(String(state.waveformGridCols || 2))}`);
+        params.push(`waveform_shared_y=${state.waveformGridSharedY ? "true" : "false"}`);
         return params.join("&");
     }
 
@@ -2003,23 +2011,24 @@
         `;
     }
 
-    function buildClusterWaveformsSvgHtml(profilesInfo, isTr, figNum, clName) {
+    function clampWaveformCols(val) {
+        const n = parseInt(val, 10);
+        if (!Number.isFinite(n)) return 2;
+        return Math.max(1, Math.min(12, n));
+    }
+
+    function buildClusterWaveformsSvgHtml(profilesInfo, isTr, figNum, clName, opts = {}) {
         const profiles = Array.isArray(profilesInfo && profilesInfo.profiles) ? profilesInfo.profiles : [];
         const plottable = profiles.filter((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0);
         if (plottable.length === 0) return "";
 
-        const COLORS = ["#1e40af", "#b91c1c", "#15803d", "#b45309", "#6d28d9", "#0f766e", "#be185d", "#374151"];
-        const W = 680;
-        const padL = 66;
-        const padR = 24;
-        const colsPerRow = 4;
-        const legendRows = Math.max(1, Math.ceil(plottable.length / colsPerRow));
-        const padT = 18 + legendRows * 16 + 10;
-        const plotH = 190;
-        const padB = 40;
-        const H = padT + plotH + padB;
-        const plotW = W - padL - padR;
+        const figId = String(opts.figId || `rf-wf-fig-${figNum}`);
+        const layout = opts.layout === "grid" ? "grid" : "overlay";
+        const isGrid = layout === "grid";
+        const cols = clampWaveformCols(opts.cols !== undefined ? opts.cols : state.waveformGridCols);
+        const sharedY = opts.sharedY !== undefined ? Boolean(opts.sharedY) : Boolean(state.waveformGridSharedY);
 
+        const COLORS = ["#1e40af", "#b91c1c", "#15803d", "#b45309", "#6d28d9", "#0f766e", "#be185d", "#374151"];
         const xIndices = Array.isArray(profilesInfo.x_axis_indices) ? profilesInfo.x_axis_indices : null;
         const seriesList = plottable.map((p, idx) => {
             const wf = p.mean_waveform;
@@ -2040,16 +2049,31 @@
 
         if (seriesList.length === 0) return "";
 
+        const padYRange = (lo, hi) => {
+            if (Math.abs(hi - lo) < 1e-12) {
+                const pad = Math.max(Math.abs(lo) * 0.15, 0.05);
+                return [lo - pad, hi + pad];
+            }
+            const m = (hi - lo) * 0.08;
+            return [lo - m, hi + m];
+        };
+
+        const fmtTick = (yv) => (
+            Math.abs(yv) > 0 && (Math.abs(yv) < 1e-3 || Math.abs(yv) >= 1e4)
+                ? yv.toExponential(2)
+                : Number(yv.toFixed(3)).toString()
+        );
+
         let xMin = Infinity;
         let xMax = -Infinity;
-        let yMin = Infinity;
-        let yMax = -Infinity;
+        let yMinRaw = Infinity;
+        let yMaxRaw = -Infinity;
         seriesList.forEach((s) => {
             s.pts.forEach(([x, y]) => {
                 if (x < xMin) xMin = x;
                 if (x > xMax) xMax = x;
-                if (y < yMin) yMin = y;
-                if (y > yMax) yMax = y;
+                if (y < yMinRaw) yMinRaw = y;
+                if (y > yMaxRaw) yMaxRaw = y;
             });
         });
 
@@ -2057,83 +2081,88 @@
             xMin -= 0.5;
             xMax += 0.5;
         }
-        if (Math.abs(yMax - yMin) < 1e-12) {
-            const pad = Math.max(Math.abs(yMin) * 0.15, 0.05);
-            yMin -= pad;
-            yMax += pad;
-        } else {
-            const m = (yMax - yMin) * 0.08;
-            yMin -= m;
-            yMax += m;
-        }
-
-        const mapX = (x) => padL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * plotW;
-        const mapY = (y) => padT + plotH - ((y - yMin) / Math.max(1e-12, yMax - yMin)) * plotH;
-
-        let gridSvg = "";
-        for (let i = 0; i < 5; i++) {
-            const frac = i / 4;
-            const yv = yMin + frac * (yMax - yMin);
-            const py = mapY(yv);
-            if (i > 0) {
-                gridSvg += `<line x1="${padL}" y1="${py.toFixed(1)}" x2="${padL + plotW}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="3 3" stroke-width="1"/>`;
-            }
-            const lbl = Math.abs(yv) > 0 && (Math.abs(yv) < 1e-3 || Math.abs(yv) >= 1e4)
-                ? yv.toExponential(2)
-                : Number(yv.toFixed(3)).toString();
-            gridSvg += `<line x1="${padL - 4}" y1="${py.toFixed(1)}" x2="${padL}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
-            gridSvg += `<text x="${padL - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(lbl)}</text>`;
-        }
-
-        let xAxisSvg = "";
-        const tickCount = 6;
-        for (let i = 0; i <= tickCount; i++) {
-            const frac = i / tickCount;
-            const xv = Math.round(xMin + frac * (xMax - xMin));
-            const px = mapX(xv);
-            xAxisSvg += `<line x1="${px.toFixed(1)}" y1="${padT + plotH}" x2="${px.toFixed(1)}" y2="${padT + plotH + 4}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
-            xAxisSvg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="middle" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
-        }
-
-        let curvesSvg = "";
-        let legendSvg = "";
-        const colW = Math.floor(plotW / colsPerRow);
-        seriesList.forEach((s, idx) => {
-            if (s.pts.length >= 2) {
-                const pStr = s.pts.map(([x, y]) => `${mapX(x).toFixed(1)},${mapY(y).toFixed(1)}`).join(" ");
-                curvesSvg += `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
-            } else if (s.pts.length === 1) {
-                const [x, y] = s.pts[0];
-                curvesSvg += `<circle cx="${mapX(x).toFixed(1)}" cy="${mapY(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
-            }
-
-            const row = Math.floor(idx / colsPerRow);
-            const col = idx % colsPerRow;
-            const lx = padL + col * colW;
-            const ly = 15 + row * 16;
-            const p = s.profile;
-            const baseLbl = p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`);
-            const legTxt = truncateText(`${baseLbl} (n=${Number(p.sample_count || 0)})`, 22);
-            legendSvg += `<line x1="${lx}" y1="${ly - 3.5}" x2="${lx + 16}" y2="${ly - 3.5}" stroke="${s.color}" stroke-width="2.2"/>`;
-            legendSvg += `<text x="${lx + 21}" y="${ly}" font-size="10.2" font-family="Inter, sans-serif" fill="currentColor">${esc(legTxt)}</text>`;
-        });
+        const [globalYMin, globalYMax] = padYRange(yMinRaw, yMaxRaw);
 
         const figLbl = isTr ? "Şekil" : "Figure";
         const srcLabel = profilesInfo.signal_source_name || clName || "";
         const rawNote = profilesInfo.is_root_raw
             ? (isTr ? "; kök ham sinyal" : "; root raw signal")
             : "";
+        const gridNote = isGrid
+            ? (isTr ? `; grid, ${cols} kolon` : `; grid, ${cols} cols`)
+            : "";
         const capTxt = isTr
-            ? `Kümelere göre ortalama sinyal dalga formları (${srcLabel}${rawNote}).`
-            : `Mean signal waveforms by cluster (${srcLabel}${rawNote}).`;
-        const yTitle = isTr ? "Genlik" : "Amplitude";
-        const yMid = padT + plotH / 2;
-        const xTitle = profilesInfo.signal_length
-            ? (isTr ? `Örnek İndeksi (uzunluk = ${profilesInfo.signal_length})` : `Sample Index (length = ${profilesInfo.signal_length})`)
-            : (isTr ? "Örnek İndeksi" : "Sample Index");
+            ? `Kümelere göre ortalama sinyal dalga formları (${srcLabel}${rawNote}${gridNote}).`
+            : `Mean signal waveforms by cluster (${srcLabel}${rawNote}${gridNote}).`;
 
-        return `
-            <div class="rf-figure-box">
+        let bodyHtml = "";
+        if (!isGrid) {
+            const W = 680;
+            const padL = 66;
+            const padR = 24;
+            const colsPerRow = 4;
+            const legendRows = Math.max(1, Math.ceil(seriesList.length / colsPerRow));
+            const padT = 18 + legendRows * 16 + 10;
+            const plotH = 190;
+            const padB = 40;
+            const H = padT + plotH + padB;
+            const plotW = W - padL - padR;
+
+            const mapX = (x) => padL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * plotW;
+            const mapY = (y) => padT + plotH - ((y - globalYMin) / Math.max(1e-12, globalYMax - globalYMin)) * plotH;
+
+            let gridSvg = "";
+            for (let i = 0; i < 5; i++) {
+                const frac = i / 4;
+                const yv = globalYMin + frac * (globalYMax - globalYMin);
+                const py = mapY(yv);
+                if (i > 0) {
+                    gridSvg += `<line x1="${padL}" y1="${py.toFixed(1)}" x2="${padL + plotW}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="3 3" stroke-width="1"/>`;
+                }
+                gridSvg += `<line x1="${padL - 4}" y1="${py.toFixed(1)}" x2="${padL}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
+                gridSvg += `<text x="${padL - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(fmtTick(yv))}</text>`;
+            }
+
+            let xAxisSvg = "";
+            const tickCount = 6;
+            for (let i = 0; i <= tickCount; i++) {
+                const frac = i / tickCount;
+                const xv = Math.round(xMin + frac * (xMax - xMin));
+                const px = mapX(xv);
+                xAxisSvg += `<line x1="${px.toFixed(1)}" y1="${padT + plotH}" x2="${px.toFixed(1)}" y2="${padT + plotH + 4}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
+                xAxisSvg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="middle" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
+            }
+
+            let curvesSvg = "";
+            let legendSvg = "";
+            const colW = Math.floor(plotW / colsPerRow);
+            seriesList.forEach((s, idx) => {
+                if (s.pts.length >= 2) {
+                    const pStr = s.pts.map(([x, y]) => `${mapX(x).toFixed(1)},${mapY(y).toFixed(1)}`).join(" ");
+                    curvesSvg += `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
+                } else if (s.pts.length === 1) {
+                    const [x, y] = s.pts[0];
+                    curvesSvg += `<circle cx="${mapX(x).toFixed(1)}" cy="${mapY(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
+                }
+
+                const row = Math.floor(idx / colsPerRow);
+                const col = idx % colsPerRow;
+                const lx = padL + col * colW;
+                const ly = 15 + row * 16;
+                const p = s.profile;
+                const baseLbl = p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`);
+                const legTxt = truncateText(`${baseLbl} (n=${Number(p.sample_count || 0)})`, 22);
+                legendSvg += `<line x1="${lx}" y1="${ly - 3.5}" x2="${lx + 16}" y2="${ly - 3.5}" stroke="${s.color}" stroke-width="2.2"/>`;
+                legendSvg += `<text x="${lx + 21}" y="${ly}" font-size="10.2" font-family="Inter, sans-serif" fill="currentColor">${esc(legTxt)}</text>`;
+            });
+
+            const yTitle = isTr ? "Genlik" : "Amplitude";
+            const yMid = padT + plotH / 2;
+            const xTitle = profilesInfo.signal_length
+                ? (isTr ? `Örnek İndeksi (uzunluk = ${profilesInfo.signal_length})` : `Sample Index (length = ${profilesInfo.signal_length})`)
+                : (isTr ? "Örnek İndeksi" : "Sample Index");
+
+            bodyHtml = `
                 <svg xmlns="${SVG_NS}" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(capTxt)}">
                     ${legendSvg}
                     ${gridSvg}
@@ -2144,6 +2173,113 @@
                     <text transform="rotate(-90 15 ${yMid.toFixed(1)})" x="15" y="${yMid.toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${esc(yTitle)}</text>
                     <text x="${padL + plotW / 2}" y="${H - 7}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${esc(xTitle)}</text>
                 </svg>
+            `;
+        } else {
+            const CW = 320;
+            const CH = 175;
+            const cPadL = 48;
+            const cPadR = 12;
+            const cPadT = 10;
+            const cPadB = 26;
+            const cPlotW = CW - cPadL - cPadR;
+            const cPlotH = CH - cPadT - cPadB;
+
+            const cellsHtml = seriesList.map((s) => {
+                const p = s.profile;
+                const baseLbl = p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`);
+                const headTxt = `${baseLbl} (n=${Number(p.sample_count || 0)})`;
+
+                let cyMin = globalYMin;
+                let cyMax = globalYMax;
+                if (!sharedY) {
+                    let lo = Infinity;
+                    let hi = -Infinity;
+                    s.pts.forEach(([, y]) => {
+                        if (y < lo) lo = y;
+                        if (y > hi) hi = y;
+                    });
+                    [cyMin, cyMax] = padYRange(lo, hi);
+                }
+
+                const cMapX = (x) => cPadL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * cPlotW;
+                const cMapY = (y) => cPadT + cPlotH - ((y - cyMin) / Math.max(1e-12, cyMax - cyMin)) * cPlotH;
+
+                let cGridSvg = "";
+                for (let i = 0; i < 4; i++) {
+                    const frac = i / 3;
+                    const yv = cyMin + frac * (cyMax - cyMin);
+                    const py = cMapY(yv);
+                    if (i > 0) {
+                        cGridSvg += `<line x1="${cPadL}" y1="${py.toFixed(1)}" x2="${cPadL + cPlotW}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="3 3" stroke-width="1"/>`;
+                    }
+                    cGridSvg += `<line x1="${cPadL - 3}" y1="${py.toFixed(1)}" x2="${cPadL}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.65" stroke-width="1"/>`;
+                    cGridSvg += `<text x="${cPadL - 6}" y="${(py + 3.2).toFixed(1)}" text-anchor="end" font-size="9.5" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(fmtTick(yv))}</text>`;
+                }
+
+                let cXSvg = "";
+                const cXTicks = 3;
+                for (let i = 0; i <= cXTicks; i++) {
+                    const frac = i / cXTicks;
+                    const xv = Math.round(xMin + frac * (xMax - xMin));
+                    const px = cMapX(xv);
+                    cXSvg += `<line x1="${px.toFixed(1)}" y1="${cPadT + cPlotH}" x2="${px.toFixed(1)}" y2="${cPadT + cPlotH + 3}" stroke="currentColor" stroke-opacity="0.65" stroke-width="1"/>`;
+                    cXSvg += `<text x="${px.toFixed(1)}" y="${cPadT + cPlotH + 15}" text-anchor="middle" font-size="9.5" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
+                }
+
+                let curveSvg = "";
+                if (s.pts.length >= 2) {
+                    const pStr = s.pts.map(([x, y]) => `${cMapX(x).toFixed(1)},${cMapY(y).toFixed(1)}`).join(" ");
+                    curveSvg = `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>`;
+                } else if (s.pts.length === 1) {
+                    const [x, y] = s.pts[0];
+                    curveSvg = `<circle cx="${cMapX(x).toFixed(1)}" cy="${cMapY(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
+                }
+
+                return `
+                    <div class="rf-wf-grid-cell">
+                        <div class="rf-wf-cell-head" title="${esc(headTxt)}">
+                            <span class="rf-wf-cell-swatch" style="background: ${s.color};"></span>
+                            <span class="rf-wf-cell-title">${esc(headTxt)}</span>
+                        </div>
+                        <svg xmlns="${SVG_NS}" viewBox="0 0 ${CW} ${CH}" role="img" aria-label="${esc(headTxt)}">
+                            ${cGridSvg}
+                            <line x1="${cPadL}" y1="${cPadT + cPlotH}" x2="${cPadL + cPlotW}" y2="${cPadT + cPlotH}" stroke="currentColor" stroke-width="1.1"/>
+                            <line x1="${cPadL}" y1="${cPadT}" x2="${cPadL}" y2="${cPadT + cPlotH}" stroke="currentColor" stroke-width="1.1"/>
+                            ${cXSvg}
+                            ${curveSvg}
+                        </svg>
+                    </div>
+                `;
+            }).join("");
+
+            bodyHtml = `<div class="rf-wf-grid" style="--rf-wf-cols: ${cols};">${cellsHtml}</div>`;
+        }
+
+        const gridOptsHtml = isGrid
+            ? `
+                <div class="rf-wf-grid-opts">
+                    <label class="rf-wf-cols-label">
+                        <span>${isTr ? "Kolon" : "Cols"}</span>
+                        <input type="number" min="1" max="12" step="1" value="${cols}" data-rf-wf-cols class="form-control form-control-sm mono rf-wf-cols-input" aria-label="${isTr ? "Izgara kolon sayısı" : "Grid columns"}">
+                    </label>
+                    <label class="rf-opt-check">
+                        <input type="checkbox" data-rf-wf-shared-y ${sharedY ? "checked" : ""}>
+                        <span>${isTr ? "Ortak Y" : "Shared Y"}</span>
+                    </label>
+                </div>
+            `
+            : "";
+
+        return `
+            <div class="rf-figure-box" data-rf-wf-fig-id="${esc(figId)}">
+                <div class="rf-wf-controls">
+                    <div class="rf-mode-toggle" role="group" aria-label="${isTr ? "Dalga formu görünümü" : "Waveform view layout"}">
+                        <button type="button" class="btn ${!isGrid ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-layout="overlay" aria-pressed="${!isGrid ? "true" : "false"}">Overlay</button>
+                        <button type="button" class="btn ${isGrid ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-layout="grid" aria-pressed="${isGrid ? "true" : "false"}">Grid</button>
+                    </div>
+                    ${gridOptsHtml}
+                </div>
+                <div class="rf-wf-body">${bodyHtml}</div>
                 <div class="rf-figure-caption"><strong>${figLbl} ${figNum}.</strong> ${esc(capTxt)}</div>
             </div>
         `;
@@ -3251,7 +3387,29 @@
                         ) + renderBooktabsTable(pHdr, pRows, { rightCols: [1, 2, 3, 4, 5, 6], keyCol: true });
 
                     if (spInfo.profiles.some((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0)) {
-                        waveformsFigHtml = buildClusterWaveformsSvgHtml(spInfo, isTr, nextFigNum(), cl.name || cl.clustering_id);
+                        const clusterKey = String(cl.clustering_id || cl.name || idx);
+                        const safeKey = clusterKey.replace(/[^a-zA-Z0-9_-]/g, "_");
+                        const figId = `rf-wf-${secNum}-${idx}-${safeKey}`;
+                        const saved = state.waveformPrefsByCluster[clusterKey] || {};
+                        const layout = saved.layout || state.waveformLayout || "overlay";
+                        const cols = clampWaveformCols(saved.cols !== undefined ? saved.cols : state.waveformGridCols);
+                        const sharedY = saved.sharedY !== undefined ? Boolean(saved.sharedY) : Boolean(state.waveformGridSharedY);
+                        const myFigNum = nextFigNum();
+                        const clLabel = cl.name || cl.clustering_id;
+                        state.waveformFigureRegistry[figId] = {
+                            profilesInfo: spInfo,
+                            isTr,
+                            figNum: myFigNum,
+                            clName: clLabel,
+                            clusterKey,
+                        };
+                        waveformsFigHtml = buildClusterWaveformsSvgHtml(spInfo, isTr, myFigNum, clLabel, {
+                            figId,
+                            clusterKey,
+                            layout,
+                            cols,
+                            sharedY,
+                        });
                     }
                 }
 
@@ -3546,6 +3704,7 @@
     }
 
     function renderExperimentRecordTab() {
+        state.waveformFigureRegistry = {};
         const structuredEl = document.getElementById("rf-record-structured-view");
         const mdEl = document.getElementById("rf-record-markdown-view");
         const subEl = document.getElementById("rf-record-subtitle");
@@ -4405,6 +4564,113 @@
             if (!chip) return;
             const fullHash = chip.getAttribute("data-rf-copy-hash");
             if (fullHash) copyTextToClipboard(fullHash, "Copied SHA-256 checksum to clipboard");
+        });
+
+        // Delegated handlers for Experiment Record Cluster Waveform Overlay/Grid controls
+        const updateWaveformFigureInPlace = (figBox, figId, opts = {}) => {
+            const entry = state.waveformFigureRegistry[figId];
+            if (!figBox || !entry) return;
+            const prefs = state.waveformPrefsByCluster[entry.clusterKey] || {};
+            const html = buildClusterWaveformsSvgHtml(
+                entry.profilesInfo,
+                entry.isTr,
+                entry.figNum,
+                entry.clName,
+                {
+                    figId,
+                    clusterKey: entry.clusterKey,
+                    layout: prefs.layout || state.waveformLayout || "overlay",
+                    cols: clampWaveformCols(prefs.cols !== undefined ? prefs.cols : state.waveformGridCols),
+                    sharedY: prefs.sharedY !== undefined ? Boolean(prefs.sharedY) : Boolean(state.waveformGridSharedY),
+                }
+            );
+            if (!html) return;
+            const tmp = document.createElement("div");
+            tmp.innerHTML = html.trim();
+            const nextBox = tmp.firstElementChild;
+            if (!nextBox) return;
+            if (opts.preserveControls) {
+                const oldBody = figBox.querySelector(".rf-wf-body");
+                const newBody = nextBox.querySelector(".rf-wf-body");
+                if (oldBody && newBody) oldBody.replaceWith(newBody);
+                const oldCap = figBox.querySelector(".rf-figure-caption");
+                const newCap = nextBox.querySelector(".rf-figure-caption");
+                if (oldCap && newCap) oldCap.replaceWith(newCap);
+            } else {
+                figBox.replaceWith(nextBox);
+            }
+        };
+
+        document.addEventListener("click", (e) => {
+            const btn = e.target && e.target.closest ? e.target.closest("[data-rf-wf-layout]") : null;
+            if (!btn) return;
+            const figBox = btn.closest("[data-rf-wf-fig-id]");
+            if (!figBox) return;
+            const figId = figBox.getAttribute("data-rf-wf-fig-id");
+            const entry = state.waveformFigureRegistry[figId];
+            if (!entry) return;
+            const nextLayout = btn.getAttribute("data-rf-wf-layout") === "grid" ? "grid" : "overlay";
+            const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+            state.waveformLayout = nextLayout;
+            state.waveformPrefsByCluster[entry.clusterKey] = {
+                layout: nextLayout,
+                cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+            };
+            updateWaveformFigureInPlace(figBox, figId);
+        });
+
+        const handleWaveformColsEvent = (e, isFinalChange) => {
+            const inp = e.target && e.target.matches && e.target.matches("[data-rf-wf-cols]") ? e.target : null;
+            if (!inp) return;
+            const figBox = inp.closest("[data-rf-wf-fig-id]");
+            if (!figBox) return;
+            const figId = figBox.getAttribute("data-rf-wf-fig-id");
+            const entry = state.waveformFigureRegistry[figId];
+            if (!entry) return;
+
+            const rawStr = String(inp.value ?? "").trim();
+            if (!isFinalChange && rawStr === "") return;
+            const parsed = parseInt(rawStr, 10);
+            if (!Number.isFinite(parsed)) {
+                if (!isFinalChange) return;
+            }
+            const clamped = clampWaveformCols(Number.isFinite(parsed) ? parsed : state.waveformGridCols);
+            if (isFinalChange) {
+                inp.value = String(clamped);
+            }
+            const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+            state.waveformGridCols = clamped;
+            state.waveformPrefsByCluster[entry.clusterKey] = {
+                layout: prev.layout || "grid",
+                cols: clamped,
+                sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+            };
+            updateWaveformFigureInPlace(figBox, figId, { preserveControls: true });
+        };
+
+        document.addEventListener("input", (e) => handleWaveformColsEvent(e, false));
+        document.addEventListener("change", (e) => {
+            if (e.target && e.target.matches && e.target.matches("[data-rf-wf-cols]")) {
+                handleWaveformColsEvent(e, true);
+                return;
+            }
+            const cb = e.target && e.target.matches && e.target.matches("[data-rf-wf-shared-y]") ? e.target : null;
+            if (!cb) return;
+            const figBox = cb.closest("[data-rf-wf-fig-id]");
+            if (!figBox) return;
+            const figId = figBox.getAttribute("data-rf-wf-fig-id");
+            const entry = state.waveformFigureRegistry[figId];
+            if (!entry) return;
+            const nextSharedY = Boolean(cb.checked);
+            const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+            state.waveformGridSharedY = nextSharedY;
+            state.waveformPrefsByCluster[entry.clusterKey] = {
+                layout: prev.layout || "grid",
+                cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                sharedY: nextSharedY,
+            };
+            updateWaveformFigureInPlace(figBox, figId, { preserveControls: true });
         });
 
         // Academic Methods View Mode Toggle

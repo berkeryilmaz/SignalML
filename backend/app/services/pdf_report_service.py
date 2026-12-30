@@ -77,6 +77,9 @@ def render_experiment_record_pdf(
     lang: str = "en",
     include_model_artifact: Optional[bool] = None,
     include_dim_reduction: Optional[bool] = None,
+    waveform_layout: str = "overlay",
+    waveform_grid_cols: int = 2,
+    waveform_shared_y: bool = True,
 ) -> bytes:
     """Render the task-aware ML Experiment Record PDF (14-section v2.0 or legacy v1.0)."""
     if not REPORTLAB_AVAILABLE:
@@ -103,4 +106,7 @@ def render_experiment_record_pdf(
         lang=lang,
         include_model_artifact=include_model_artifact,
         include_dim_reduction=include_dim_reduction,
+        waveform_layout=waveform_layout,
+        waveform_grid_cols=waveform_grid_cols,
+        waveform_shared_y=waveform_shared_y,
     )

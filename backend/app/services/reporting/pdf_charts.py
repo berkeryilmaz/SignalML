@@ -1160,31 +1160,26 @@ def build_cluster_distribution_chart(
 # Figure 4: Colorblind-Safe Cluster Mean Waveforms Chart
 # ---------------------------------------------------------------------------
 
-def build_cluster_mean_waveforms_chart(
+def _extract_waveform_series(
     profiles_info: Dict[str, Any],
-    max_width: float = _pc.CONTENT_WIDTH,
     lang: str = "en",
-) -> Optional[Drawing]:
-    """
-    Build a publication-grade ReportLab vector chart showing mean signal waveforms
-    per cluster (up to 10 clusters, colorblind-safe palette + dash patterns for
-    clusters 5+ for grayscale print readability, wrapped top legend above plot).
-    """
-    if not _pc.REPORTLAB_AVAILABLE or not isinstance(profiles_info, dict) or not profiles_info.get("available"):
-        return None
-    _pc.register_unicode_fonts()
-
+    max_series: Optional[int] = None,
+) -> List[Tuple[str, Optional[int], List[Tuple[float, float]]]]:
+    """Extract plottable (label, sample_count, [(x, y), ...]) tuples from cluster_signal_profiles."""
+    if not isinstance(profiles_info, dict) or not profiles_info.get("available"):
+        return []
     raw_profiles = profiles_info.get("profiles")
     if not isinstance(raw_profiles, list) or not raw_profiles:
-        return None
+        return []
 
     raw_x = profiles_info.get("x_axis_indices")
     sig_len_val = _pc.to_finite_float(profiles_info.get("signal_length"))
     sig_len = int(sig_len_val) if (sig_len_val is not None and sig_len_val > 1) else None
+    is_tr = _pc.normalize_lang(lang) == "tr"
 
-    series: List[Tuple[str, List[Tuple[float, float]]]] = []
+    series: List[Tuple[str, Optional[int], List[Tuple[float, float]]]] = []
     for p in raw_profiles:
-        if len(series) >= 10:
+        if max_series is not None and len(series) >= max_series:
             break
         if not isinstance(p, dict):
             continue
@@ -1211,9 +1206,330 @@ def build_cluster_mean_waveforms_chart(
         if not pts:
             continue
         lbl = str(p.get("label") or f"Cluster {p.get('cluster_id', len(series))}").strip()
-        if _pc.normalize_lang(lang) == "tr" and lbl.startswith("Cluster "):
+        if is_tr and lbl.startswith("Cluster "):
             lbl = "Küme " + lbl[len("Cluster "):]
-        series.append((lbl, pts))
+        elif is_tr and lbl.lower() in ("noise (-1)", "noise"):
+            lbl = "Gürültü (-1)"
+        sc_raw = p.get("sample_count")
+        try:
+            sc_int: Optional[int] = int(sc_raw) if sc_raw is not None else None
+        except Exception:
+            sc_int = None
+        series.append((lbl, sc_int, pts))
+
+    return series
+
+
+def _pad_y_bounds(y_min_raw: float, y_max_raw: float) -> Tuple[float, float]:
+    if abs(y_max_raw - y_min_raw) < 1e-12:
+        pad_val = max(abs(y_min_raw) * 0.15, 0.05)
+        return y_min_raw - pad_val, y_max_raw + pad_val
+    margin_y = (y_max_raw - y_min_raw) * 0.08
+    return y_min_raw - margin_y, y_max_raw + margin_y
+
+
+def _build_waveform_grid_chunk_drawing(
+    chunk_items: Sequence[Tuple[int, str, Optional[int], List[Tuple[float, float]]]],
+    x_bounds: Tuple[float, float],
+    global_y_bounds: Tuple[float, float],
+    max_width: float = _pc.CONTENT_WIDTH,
+    lang: str = "en",
+    grid_cols: int = 2,
+    shared_y: bool = True,
+) -> Optional[Drawing]:
+    """Render a single page-safe Drawing containing a `grid_cols`-column grid of cluster waveform cards."""
+    if not _pc.REPORTLAB_AVAILABLE or not chunk_items:
+        return None
+    _pc.register_unicode_fonts()
+
+    cols = max(1, min(8, int(grid_cols or 2)))
+    n_items = len(chunk_items)
+    n_rows = int(math.ceil(n_items / float(cols)))
+
+    draw_w = float(max_width)
+    outer_pad = 6.0
+    gap_x = 6.0 if cols <= 4 else 4.0
+    gap_y = 6.0
+    avail_w = max(80.0, draw_w - 2 * outer_pad)
+    cell_w = (avail_w - max(0, cols - 1) * gap_x) / float(cols)
+    cell_h = 104.0 if cols <= 3 else (92.0 if cols <= 5 else 82.0)
+
+    draw_h = 2 * outer_pad + n_rows * cell_h + max(0, n_rows - 1) * gap_y
+
+    x_min_raw, x_max_raw = x_bounds
+    if abs(x_max_raw - x_min_raw) < 1e-12:
+        x_min, x_max = x_min_raw - 0.5, x_max_raw + 0.5
+    else:
+        x_min, x_max = x_min_raw, x_max_raw
+    x_span = max(1e-12, x_max - x_min)
+
+    d = Drawing(draw_w, draw_h)
+    d.add(
+        Rect(
+            0,
+            0,
+            draw_w,
+            draw_h,
+            rx=2,
+            ry=2,
+            fillColor=_pc.COLOR_WHITE,
+            strokeColor=_pc.COLOR_RULE_LIGHT,
+            strokeWidth=0.6,
+        )
+    )
+
+    title_fs = 6.2 if cols <= 3 else (5.5 if cols <= 5 else 4.9)
+    tick_fs = 5.3 if cols <= 3 else (4.7 if cols <= 5 else 4.2)
+    swatch_w = 10.0 if cols <= 4 else 7.0
+    hdr_h = 13.5 if cols <= 4 else 11.5
+    c_pad_l = 28.0 if cols <= 3 else (23.0 if cols <= 5 else 19.0)
+    c_pad_r = 6.0 if cols <= 4 else 4.0
+    c_pad_b = 14.0 if cols <= 4 else 12.0
+    c_pad_t = hdr_h + 4.0
+
+    for local_idx, (orig_idx, lbl, sample_cnt, pts) in enumerate(chunk_items):
+        row_i = local_idx // cols
+        col_i = local_idx % cols
+        cx = outer_pad + col_i * (cell_w + gap_x)
+        cy = draw_h - outer_pad - (row_i + 1) * cell_h - row_i * gap_y
+
+        col = _pc.hex_color(_CLUSTER_WAVEFORM_COLORS[orig_idx % len(_CLUSTER_WAVEFORM_COLORS)])
+        dash = _CLUSTER_WAVEFORM_DASHES[orig_idx % len(_CLUSTER_WAVEFORM_DASHES)]
+
+        # Card frame + subtle header strip
+        d.add(
+            Rect(
+                cx,
+                cy,
+                cell_w,
+                cell_h,
+                rx=1.8,
+                ry=1.8,
+                fillColor=_pc.COLOR_WHITE,
+                strokeColor=_pc.COLOR_RULE_LIGHT,
+                strokeWidth=0.55,
+            )
+        )
+        hdr_y = cy + cell_h - hdr_h
+        d.add(
+            Rect(
+                cx + 0.3,
+                hdr_y,
+                cell_w - 0.6,
+                hdr_h - 0.3,
+                rx=1.2,
+                ry=1.2,
+                fillColor=_pc.COLOR_ABSTRACT_BG,
+                strokeColor=None,
+            )
+        )
+        d.add(Line(cx + 0.3, hdr_y, cx + cell_w - 0.3, hdr_y, strokeColor=_pc.COLOR_RULE_LIGHT, strokeWidth=0.45))
+
+        # Swatch + cluster title
+        sw_x = cx + 4.5
+        sw_y = hdr_y + hdr_h / 2.0
+        sw_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.4}
+        if dash:
+            sw_kwargs["strokeDashArray"] = dash
+        d.add(Line(sw_x, sw_y, sw_x + swatch_w, sw_y, **sw_kwargs))
+
+        full_title = f"{lbl} (n={sample_cnt:,})" if sample_cnt is not None else lbl
+        title_avail = max(16.0, cell_w - (swatch_w + 11.0))
+        fit_title = _pc.fit_text_to_width(full_title, _pc.FONT_SANS_BOLD, title_fs, title_avail)
+        d.add(
+            String(
+                sw_x + swatch_w + 3.0,
+                sw_y - title_fs * 0.34,
+                fit_title,
+                fontName=_pc.FONT_SANS_BOLD,
+                fontSize=title_fs,
+                fillColor=_pc.COLOR_INK,
+            )
+        )
+
+        # Plot bounds
+        plot_x = cx + c_pad_l
+        plot_y = cy + c_pad_b
+        plot_w = max(18.0, cell_w - c_pad_l - c_pad_r)
+        plot_h = max(18.0, cell_h - c_pad_t - c_pad_b)
+
+        if shared_y:
+            y_min, y_max = global_y_bounds
+        else:
+            ys = [y for _, y in pts]
+            y_min, y_max = _pad_y_bounds(min(ys), max(ys))
+        y_span = max(1e-12, y_max - y_min)
+
+        def _mx(xv: float) -> float:
+            return plot_x + ((xv - x_min) / x_span) * plot_w
+
+        def _my(yv: float) -> float:
+            return plot_y + ((yv - y_min) / y_span) * plot_h
+
+        # Horizontal dashed gridlines & 3 Y ticks (bottom, mid, top)
+        n_yt = 3
+        for ti in range(n_yt):
+            frac = ti / float(n_yt - 1)
+            yv = y_min + frac * y_span
+            py = plot_y + frac * plot_h
+            if ti > 0:
+                d.add(
+                    Line(
+                        plot_x,
+                        py,
+                        plot_x + plot_w,
+                        py,
+                        strokeColor=_pc.COLOR_RULE_LIGHT,
+                        strokeWidth=0.4,
+                        strokeDashArray=[1.8, 1.8],
+                    )
+                )
+            d.add(Line(plot_x - 2.0, py, plot_x, py, strokeColor=_pc.COLOR_INK, strokeWidth=0.45))
+            tlbl = f"{yv:.1e}" if (abs(yv) > 0 and (abs(yv) < 1e-3 or abs(yv) >= 1e4)) else f"{yv:.3g}"
+            d.add(
+                String(
+                    plot_x - 3.2,
+                    py - tick_fs * 0.34,
+                    tlbl,
+                    fontName=_pc.FONT_MONO,
+                    fontSize=tick_fs,
+                    fillColor=_pc.COLOR_CHARCOAL,
+                    textAnchor="end",
+                )
+            )
+
+        # X ticks (start, mid, end)
+        n_xt = 3 if cols <= 4 else 2
+        if abs(x_max_raw - x_min_raw) < 1e-12:
+            xt_vals = [x_min_raw]
+        else:
+            xt_vals = [x_min_raw + (i / float(n_xt - 1)) * (x_max_raw - x_min_raw) for i in range(n_xt)]
+        seen_xt: set = set()
+        for xt in xt_vals:
+            xt_lbl = str(int(round(xt))) if (abs(xt - round(xt)) < 1e-6 or (x_max_raw - x_min_raw) >= 10) else f"{xt:.2g}"
+            if xt_lbl in seen_xt:
+                continue
+            seen_xt.add(xt_lbl)
+            px = _mx(xt)
+            d.add(Line(px, plot_y - 2.0, px, plot_y, strokeColor=_pc.COLOR_INK, strokeWidth=0.45))
+            d.add(
+                String(
+                    px,
+                    plot_y - tick_fs - 3.0,
+                    xt_lbl,
+                    fontName=_pc.FONT_MONO,
+                    fontSize=tick_fs,
+                    fillColor=_pc.COLOR_CHARCOAL,
+                    textAnchor="middle",
+                )
+            )
+
+        # Spines
+        d.add(Line(plot_x, plot_y, plot_x + plot_w, plot_y, strokeColor=_pc.COLOR_INK, strokeWidth=0.65))
+        d.add(Line(plot_x, plot_y, plot_x, plot_y + plot_h, strokeColor=_pc.COLOR_INK, strokeWidth=0.65))
+
+        # Waveform curve
+        if len(pts) >= 2:
+            flat_pts: List[float] = []
+            for xv, yv in pts:
+                flat_pts.extend([_mx(xv), _my(yv)])
+            pl_kwargs: Dict[str, Any] = {"strokeColor": col, "strokeWidth": 1.15}
+            if dash:
+                pl_kwargs["strokeDashArray"] = dash
+            d.add(PolyLine(flat_pts, **pl_kwargs))
+        else:
+            xv, yv = pts[0]
+            d.add(Circle(_mx(xv), _my(yv), 1.8, fillColor=col, strokeColor=_pc.COLOR_WHITE, strokeWidth=0.35))
+
+    return d
+
+
+def build_cluster_mean_waveforms_grid_drawings(
+    profiles_info: Dict[str, Any],
+    max_width: float = _pc.CONTENT_WIDTH,
+    lang: str = "en",
+    grid_cols: int = 2,
+    shared_y: bool = True,
+    max_rows_per_drawing: int = 4,
+) -> List[Drawing]:
+    """
+    Build one or more page-safe ReportLab Drawings showing all plottable cluster
+    mean waveforms in a `grid_cols`-column grid (clamped 1..8), chunked by
+    `grid_cols * max_rows_per_drawing` so every Drawing fits comfortably on A4.
+    """
+    if not _pc.REPORTLAB_AVAILABLE:
+        return []
+    raw_series = _extract_waveform_series(profiles_info, lang=lang, max_series=None)
+    if not raw_series:
+        return []
+
+    cols = max(1, min(8, int(grid_cols or 2)))
+    max_rows = max(1, int(max_rows_per_drawing or 4))
+    per_chunk = cols * max_rows
+
+    all_x = [x for _, _, pts in raw_series for x, _ in pts]
+    all_y = [y for _, _, pts in raw_series for _, y in pts]
+    x_bounds = (min(all_x), max(all_x))
+    global_y_bounds = _pad_y_bounds(min(all_y), max(all_y))
+
+    indexed = [(idx, lbl, sc, pts) for idx, (lbl, sc, pts) in enumerate(raw_series)]
+    drawings: List[Drawing] = []
+    for start in range(0, len(indexed), per_chunk):
+        chunk = indexed[start : start + per_chunk]
+        drw = _build_waveform_grid_chunk_drawing(
+            chunk,
+            x_bounds=x_bounds,
+            global_y_bounds=global_y_bounds,
+            max_width=max_width,
+            lang=lang,
+            grid_cols=cols,
+            shared_y=shared_y,
+        )
+        if drw is not None:
+            drawings.append(drw)
+    return drawings
+
+
+def build_cluster_mean_waveforms_chart(
+    profiles_info: Dict[str, Any],
+    max_width: float = _pc.CONTENT_WIDTH,
+    lang: str = "en",
+    layout: str = "overlay",
+    grid_cols: int = 2,
+    shared_y: bool = True,
+) -> Optional[Drawing]:
+    """
+    Build a publication-grade ReportLab vector chart showing mean signal waveforms
+    per cluster.
+      - layout="overlay": up to 10 clusters overlaid on a single chart with
+        colorblind-safe palette + dash patterns and wrapped top legend.
+      - layout="grid": `grid_cols`-column grid of subplot cards (1..8 cols) with
+        shared or per-cluster Y-axis scaling.
+    """
+    if not _pc.REPORTLAB_AVAILABLE or not isinstance(profiles_info, dict) or not profiles_info.get("available"):
+        return None
+    _pc.register_unicode_fonts()
+
+    norm_layout = str(layout or "overlay").strip().lower()
+    if norm_layout == "grid":
+        raw_series = _extract_waveform_series(profiles_info, lang=lang, max_series=None)
+        if not raw_series:
+            return None
+        all_x = [x for _, _, pts in raw_series for x, _ in pts]
+        all_y = [y for _, _, pts in raw_series for _, y in pts]
+        indexed = [(idx, lbl, sc, pts) for idx, (lbl, sc, pts) in enumerate(raw_series)]
+        return _build_waveform_grid_chunk_drawing(
+            indexed,
+            x_bounds=(min(all_x), max(all_x)),
+            global_y_bounds=_pad_y_bounds(min(all_y), max(all_y)),
+            max_width=max_width,
+            lang=lang,
+            grid_cols=grid_cols,
+            shared_y=shared_y,
+        )
+
+    raw_series = _extract_waveform_series(profiles_info, lang=lang, max_series=10)
+    series: List[Tuple[str, List[Tuple[float, float]]]] = [(lbl, pts) for lbl, _, pts in raw_series]
 
     if not series:
         return None
