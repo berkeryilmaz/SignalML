@@ -56,6 +56,8 @@
         waveformLayout: "overlay", // "overlay" | "grid"
         waveformGridCols: 2, // 1..12
         waveformGridSharedY: true,
+        waveformStats: ["mean"], // non-empty subset of ["mean", "median", "mode"]
+        waveformShowStd: false,
         waveformPrefsByCluster: {},
         waveformFigureRegistry: {},
         // SVG layout & viewport state
@@ -104,6 +106,8 @@
         params.push(`waveform_layout=${encodeURIComponent(state.waveformLayout || "overlay")}`);
         params.push(`waveform_grid_cols=${encodeURIComponent(String(state.waveformGridCols || 2))}`);
         params.push(`waveform_shared_y=${state.waveformGridSharedY ? "true" : "false"}`);
+        params.push(`waveform_stats=${encodeURIComponent(normalizeWaveformStats(state.waveformStats).join(","))}`);
+        params.push(`waveform_show_std=${state.waveformShowStd ? "true" : "false"}`);
         return params.join("&");
     }
 
@@ -2017,6 +2021,16 @@
         return Math.max(1, Math.min(12, n));
     }
 
+    function normalizeWaveformStats(rawStats) {
+        const order = ["mean", "median", "mode"];
+        const arr = Array.isArray(rawStats)
+            ? rawStats
+            : (typeof rawStats === "string" ? rawStats.split(",") : []);
+        const picked = new Set(arr.map((s) => String(s || "").trim().toLowerCase()));
+        const out = order.filter((k) => picked.has(k));
+        return out.length > 0 ? out : ["mean"];
+    }
+
     function buildClusterWaveformsSvgHtml(profilesInfo, isTr, figNum, clName, opts = {}) {
         const profiles = Array.isArray(profilesInfo && profilesInfo.profiles) ? profilesInfo.profiles : [];
         const plottable = profiles.filter((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0);
@@ -2028,24 +2042,74 @@
         const cols = clampWaveformCols(opts.cols !== undefined ? opts.cols : state.waveformGridCols);
         const sharedY = opts.sharedY !== undefined ? Boolean(opts.sharedY) : Boolean(state.waveformGridSharedY);
 
+        const hasMedianData = plottable.some((p) => Array.isArray(p.median_waveform) && p.median_waveform.length > 0);
+        const hasModeData = plottable.some((p) => Array.isArray(p.mode_waveform) && p.mode_waveform.length > 0);
+        const hasStdData = plottable.some((p) => Array.isArray(p.std_waveform) && p.std_waveform.length > 0);
+
+        const requestedStats = normalizeWaveformStats(opts.stats !== undefined ? opts.stats : state.waveformStats);
+        let activeStats = requestedStats.filter((st) => {
+            if (st === "median") return hasMedianData;
+            if (st === "mode") return hasModeData;
+            return true;
+        });
+        if (activeStats.length === 0) activeStats = ["mean"];
+        const showStd = Boolean(opts.showStd !== undefined ? opts.showStd : state.waveformShowStd) && hasStdData;
+
         const COLORS = ["#1e40af", "#b91c1c", "#15803d", "#b45309", "#6d28d9", "#0f766e", "#be185d", "#374151"];
         const xIndices = Array.isArray(profilesInfo.x_axis_indices) ? profilesInfo.x_axis_indices : null;
-        const seriesList = plottable.map((p, idx) => {
-            const wf = p.mean_waveform;
-            const useCustomX = xIndices && xIndices.length === wf.length;
+
+        const extractPts = (wfArr) => {
+            if (!Array.isArray(wfArr) || wfArr.length === 0) return [];
+            const useCustomX = xIndices && xIndices.length === wfArr.length;
             const pts = [];
-            wf.forEach((yv, i) => {
+            wfArr.forEach((yv, i) => {
                 const numY = Number(yv);
                 if (!Number.isFinite(numY)) return;
                 const xv = useCustomX && Number.isFinite(Number(xIndices[i])) ? Number(xIndices[i]) : i;
                 pts.push([xv, numY]);
             });
+            return pts;
+        };
+
+        const seriesList = plottable.map((p, idx) => {
+            const curves = {};
+            activeStats.forEach((st) => {
+                const rawArr = st === "median"
+                    ? p.median_waveform
+                    : (st === "mode" ? p.mode_waveform : p.mean_waveform);
+                const pts = extractPts(rawArr);
+                if (pts.length > 0) curves[st] = pts;
+            });
+            if (Object.keys(curves).length === 0) {
+                const fallbackPts = extractPts(p.mean_waveform);
+                if (fallbackPts.length > 0) curves.mean = fallbackPts;
+            }
+
+            let stdBand = null;
+            if (showStd && Array.isArray(p.mean_waveform) && Array.isArray(p.std_waveform) && p.mean_waveform.length === p.std_waveform.length) {
+                const useCustomX = xIndices && xIndices.length === p.mean_waveform.length;
+                const upper = [];
+                const lower = [];
+                for (let i = 0; i < p.mean_waveform.length; i++) {
+                    const mVal = Number(p.mean_waveform[i]);
+                    const sVal = Math.max(0, Number(p.std_waveform[i]));
+                    if (!Number.isFinite(mVal) || !Number.isFinite(sVal)) continue;
+                    const xv = useCustomX && Number.isFinite(Number(xIndices[i])) ? Number(xIndices[i]) : i;
+                    upper.push([xv, mVal + sVal]);
+                    lower.push([xv, mVal - sVal]);
+                }
+                if (upper.length >= 2) {
+                    stdBand = { upper, lower };
+                }
+            }
+
             return {
                 profile: p,
                 color: COLORS[idx % COLORS.length],
-                pts,
+                curves,
+                stdBand,
             };
-        }).filter((s) => s.pts.length > 0);
+        }).filter((s) => Object.keys(s.curves).length > 0);
 
         if (seriesList.length === 0) return "";
 
@@ -2068,13 +2132,20 @@
         let xMax = -Infinity;
         let yMinRaw = Infinity;
         let yMaxRaw = -Infinity;
-        seriesList.forEach((s) => {
-            s.pts.forEach(([x, y]) => {
+        const absorbPts = (pts) => {
+            pts.forEach(([x, y]) => {
                 if (x < xMin) xMin = x;
                 if (x > xMax) xMax = x;
                 if (y < yMinRaw) yMinRaw = y;
                 if (y > yMaxRaw) yMaxRaw = y;
             });
+        };
+        seriesList.forEach((s) => {
+            Object.values(s.curves).forEach(absorbPts);
+            if (s.stdBand) {
+                absorbPts(s.stdBand.upper);
+                absorbPts(s.stdBand.lower);
+            }
         });
 
         if (xMax === xMin) {
@@ -2082,6 +2153,12 @@
             xMax += 0.5;
         }
         const [globalYMin, globalYMax] = padYRange(yMinRaw, yMaxRaw);
+
+        const statLabelTr = { mean: "Ortalama", median: "Medyan", mode: "Mod" };
+        const statLabelEn = { mean: "Mean", median: "Median", mode: "Mode" };
+        const statNames = activeStats.map((st) => (isTr ? statLabelTr[st] : statLabelEn[st]));
+        if (showStd) statNames.push("±1σ");
+        const isDefaultMeanOnly = activeStats.length === 1 && activeStats[0] === "mean" && !showStd;
 
         const figLbl = isTr ? "Şekil" : "Figure";
         const srcLabel = profilesInfo.signal_source_name || clName || "";
@@ -2091,9 +2168,47 @@
         const gridNote = isGrid
             ? (isTr ? `; grid, ${cols} kolon` : `; grid, ${cols} cols`)
             : "";
+        const statNote = isDefaultMeanOnly ? "" : `; ${statNames.join(", ")}`;
         const capTxt = isTr
-            ? `Kümelere göre ortalama sinyal dalga formları (${srcLabel}${rawNote}${gridNote}).`
-            : `Mean signal waveforms by cluster (${srcLabel}${rawNote}${gridNote}).`;
+            ? `Kümelere göre ortalama sinyal dalga formları (${srcLabel}${rawNote}${statNote}${gridNote}).`
+            : `Mean signal waveforms by cluster (${srcLabel}${rawNote}${statNote}${gridNote}).`;
+
+        const multiStat = activeStats.length > 1;
+        const curveStyleFor = (st, baseWidth) => {
+            if (!multiStat) return { dashAttr: "", width: baseWidth };
+            if (st === "median") return { dashAttr: ` stroke-dasharray="6 3"`, width: Math.max(1.4, baseWidth - 0.15) };
+            if (st === "mode") return { dashAttr: ` stroke-dasharray="2 2.5"`, width: Math.max(1.4, baseWidth - 0.15) };
+            return { dashAttr: "", width: baseWidth };
+        };
+
+        const renderStdBandSvg = (band, color, mx, my, fillOpacity, strokeOpacity) => {
+            if (!band || band.upper.length < 2) return "";
+            const upPts = band.upper.map(([x, y]) => `${mx(x).toFixed(1)},${my(y).toFixed(1)}`);
+            const loPts = band.lower.map(([x, y]) => `${mx(x).toFixed(1)},${my(y).toFixed(1)}`);
+            const polyPts = upPts.concat(loPts.slice().reverse()).join(" ");
+            return (
+                `<polygon points="${polyPts}" fill="${color}" fill-opacity="${fillOpacity}" stroke="none"/>` +
+                `<polyline points="${upPts.join(" ")}" fill="none" stroke="${color}" stroke-opacity="${strokeOpacity}" stroke-width="0.9" stroke-dasharray="3 2"/>` +
+                `<polyline points="${loPts.join(" ")}" fill="none" stroke="${color}" stroke-opacity="${strokeOpacity}" stroke-width="0.9" stroke-dasharray="3 2"/>`
+            );
+        };
+
+        const renderCurvesSvg = (s, mx, my, baseWidth) => {
+            let out = "";
+            activeStats.forEach((st) => {
+                const pts = s.curves[st];
+                if (!pts || pts.length === 0) return;
+                const { dashAttr, width } = curveStyleFor(st, baseWidth);
+                if (pts.length >= 2) {
+                    const pStr = pts.map(([x, y]) => `${mx(x).toFixed(1)},${my(y).toFixed(1)}`).join(" ");
+                    out += `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="${width}"${dashAttr} stroke-linejoin="round" stroke-linecap="round"/>`;
+                } else {
+                    const [x, y] = pts[0];
+                    out += `<circle cx="${mx(x).toFixed(1)}" cy="${my(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
+                }
+            });
+            return out;
+        };
 
         let bodyHtml = "";
         if (!isGrid) {
@@ -2133,17 +2248,15 @@
                 xAxisSvg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="middle" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
             }
 
+            let bandsSvg = "";
             let curvesSvg = "";
             let legendSvg = "";
             const colW = Math.floor(plotW / colsPerRow);
             seriesList.forEach((s, idx) => {
-                if (s.pts.length >= 2) {
-                    const pStr = s.pts.map(([x, y]) => `${mapX(x).toFixed(1)},${mapY(y).toFixed(1)}`).join(" ");
-                    curvesSvg += `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
-                } else if (s.pts.length === 1) {
-                    const [x, y] = s.pts[0];
-                    curvesSvg += `<circle cx="${mapX(x).toFixed(1)}" cy="${mapY(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
+                if (s.stdBand) {
+                    bandsSvg += renderStdBandSvg(s.stdBand, s.color, mapX, mapY, "0.12", "0.30");
                 }
+                curvesSvg += renderCurvesSvg(s, mapX, mapY, 1.8);
 
                 const row = Math.floor(idx / colsPerRow);
                 const col = idx % colsPerRow;
@@ -2169,6 +2282,7 @@
                     <line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="currentColor" stroke-width="1.2"/>
                     <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="currentColor" stroke-width="1.2"/>
                     ${xAxisSvg}
+                    ${bandsSvg}
                     ${curvesSvg}
                     <text transform="rotate(-90 15 ${yMid.toFixed(1)})" x="15" y="${yMid.toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${esc(yTitle)}</text>
                     <text x="${padL + plotW / 2}" y="${H - 7}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${esc(xTitle)}</text>
@@ -2194,10 +2308,17 @@
                 if (!sharedY) {
                     let lo = Infinity;
                     let hi = -Infinity;
-                    s.pts.forEach(([, y]) => {
-                        if (y < lo) lo = y;
-                        if (y > hi) hi = y;
-                    });
+                    const scanY = (pts) => {
+                        pts.forEach(([, y]) => {
+                            if (y < lo) lo = y;
+                            if (y > hi) hi = y;
+                        });
+                    };
+                    Object.values(s.curves).forEach(scanY);
+                    if (s.stdBand) {
+                        scanY(s.stdBand.upper);
+                        scanY(s.stdBand.lower);
+                    }
                     [cyMin, cyMax] = padYRange(lo, hi);
                 }
 
@@ -2226,14 +2347,8 @@
                     cXSvg += `<text x="${px.toFixed(1)}" y="${cPadT + cPlotH + 15}" text-anchor="middle" font-size="9.5" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
                 }
 
-                let curveSvg = "";
-                if (s.pts.length >= 2) {
-                    const pStr = s.pts.map(([x, y]) => `${cMapX(x).toFixed(1)},${cMapY(y).toFixed(1)}`).join(" ");
-                    curveSvg = `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>`;
-                } else if (s.pts.length === 1) {
-                    const [x, y] = s.pts[0];
-                    curveSvg = `<circle cx="${cMapX(x).toFixed(1)}" cy="${cMapY(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
-                }
+                const bandSvg = s.stdBand ? renderStdBandSvg(s.stdBand, s.color, cMapX, cMapY, "0.16", "0.42") : "";
+                const curveSvg = renderCurvesSvg(s, cMapX, cMapY, 1.9);
 
                 return `
                     <div class="rf-wf-grid-cell">
@@ -2246,6 +2361,7 @@
                             <line x1="${cPadL}" y1="${cPadT + cPlotH}" x2="${cPadL + cPlotW}" y2="${cPadT + cPlotH}" stroke="currentColor" stroke-width="1.1"/>
                             <line x1="${cPadL}" y1="${cPadT}" x2="${cPadL}" y2="${cPadT + cPlotH}" stroke="currentColor" stroke-width="1.1"/>
                             ${cXSvg}
+                            ${bandSvg}
                             ${curveSvg}
                         </svg>
                     </div>
@@ -2254,6 +2370,26 @@
 
             bodyHtml = `<div class="rf-wf-grid" style="--rf-wf-cols: ${cols};">${cellsHtml}</div>`;
         }
+
+        const isStatActive = (st) => activeStats.includes(st);
+        const statLegendItems = [];
+        if (multiStat || showStd) {
+            if (isStatActive("mean")) {
+                statLegendItems.push(`<span class="rf-wf-stat-legend-item"><span class="rf-wf-stat-swatch"></span><span>${isTr ? "Mean (Ortalama)" : "Mean"}</span></span>`);
+            }
+            if (isStatActive("median")) {
+                statLegendItems.push(`<span class="rf-wf-stat-legend-item"><span class="rf-wf-stat-swatch${multiStat ? " is-dashed" : ""}"></span><span>${isTr ? "Median (Medyan)" : "Median"}</span></span>`);
+            }
+            if (isStatActive("mode")) {
+                statLegendItems.push(`<span class="rf-wf-stat-legend-item"><span class="rf-wf-stat-swatch${multiStat ? " is-dotted" : ""}"></span><span>${isTr ? "Mode (Mod)" : "Mode"}</span></span>`);
+            }
+            if (showStd) {
+                statLegendItems.push(`<span class="rf-wf-stat-legend-item"><span class="rf-wf-stat-swatch is-band"></span><span>&plusmn;1&sigma;</span></span>`);
+            }
+        }
+        const statLegendHtml = statLegendItems.length > 0
+            ? `<div class="rf-wf-stat-legend">${statLegendItems.join("")}</div>`
+            : "";
 
         const gridOptsHtml = isGrid
             ? `
@@ -2277,9 +2413,18 @@
                         <button type="button" class="btn ${!isGrid ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-layout="overlay" aria-pressed="${!isGrid ? "true" : "false"}">Overlay</button>
                         <button type="button" class="btn ${isGrid ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-layout="grid" aria-pressed="${isGrid ? "true" : "false"}">Grid</button>
                     </div>
+                    <div class="rf-mode-toggle" role="group" aria-label="${isTr ? "Dalga formu istatistikleri" : "Waveform statistics"}">
+                        <button type="button" class="btn ${isStatActive("mean") ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-stat="mean" aria-pressed="${isStatActive("mean") ? "true" : "false"}" title="${isTr ? "Ortalama (Mean) — düz çizgi" : "Mean — solid line"}">Mean</button>
+                        <button type="button" class="btn ${isStatActive("median") ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-stat="median" aria-pressed="${isStatActive("median") ? "true" : "false"}" ${hasMedianData ? "" : "disabled"} title="${isTr ? "Medyan (Median) — kesikli çizgi" : "Median — dashed line"}">Median</button>
+                        <button type="button" class="btn ${isStatActive("mode") ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-stat="mode" aria-pressed="${isStatActive("mode") ? "true" : "false"}" ${hasModeData ? "" : "disabled"} title="${isTr ? "Mod (Mode) — noktalı çizgi" : "Mode — dotted line"}">Mode</button>
+                    </div>
+                    <label class="rf-opt-check" title="${isTr ? "±1σ standart sapma bandını göster" : "Show ±1σ standard deviation band"}">
+                        <input type="checkbox" data-rf-wf-show-std ${showStd ? "checked" : ""} ${hasStdData ? "" : "disabled"}>
+                        <span>&plusmn;1&sigma;</span>
+                    </label>
                     ${gridOptsHtml}
                 </div>
-                <div class="rf-wf-body">${bodyHtml}</div>
+                <div class="rf-wf-body">${statLegendHtml}${bodyHtml}</div>
                 <div class="rf-figure-caption"><strong>${figLbl} ${figNum}.</strong> ${esc(capTxt)}</div>
             </div>
         `;
@@ -3394,6 +3539,8 @@
                         const layout = saved.layout || state.waveformLayout || "overlay";
                         const cols = clampWaveformCols(saved.cols !== undefined ? saved.cols : state.waveformGridCols);
                         const sharedY = saved.sharedY !== undefined ? Boolean(saved.sharedY) : Boolean(state.waveformGridSharedY);
+                        const stats = normalizeWaveformStats(saved.stats !== undefined ? saved.stats : state.waveformStats);
+                        const showStd = saved.showStd !== undefined ? Boolean(saved.showStd) : Boolean(state.waveformShowStd);
                         const myFigNum = nextFigNum();
                         const clLabel = cl.name || cl.clustering_id;
                         state.waveformFigureRegistry[figId] = {
@@ -3409,6 +3556,8 @@
                             layout,
                             cols,
                             sharedY,
+                            stats,
+                            showStd,
                         });
                     }
                 }
@@ -4582,6 +4731,8 @@
                     layout: prefs.layout || state.waveformLayout || "overlay",
                     cols: clampWaveformCols(prefs.cols !== undefined ? prefs.cols : state.waveformGridCols),
                     sharedY: prefs.sharedY !== undefined ? Boolean(prefs.sharedY) : Boolean(state.waveformGridSharedY),
+                    stats: normalizeWaveformStats(prefs.stats !== undefined ? prefs.stats : state.waveformStats),
+                    showStd: prefs.showStd !== undefined ? Boolean(prefs.showStd) : Boolean(state.waveformShowStd),
                 }
             );
             if (!html) return;
@@ -4602,22 +4753,55 @@
         };
 
         document.addEventListener("click", (e) => {
-            const btn = e.target && e.target.closest ? e.target.closest("[data-rf-wf-layout]") : null;
-            if (!btn) return;
-            const figBox = btn.closest("[data-rf-wf-fig-id]");
-            if (!figBox) return;
-            const figId = figBox.getAttribute("data-rf-wf-fig-id");
-            const entry = state.waveformFigureRegistry[figId];
-            if (!entry) return;
-            const nextLayout = btn.getAttribute("data-rf-wf-layout") === "grid" ? "grid" : "overlay";
-            const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
-            state.waveformLayout = nextLayout;
-            state.waveformPrefsByCluster[entry.clusterKey] = {
-                layout: nextLayout,
-                cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
-                sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
-            };
-            updateWaveformFigureInPlace(figBox, figId);
+            const layoutBtn = e.target && e.target.closest ? e.target.closest("[data-rf-wf-layout]") : null;
+            if (layoutBtn) {
+                const figBox = layoutBtn.closest("[data-rf-wf-fig-id]");
+                if (!figBox) return;
+                const figId = figBox.getAttribute("data-rf-wf-fig-id");
+                const entry = state.waveformFigureRegistry[figId];
+                if (!entry) return;
+                const nextLayout = layoutBtn.getAttribute("data-rf-wf-layout") === "grid" ? "grid" : "overlay";
+                const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+                state.waveformLayout = nextLayout;
+                state.waveformPrefsByCluster[entry.clusterKey] = {
+                    layout: nextLayout,
+                    cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                    sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+                    stats: prev.stats !== undefined ? prev.stats : state.waveformStats,
+                    showStd: prev.showStd !== undefined ? prev.showStd : state.waveformShowStd,
+                };
+                updateWaveformFigureInPlace(figBox, figId);
+                return;
+            }
+
+            const statBtn = e.target && e.target.closest ? e.target.closest("[data-rf-wf-stat]") : null;
+            if (statBtn && !statBtn.disabled) {
+                const figBox = statBtn.closest("[data-rf-wf-fig-id]");
+                if (!figBox) return;
+                const figId = figBox.getAttribute("data-rf-wf-fig-id");
+                const entry = state.waveformFigureRegistry[figId];
+                if (!entry) return;
+                const statKey = String(statBtn.getAttribute("data-rf-wf-stat") || "").trim().toLowerCase();
+                if (!["mean", "median", "mode"].includes(statKey)) return;
+                const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+                const curStats = normalizeWaveformStats(prev.stats !== undefined ? prev.stats : state.waveformStats);
+                let nextStats;
+                if (curStats.includes(statKey)) {
+                    if (curStats.length <= 1) return; // Keep at least 1 active statistic
+                    nextStats = curStats.filter((s) => s !== statKey);
+                } else {
+                    nextStats = normalizeWaveformStats(curStats.concat([statKey]));
+                }
+                state.waveformStats = nextStats;
+                state.waveformPrefsByCluster[entry.clusterKey] = {
+                    layout: prev.layout || state.waveformLayout || "overlay",
+                    cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                    sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+                    stats: nextStats,
+                    showStd: prev.showStd !== undefined ? prev.showStd : state.waveformShowStd,
+                };
+                updateWaveformFigureInPlace(figBox, figId);
+            }
         });
 
         const handleWaveformColsEvent = (e, isFinalChange) => {
@@ -4645,6 +4829,8 @@
                 layout: prev.layout || "grid",
                 cols: clamped,
                 sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+                stats: prev.stats !== undefined ? prev.stats : state.waveformStats,
+                showStd: prev.showStd !== undefined ? prev.showStd : state.waveformShowStd,
             };
             updateWaveformFigureInPlace(figBox, figId, { preserveControls: true });
         };
@@ -4653,6 +4839,26 @@
         document.addEventListener("change", (e) => {
             if (e.target && e.target.matches && e.target.matches("[data-rf-wf-cols]")) {
                 handleWaveformColsEvent(e, true);
+                return;
+            }
+            const stdCb = e.target && e.target.matches && e.target.matches("[data-rf-wf-show-std]") ? e.target : null;
+            if (stdCb) {
+                const figBox = stdCb.closest("[data-rf-wf-fig-id]");
+                if (!figBox) return;
+                const figId = figBox.getAttribute("data-rf-wf-fig-id");
+                const entry = state.waveformFigureRegistry[figId];
+                if (!entry) return;
+                const nextShowStd = Boolean(stdCb.checked);
+                const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+                state.waveformShowStd = nextShowStd;
+                state.waveformPrefsByCluster[entry.clusterKey] = {
+                    layout: prev.layout || state.waveformLayout || "overlay",
+                    cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                    sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+                    stats: prev.stats !== undefined ? prev.stats : state.waveformStats,
+                    showStd: nextShowStd,
+                };
+                updateWaveformFigureInPlace(figBox, figId, { preserveControls: true });
                 return;
             }
             const cb = e.target && e.target.matches && e.target.matches("[data-rf-wf-shared-y]") ? e.target : null;
@@ -4669,6 +4875,8 @@
                 layout: prev.layout || "grid",
                 cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
                 sharedY: nextSharedY,
+                stats: prev.stats !== undefined ? prev.stats : state.waveformStats,
+                showStd: prev.showStd !== undefined ? prev.showStd : state.waveformShowStd,
             };
             updateWaveformFigureInPlace(figBox, figId, { preserveControls: true });
         });

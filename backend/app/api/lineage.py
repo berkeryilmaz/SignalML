@@ -167,6 +167,8 @@ def get_entity_experiment_record_report(
     waveform_layout: str = Query(default="overlay"),
     waveform_grid_cols: int = Query(default=2, ge=1, le=12),
     waveform_shared_y: bool = Query(default=True),
+    waveform_stats: str = Query(default="mean"),
+    waveform_show_std: bool = Query(default=False),
 ):
     """Downloads the 14-section task-aware ML Experiment Record as PDF, Markdown, or JSON."""
     fmt = str(format or "pdf").strip().lower()
@@ -182,6 +184,13 @@ def get_entity_experiment_record_report(
             status_code=400,
             detail=f"Unsupported waveform_layout '{waveform_layout}'. Expected 'overlay' or 'grid'.",
         )
+    raw_stat_tokens = [tok.strip().lower() for tok in str(waveform_stats or "").split(",") if tok.strip()]
+    if not raw_stat_tokens or any(tok not in ("mean", "median", "mode") for tok in raw_stat_tokens):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported waveform_stats '{waveform_stats}'. Expected comma-separated subset of 'mean', 'median', 'mode'.",
+        )
+    parsed_wf_stats = [k for k in ("mean", "median", "mode") if k in set(raw_stat_tokens)]
     try:
         record = ExperimentRecordService.build_experiment_record(
             entity_type=entity_type,
@@ -225,6 +234,8 @@ def get_entity_experiment_record_report(
             waveform_layout=norm_wf_layout,
             waveform_grid_cols=waveform_grid_cols,
             waveform_shared_y=waveform_shared_y,
+            waveform_stats=parsed_wf_stats,
+            waveform_show_std=bool(waveform_show_std),
         )
     except Exception as exc:
         raise _to_http_exception(exc) from exc

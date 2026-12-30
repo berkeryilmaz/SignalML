@@ -465,6 +465,10 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
                 p = np.max(np.abs(x_c), axis=1)
                 mean_wf_full = np.mean(x_c, axis=0)
                 std_wf_full = np.std(x_c, axis=0)
+                x_sub = x_c[:, x_idx]
+                median_wf_sub = np.median(x_sub, axis=0)
+                from app.services.clustering_service import ClusteringService
+                mode_wf_sub = ClusteringService._compute_pointwise_mode(x_sub)
                 profiles.append({
                     "cluster_id": int(c),
                     "label": disp_label,
@@ -482,6 +486,8 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
                     "peak_index": int(np.argmax(np.abs(mean_wf_full))),
                     "mean_waveform": [round(float(x), 6) for x in mean_wf_full[x_idx]],
                     "std_waveform": [round(float(x), 6) for x in std_wf_full[x_idx]],
+                    "median_waveform": [round(float(x), 6) for x in median_wf_sub],
+                    "mode_waveform": [round(float(x), 6) for x in mode_wf_sub],
                 })
 
             if not profiles:

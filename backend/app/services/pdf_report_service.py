@@ -16,7 +16,7 @@ exercise the zero-dependency pure-Python PDF 1.4 fallback.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 from app.services.reporting.pdf_charts import (
     build_cluster_distribution_chart as _build_cluster_distribution_chart,
@@ -80,6 +80,8 @@ def render_experiment_record_pdf(
     waveform_layout: str = "overlay",
     waveform_grid_cols: int = 2,
     waveform_shared_y: bool = True,
+    waveform_stats: Optional[Sequence[str]] = None,
+    waveform_show_std: bool = False,
 ) -> bytes:
     """Render the task-aware ML Experiment Record PDF (14-section v2.0 or legacy v1.0)."""
     if not REPORTLAB_AVAILABLE:
@@ -109,4 +111,6 @@ def render_experiment_record_pdf(
         waveform_layout=waveform_layout,
         waveform_grid_cols=waveform_grid_cols,
         waveform_shared_y=waveform_shared_y,
+        waveform_stats=waveform_stats,
+        waveform_show_std=waveform_show_std,
     )

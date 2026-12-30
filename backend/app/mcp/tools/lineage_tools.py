@@ -78,6 +78,8 @@ def register_lineage_tools(mcp: FastMCP) -> None:
         waveform_layout: str = "overlay",
         waveform_grid_cols: int = 2,
         waveform_shared_y: bool = True,
+        waveform_stats: Optional[List[str]] = None,
+        waveform_show_std: bool = False,
     ) -> Dict[str, Any]:
         """Exports either the Academic Methods & Provenance report ('methods') or the ML Experiment Record ('experiment_record') as PDF, Markdown, or JSON (in 'en' or 'tr') to EXPORTS_DIR. Supports overlay/grid cluster waveform layouts for Experiment Record PDFs."""
 
@@ -92,6 +94,12 @@ def register_lineage_tools(mcp: FastMCP) -> None:
             if norm_wf_layout not in ("overlay", "grid"):
                 raise ValueError(f"Unsupported waveform_layout '{waveform_layout}'. Expected 'overlay' or 'grid'.")
             wf_cols = max(1, min(12, int(waveform_grid_cols or 2)))
+            parsed_wf_stats = ["mean"]
+            if waveform_stats is not None:
+                raw_st = [str(tok or "").strip().lower() for tok in waveform_stats if str(tok or "").strip()]
+                if not raw_st or any(tok not in ("mean", "median", "mode") for tok in raw_st):
+                    raise ValueError(f"Unsupported waveform_stats '{waveform_stats}'. Expected subset of ['mean', 'median', 'mode'].")
+                parsed_wf_stats = [k for k in ("mean", "median", "mode") if k in set(raw_st)]
             norm_lang = _normalize_lang(lang)
             ext = "md" if fmt in ("markdown", "md") else fmt
 
@@ -121,6 +129,8 @@ def register_lineage_tools(mcp: FastMCP) -> None:
                         waveform_layout=norm_wf_layout,
                         waveform_grid_cols=wf_cols,
                         waveform_shared_y=bool(waveform_shared_y),
+                        waveform_stats=parsed_wf_stats,
+                        waveform_show_std=bool(waveform_show_std),
                     )
                 elif fmt == "json":
                     payload_obj = {k: v for k, v in record.items() if k != "markdown"}

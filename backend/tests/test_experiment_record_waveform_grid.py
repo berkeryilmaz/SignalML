@@ -34,12 +34,18 @@ def _make_profiles_info(n_clusters: int = 4, signal_length: int = 24) -> Dict[st
         # Give each cluster a distinct amplitude scale to test shared_y vs per-cluster Y
         scale = 1.0 + cid * 10.0
         wf = [scale * (0.5 + (i / max(1, signal_length - 1))) for i in range(signal_length)]
+        med_wf = [v * 0.9 for v in wf]
+        mode_wf = [v * 0.8 for v in wf]
+        std_wf = [0.15 * scale for _ in range(signal_length)]
         profiles.append(
             {
                 "cluster_id": cid,
                 "label": f"Cluster {cid}",
                 "sample_count": 15 + cid * 5,
                 "mean_waveform": wf,
+                "median_waveform": med_wf,
+                "mode_waveform": mode_wf,
+                "std_waveform": std_wf,
                 "mean_val": sum(wf) / len(wf),
                 "mean_val_std": 0.1 * scale,
                 "rms_mean": scale,
@@ -171,6 +177,122 @@ def test_experiment_record_pdf_api_waveform_grid_and_validation(tmp_path):
     )
     assert r_invalid.status_code == 400
 
+    # Test multi-stat (mean, median, mode) + ±1σ band in PDF API
+    r_stats = client.get(
+        f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report"
+        "?format=pdf&lang=tr&waveform_layout=grid&waveform_grid_cols=2&waveform_stats=mean,median,mode&waveform_show_std=true"
+    )
+    assert r_stats.status_code == 200
+    assert "application/pdf" in r_stats.headers["content-type"]
+    assert r_stats.content.startswith(b"%PDF-")
+    stats_pdf_txt = " ".join(_extract_pdf_text(r_stats.content).split())
+    assert "Ortalama, Medyan, Mod" in stats_pdf_txt
+
+    r_bad_stats = client.get(
+        f"/api/lineage/entity/clustering/{sub_id}/experiment-record/report"
+        "?format=pdf&lang=en&waveform_stats=bogus"
+    )
+    assert r_bad_stats.status_code == 400
+
+
+def test_cluster_signal_profiles_include_median_mode_and_std(monkeypatch):
+    import numpy as np
+    from app.services.lineage_service import LineageService
+    from app.services.reporting.experiment_record import _compute_cluster_signal_profiles
+
+    # Strongly right-skewed cluster: 10 at 1.0, 6 at 8.0, 4 at 25.0 -> mode (1.0) < median (4.5) < mean (7.9)
+    c0 = np.vstack([
+        np.full((10, 16), 1.0, dtype=np.float64),
+        np.full((6, 16), 8.0, dtype=np.float64),
+        np.full((4, 16), 25.0, dtype=np.float64),
+    ])
+    c1 = np.full((10, 16), -2.0, dtype=np.float64)
+    signals = np.vstack([c0, c1])
+    labels = np.array([0] * len(c0) + [1] * len(c1), dtype=np.int64)
+
+    monkeypatch.setattr(
+        LineageService,
+        "align_clustering_to_dataset",
+        staticmethod(lambda clustering_id, signal_source="raw": {
+            "aligned_signals": signals,
+            "cluster_labels": labels,
+            "lineage_meta": {},
+            "matched_mask": np.ones(len(labels), dtype=bool),
+            "target_dataset": {"name": "SkewedTestDS", "is_root_raw": True},
+        }),
+    )
+
+    info = _compute_cluster_signal_profiles("dummy-cid")
+    assert info["available"] is True
+    p0 = next(p for p in info["profiles"] if p["cluster_id"] == 0)
+    assert len(p0["mean_waveform"]) == 16
+    assert len(p0["std_waveform"]) == 16
+    assert len(p0["median_waveform"]) == 16
+    assert len(p0["mode_waveform"]) == 16
+    assert p0["std_waveform"][0] > 5.0
+    assert p0["mode_waveform"][0] <= p0["median_waveform"][0] < p0["mean_waveform"][0]
+
+
+def test_cluster_waveforms_charts_render_multi_stat_and_std_band():
+    from reportlab.graphics.shapes import Polygon, PolyLine
+
+    profiles_info = _make_profiles_info(n_clusters=8)
+
+    # Single-stat overlay & grid: all clusters (including 5..7) must be solid (no dash array)
+    d_single_ov = pdf_charts.build_cluster_mean_waveforms_chart(
+        profiles_info,
+        max_width=pdf_components.CONTENT_WIDTH,
+        lang="en",
+        layout="overlay",
+        stats=["mean"],
+        show_std=False,
+    )
+    assert d_single_ov is not None
+    ov_curves = [el for el in d_single_ov.contents if isinstance(el, PolyLine)]
+    assert len(ov_curves) == 8
+    assert all(getattr(el, "strokeDashArray", None) is None for el in ov_curves)
+
+    d_single_gr = pdf_charts.build_cluster_mean_waveforms_chart(
+        profiles_info,
+        max_width=pdf_components.CONTENT_WIDTH,
+        lang="en",
+        layout="grid",
+        grid_cols=4,
+        stats=["mean"],
+        show_std=False,
+    )
+    assert d_single_gr is not None
+    gr_curves = [el for el in d_single_gr.contents if isinstance(el, PolyLine)]
+    assert len(gr_curves) == 8
+    assert all(getattr(el, "strokeDashArray", None) is None for el in gr_curves)
+
+    d_overlay = pdf_charts.build_cluster_mean_waveforms_chart(
+        profiles_info,
+        max_width=pdf_components.CONTENT_WIDTH,
+        lang="en",
+        layout="overlay",
+        stats=["mean", "median", "mode"],
+        show_std=True,
+    )
+    assert d_overlay is not None
+    assert any(isinstance(el, Polygon) for el in d_overlay.contents)
+    ov_texts = _extract_drawing_strings(d_overlay)
+    assert any("Median: dashed" in t and "Mode: dotted" in t and "±1σ" in t for t in ov_texts)
+
+    grid_drawings = pdf_charts.build_cluster_mean_waveforms_grid_drawings(
+        profiles_info,
+        max_width=pdf_components.CONTENT_WIDTH,
+        lang="tr",
+        grid_cols=2,
+        shared_y=False,
+        stats=["mean", "median", "mode"],
+        show_std=True,
+    )
+    assert len(grid_drawings) == 1
+    assert any(isinstance(el, Polygon) for el in grid_drawings[0].contents)
+    gr_texts = _extract_drawing_strings(grid_drawings[0])
+    assert any("Median: kesikli" in t and "Mode: noktalı" in t and "±1σ" in t for t in gr_texts)
+
 
 def test_frontend_html_and_js_waveform_grid_controls():
     repo_root = Path(__file__).resolve().parents[1]
@@ -186,6 +308,7 @@ def test_frontend_html_and_js_waveform_grid_controls():
         ".rf-wf-grid-cell",
         ".rf-wf-cell-head",
         ".rf-wf-cell-swatch",
+        ".rf-wf-stat-legend",
         "--rf-wf-cols",
     ):
         assert css_cls in html_src, f"Missing CSS rule '{css_cls}' in research_flow.html"
@@ -195,10 +318,17 @@ def test_frontend_html_and_js_waveform_grid_controls():
         "data-rf-wf-layout",
         "data-rf-wf-cols",
         "data-rf-wf-shared-y",
+        "data-rf-wf-stat",
+        "data-rf-wf-show-std",
         "data-rf-wf-fig-id",
         "waveform_layout",
         "waveform_grid_cols",
         "waveform_shared_y",
+        "waveform_stats",
+        "waveform_show_std",
+        "median_waveform",
+        "mode_waveform",
+        "std_waveform",
         "waveformFigureRegistry",
         "waveformPrefsByCluster",
     ):
