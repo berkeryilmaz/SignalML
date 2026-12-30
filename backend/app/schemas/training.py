@@ -59,3 +59,6 @@ class TrainingJobStatus(BaseModel):
     elapsed_seconds: float = 0.0
     error: Optional[str] = None
     evaluation: Optional[Dict[str, Any]] = None
+    execution_device: Optional[str] = None
+    gpu_used: bool = False
+    gpu_device_name: Optional[str] = None
