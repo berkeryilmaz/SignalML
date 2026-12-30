@@ -14,6 +14,7 @@ import tensorflow as tf
 from app.core.responses import SafeJSONResponse, patch_starlette_json_response
 from app.core.config import APP_DIR, STORAGE_DIR, DATA_DIR, HOST, PORT, DEBUG, CORS_ALLOW_ORIGINS
 from app.core.database import init_database, ensure_default_project
+from app.services.environment_info import probe_gpu_execution
 from app.api import (
     projects,
     data,
@@ -139,13 +140,40 @@ for route in app.routes:
 @app.get("/health", tags=["System"])
 @app.get("/api/health", tags=["System"])
 def health_check():
-    """System health check endpoint verifying TF, storage, and database."""
-    gpus = tf.config.list_physical_devices("GPU")
+    """System health check endpoint verifying TF, GPU op execution, storage, and database."""
+    try:
+        gpu_probe = probe_gpu_execution()
+    except Exception as exc:
+        logger.warning("GPU execution probe failed during health check: %s", exc)
+        try:
+            gpus = tf.config.list_physical_devices("GPU")
+            gpu_devs = [g.name for g in gpus]
+        except Exception:
+            gpu_devs = []
+        gpu_probe = {
+            "gpu_available": len(gpu_devs) > 0,
+            "gpu_devices": gpu_devs,
+            "logical_gpu_devices": [],
+            "gpu_device_names": [],
+            "verified_gpu_execution": False,
+            "execution_device": None,
+            "cuda_version": None,
+            "cudnn_version": None,
+            "gpu_memory_mb": None,
+        }
+
     return {
         "status": "healthy",
         "tensorflow_version": tf.__version__,
-        "gpu_available": len(gpus) > 0,
-        "gpu_devices": [g.name for g in gpus],
+        "gpu_available": bool(gpu_probe.get("gpu_available", False)),
+        "gpu_devices": list(gpu_probe.get("gpu_devices") or []),
+        "logical_gpu_devices": list(gpu_probe.get("logical_gpu_devices") or []),
+        "gpu_device_names": list(gpu_probe.get("gpu_device_names") or []),
+        "verified_gpu_execution": bool(gpu_probe.get("verified_gpu_execution", False)),
+        "execution_device": gpu_probe.get("execution_device"),
+        "cuda_version": gpu_probe.get("cuda_version"),
+        "cudnn_version": gpu_probe.get("cudnn_version"),
+        "gpu_memory_mb": gpu_probe.get("gpu_memory_mb"),
         "storage_writable": os.access(str(STORAGE_DIR), os.W_OK),
         "data_dir": str(DATA_DIR),
         "mcp_enabled": MCP_ENABLED,

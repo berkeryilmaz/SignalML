@@ -230,11 +230,49 @@ class TrainingMonitor {
         }
     }
 
+    updateComputeDeviceBadge(status) {
+        const badge = document.getElementById("train-compute-device-badge");
+        if (!badge || !status || typeof status !== "object") return;
+
+        const summary = (status.evaluation && typeof status.evaluation === "object" && status.evaluation.training_summary)
+            ? status.evaluation.training_summary
+            : {};
+        const hasDeviceSignal = Boolean(
+            status.execution_device ||
+            status.gpu_used === true ||
+            summary.execution_device ||
+            summary.gpu_used !== undefined
+        );
+        if (!hasDeviceSignal) return;
+
+        const gpuUsed = Boolean(status.gpu_used || summary.gpu_used);
+        const gpuName = status.gpu_device_name || summary.gpu_device_name || "GPU:0";
+        const execDev = status.execution_device || summary.execution_device || "";
+        const memInfo = (summary && typeof summary.gpu_memory_mb === "object") ? summary.gpu_memory_mb : null;
+        const hasPeakVram = memInfo && typeof memInfo.peak_mb === "number" && isFinite(memInfo.peak_mb);
+
+        if (gpuUsed) {
+            const vramSuffix = hasPeakVram ? ` · Peak ${memInfo.peak_mb.toFixed(0)} MB` : "";
+            badge.className = "badge badge-success badge-mono";
+            badge.textContent = `GPU: ${gpuName}${vramSuffix}`;
+            badge.title = [
+                `GPU: ${gpuName}`,
+                execDev ? `Device: ${execDev}` : "",
+                hasPeakVram ? `VRAM current ${memInfo.current_mb} MB / peak ${memInfo.peak_mb} MB` : ""
+            ].filter(Boolean).join(" • ");
+        } else {
+            badge.className = "badge badge-neutral badge-mono";
+            badge.textContent = "CPU Execution";
+            badge.title = execDev ? `Execution device: ${execDev}` : "TensorFlow CPU execution";
+        }
+    }
+
     updateCharts(statusData) {
         this.updateUI(statusData);
     }
 
     updateUI(status) {
+        this.updateComputeDeviceBadge(status);
         const setVal = (id, val) => this.setStatVal(id, val);
         const hist = status.history || {};
         const lossData = hist.loss || [];
@@ -357,12 +395,37 @@ class TrainingMonitor {
         const container = document.getElementById("evaluation-results-container");
         if (!container) return;
 
+        if (evalData && evalData.training_summary) {
+            this.updateComputeDeviceBadge({ evaluation: evalData });
+        }
+
         const iconFn = (window.SignalML && typeof window.SignalML.icon === "function") ? window.SignalML.icon.bind(window.SignalML) : (() => "");
 
         let html = `
             <div class="card">
                 <div class="card-title">Model Evaluation Metrics</div>
         `;
+
+        const ts = (evalData.training_summary && typeof evalData.training_summary === "object")
+            ? evalData.training_summary
+            : {};
+        let weightBadgeHtml = "";
+        if (ts.weight_selection) {
+            const isBest = ts.weight_selection === "best_epoch";
+            const epSuffix = ts.weights_epoch != null ? ` (#${ts.weights_epoch})` : "";
+            const label = isBest ? `Weights: Best Epoch${epSuffix}` : `Weights: Final Epoch${epSuffix}`;
+            const badgeCls = isBest ? "badge-success" : "badge-neutral";
+            weightBadgeHtml = `<span class="badge ${badgeCls}">${this.escapeHtml(label)}</span>`;
+        }
+        const mem = (ts.gpu_memory_mb && typeof ts.gpu_memory_mb === "object") ? ts.gpu_memory_mb : null;
+        const peakMbTxt = (mem && typeof mem.peak_mb === "number" && isFinite(mem.peak_mb))
+            ? ` · Peak VRAM ${mem.peak_mb.toFixed(0)} MB`
+            : "";
+        const devicePillHtml = ts.gpu_used
+            ? `<span class="badge badge-success badge-mono" title="${this.escapeHtml(ts.execution_device || "")}">GPU: ${this.escapeHtml(ts.gpu_device_name || "GPU:0")}${this.escapeHtml(peakMbTxt)}</span>`
+            : (ts.execution_device
+                ? `<span class="badge badge-neutral badge-mono" title="${this.escapeHtml(ts.execution_device)}">CPU</span>`
+                : "");
 
         if (evalData.split_info && typeof evalData.split_info === "object") {
             const si = evalData.split_info;
@@ -378,10 +441,19 @@ class TrainingMonitor {
                             · Test: <strong>${si.test_count ?? 0}</strong> (${Math.round((si.test_ratio || 0) * 100)}%)
                         </span>
                     </div>
-                    <div class="row gap-2">
+                    <div class="row gap-2 flex-wrap">
+                        ${devicePillHtml}
+                        ${weightBadgeHtml}
                         <span class="badge badge-mono">Seed: ${this.escapeHtml(seedTxt)}</span>
                         ${si.stratify_applied ? `<span class="badge badge-success">Stratified</span>` : ""}
                     </div>
+                </div>
+            `;
+        } else if (weightBadgeHtml || devicePillHtml) {
+            html += `
+                <div class="tile p-2 px-3 mb-4 row gap-2 flex-wrap text-xs">
+                    ${devicePillHtml}
+                    ${weightBadgeHtml}
                 </div>
             `;
         }

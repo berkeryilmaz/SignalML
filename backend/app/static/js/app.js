@@ -866,12 +866,38 @@ const SignalML = {
                 const data = await this.safeJson(res);
                 const gpuEl = document.getElementById("health-gpu-pill");
                 if (gpuEl) {
-                    if (data.gpu_available) {
+                    const devName = (Array.isArray(data.gpu_device_names) && data.gpu_device_names[0])
+                        || (Array.isArray(data.gpu_devices) && data.gpu_devices[0])
+                        || "";
+                    const execDev = data.execution_device || "";
+                    const cudaTxt = data.cuda_version ? `CUDA ${data.cuda_version}` : "";
+                    const isVerifiedGpu = Boolean(data.verified_gpu_execution)
+                        || (Boolean(data.gpu_available) && data.verified_gpu_execution === undefined);
+                    const isCpuFallback = Boolean(data.gpu_available) && data.verified_gpu_execution === false;
+
+                    if (isVerifiedGpu) {
                         gpuEl.classList.add("is-gpu");
                         gpuEl.innerHTML = `${this.icon("cpu")}<span>GPU Active</span>`;
+                        gpuEl.title = [
+                            devName ? `GPU: ${devName}` : "Verified GPU execution",
+                            execDev ? `Device: ${execDev}` : "",
+                            cudaTxt
+                        ].filter(Boolean).join(" • ");
+                    } else if (isCpuFallback) {
+                        gpuEl.classList.remove("is-gpu");
+                        gpuEl.innerHTML = `${this.icon("cpu")}<span>GPU (CPU Fallback)</span>`;
+                        gpuEl.title = [
+                            devName ? `Detected GPU: ${devName}` : "Physical GPU detected",
+                            "TensorFlow ops fell back to CPU",
+                            execDev ? `Device: ${execDev}` : ""
+                        ].filter(Boolean).join(" • ");
                     } else {
                         gpuEl.classList.remove("is-gpu");
                         gpuEl.innerHTML = `${this.icon("cpu")}<span>CPU Mode</span>`;
+                        gpuEl.title = [
+                            "TensorFlow CPU execution",
+                            execDev ? `Device: ${execDev}` : ""
+                        ].filter(Boolean).join(" • ");
                     }
                 }
             }

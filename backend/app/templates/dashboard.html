@@ -113,7 +113,21 @@
             if (healthRes.ok) {
                 const h = await SignalML.safeJson(healthRes);
                 document.getElementById("dash-tf-version").textContent = `Keras / TF ${h.tensorflow_version || ""}`;
-                document.getElementById("dash-tf-device").textContent = h.gpu_available ? `GPU: ${h.gpu_devices[0]}` : "CPU Optimized Execution";
+                const devEl = document.getElementById("dash-tf-device");
+                const gpuName = (Array.isArray(h.gpu_device_names) && h.gpu_device_names[0])
+                    || (Array.isArray(h.gpu_devices) && h.gpu_devices[0])
+                    || "GPU:0";
+                const cudaSuffix = h.cuda_version ? ` · CUDA ${h.cuda_version}` : "";
+                if (h.verified_gpu_execution || (h.gpu_available && h.verified_gpu_execution === undefined)) {
+                    devEl.textContent = `GPU: ${gpuName} (Verified)${cudaSuffix}`;
+                } else if (h.gpu_available && h.verified_gpu_execution === false) {
+                    devEl.textContent = "GPU Detected (CPU Fallback)";
+                } else {
+                    devEl.textContent = "CPU Optimized Execution";
+                }
+                if (h.execution_device) {
+                    devEl.title = `Execution device: ${h.execution_device}`;
+                }
             }
         } catch (e) {
             console.error(e);

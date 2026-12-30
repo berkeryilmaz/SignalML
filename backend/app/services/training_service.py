@@ -39,7 +39,11 @@ from app.services.keras_model_builder import (
     PositionalEncoding,
     CustomSignalLayer,
 )
-from app.services.environment_info import collect_execution_environment
+from app.services.environment_info import (
+    collect_execution_environment,
+    get_gpu_memory_info,
+    probe_gpu_execution,
+)
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -330,6 +334,9 @@ class TrainingJob:
         self.start_time: float = 0.0
         self.elapsed_seconds: float = 0.0
         self.finished_at: float = 0.0
+        self.execution_device: Optional[str] = None
+        self.gpu_used: bool = False
+        self.gpu_device_name: Optional[str] = None
         self.cancel_requested = threading.Event()
         self.thread: Optional[threading.Thread] = None
 
@@ -345,6 +352,9 @@ class TrainingJob:
             eval_snap = copy.deepcopy(self.evaluation)
             error_msg = self.error_message
             elapsed = round(self.elapsed_seconds, 2)
+            execution_device = self.execution_device
+            gpu_used = self.gpu_used
+            gpu_device_name = self.gpu_device_name
         return {
             "job_id": self.job_id,
             "project_id": self.project_id,
@@ -360,6 +370,9 @@ class TrainingJob:
             "evaluation": _sanitize_json_floats(eval_snap),
             "error": error_msg,
             "elapsed_seconds": elapsed,
+            "execution_device": execution_device,
+            "gpu_used": gpu_used,
+            "gpu_device_name": gpu_device_name,
         }
 
 
@@ -385,6 +398,8 @@ class CancelCallback(keras.callbacks.Callback):
         is_idec: bool = False,
         initial_epoch_applied: bool = False,
         best_checkpoint_path: Optional[Path] = None,
+        monitor_metric: str = "val_loss",
+        track_best_weights: bool = True,
     ):
         super().__init__()
         self.job = job
@@ -395,6 +410,11 @@ class CancelCallback(keras.callbacks.Callback):
         self.is_idec = is_idec
         self.initial_epoch_applied = initial_epoch_applied
         self.best_checkpoint_path = Path(best_checkpoint_path) if best_checkpoint_path is not None else None
+        self.monitor_metric: str = monitor_metric
+        self.track_best_weights: bool = bool(track_best_weights)
+        self.best_metric_value: float = float("inf")
+        self.best_epoch: Optional[int] = None
+        self.best_weights: Optional[List[np.ndarray]] = None
         self.best_val_loss: float = float("inf")
         self.completed_epochs: int = 0
         self.cancelled_mid_epoch: bool = False
@@ -487,6 +507,20 @@ class CancelCallback(keras.callbacks.Callback):
             return
 
         self.completed_epochs += 1
+
+        monitored_raw = logs.get(self.monitor_metric)
+        if monitored_raw is None and self.monitor_metric != "loss":
+            monitored_raw = logs.get("loss")
+        if monitored_raw is not None:
+            try:
+                monitored_f = float(monitored_raw)
+                if np.isfinite(monitored_f) and monitored_f < self.best_metric_value:
+                    self.best_metric_value = monitored_f
+                    self.best_epoch = actual_epoch
+                    if self.track_best_weights and callable(getattr(self.model, "get_weights", None)):
+                        self.best_weights = [np.array(w, copy=True) for w in self.model.get_weights()]
+            except (TypeError, ValueError):
+                pass
 
         val_loss_raw = logs.get("val_loss")
         if self.best_checkpoint_path is not None and val_loss_raw is not None:
@@ -1073,6 +1107,9 @@ class TrainingService:
         encoder = None
         ae_model = None
         tf_acquired = False
+        restore_best_weights = bool(job.config.get("restore_best_weights", True))
+        weights_epoch: Optional[int] = None
+        weights_restored: bool = False
 
         with job._lock:
             if job.cancel_requested.is_set() or job.status == "stopped":
@@ -1100,6 +1137,23 @@ class TrainingService:
 
             acquire_tf_session()
             tf_acquired = True
+
+            try:
+                gpu_probe = probe_gpu_execution()
+                gpu_names = gpu_probe.get("gpu_device_names") or []
+                with job._lock:
+                    job.execution_device = gpu_probe.get("execution_device")
+                    job.gpu_used = bool(gpu_probe.get("verified_gpu_execution", False))
+                    job.gpu_device_name = str(gpu_names[0]) if gpu_names else None
+            except Exception as probe_exc:
+                logger.warning("Failed to probe compute device for training job %s: %s", job.job_id, probe_exc)
+            logger.info(
+                "Training job %s compute device: %s (gpu_used=%s, gpu_name=%s)",
+                job.job_id,
+                job.execution_device,
+                job.gpu_used,
+                job.gpu_device_name,
+            )
 
             # Apply deterministic PRNG seeds across Python, NumPy, TensorFlow, and Keras
             seed = apply_random_seed(job.config.get("seed", 42))
@@ -1266,6 +1320,7 @@ class TrainingService:
             callbacks = [cancel_cb]
 
             if is_idec:
+                cancel_cb.track_best_weights = False
                 recon_out_idx = 1 - clustering_out_idx
                 gamma = float(job.config.get("gamma", 0.1))
                 pretrain_epochs = int(job.config.get("pretrain_epochs", 5))
@@ -1386,7 +1441,9 @@ class TrainingService:
                 patience = int(job.config.get("patience", 5))
                 best_monitor_loss = float("inf")
                 wait_patience = 0
+                best_tracked_loss = float("inf")
                 best_weights = None
+                best_weights_epoch: Optional[int] = None
 
                 current_epoch = epoch_offset
                 target_total_epochs = epoch_offset + epochs
@@ -1447,29 +1504,40 @@ class TrainingService:
                             while len(job.history["val_accuracy"]) < cur_ep:
                                 job.history["val_accuracy"].append(round(cl_conf_val, 4) if cl_conf_val is not None else None)
 
-                        # Early stopping check
+                        # Early stopping / best-weight check
                         current_loss = None
                         if val_data is not None and "val_loss" in job.history and job.history["val_loss"]:
                             current_loss = job.history["val_loss"][-1]
                         elif "loss" in job.history and job.history["loss"]:
                             current_loss = job.history["loss"][-1]
 
+                    if restore_best_weights and current_loss is not None and np.isfinite(current_loss):
+                        if current_loss < best_tracked_loss:
+                            best_tracked_loss = current_loss
+                            best_weights = [np.array(w, copy=True) for w in model.get_weights()]
+                            best_weights_epoch = cur_ep
+
                     if early_stopping and current_loss is not None and np.isfinite(current_loss):
                         if current_loss < best_monitor_loss - 1e-4:
                             best_monitor_loss = current_loss
                             wait_patience = 0
-                            best_weights = model.get_weights()
                         else:
                             wait_patience += step
                             if wait_patience >= patience:
-                                if best_weights is not None:
-                                    model.set_weights(best_weights)
                                 break
 
                     current_epoch = next_epoch
 
                 if job.status == "failed":
                     return
+
+                if restore_best_weights and best_weights is not None:
+                    model.set_weights(best_weights)
+                    weights_epoch = best_weights_epoch
+                    weights_restored = True
+                else:
+                    weights_epoch = job.current_epoch if job.current_epoch > 0 else None
+                    weights_restored = False
 
                 # 5. Rich IDEC Evaluation Metrics (prefer held-out test set, then val, then train)
                 eval_X = X_test if X_test is not None else (X_val if X_val is not None else X_train)
@@ -1659,13 +1727,16 @@ class TrainingService:
                     loss_weights=loss_weights_cfg,
                 )
 
+                monitor = "val_loss" if validation_data is not None else "loss"
+                cancel_cb.monitor_metric = monitor
+                cancel_cb.track_best_weights = restore_best_weights
+
                 if job.config.get("early_stopping", False):
                     patience = int(job.config.get("patience", 5))
-                    monitor = "val_loss" if validation_data is not None else "loss"
                     callbacks.append(keras.callbacks.EarlyStopping(
                         monitor=monitor,
                         patience=patience,
-                        restore_best_weights=True
+                        restore_best_weights=False
                     ))
 
                 model.fit(
@@ -1681,6 +1752,14 @@ class TrainingService:
 
                 if job.status == "failed":
                     return
+
+                if restore_best_weights and cancel_cb.best_weights is not None:
+                    model.set_weights(cancel_cb.best_weights)
+                    weights_epoch = cancel_cb.best_epoch
+                    weights_restored = True
+                else:
+                    weights_epoch = job.current_epoch if job.current_epoch > 0 else None
+                    weights_restored = False
 
                 # Run evaluation on held-out test set if present, else validation set, else training set
                 if X_test is not None:
@@ -1742,6 +1821,9 @@ class TrainingService:
                 final_eval = copy.deepcopy(job.evaluation or {})
                 final_error = job.error_message
                 elapsed_seconds = round(float(job.elapsed_seconds or 0.0), 3)
+                exec_device = job.execution_device
+                gpu_used = bool(job.gpu_used)
+                gpu_device_name = job.gpu_device_name
 
             completed_epochs = (
                 max((len(v) for v in final_history.values() if isinstance(v, list)), default=0)
@@ -1780,6 +1862,7 @@ class TrainingService:
                             best_metric_value = val
                             best_epoch = ep_idx
 
+            gpu_memory_mb = get_gpu_memory_info() if gpu_used else None
             final_eval["training_summary"] = {
                 "stop_reason": stop_reason,
                 "completed_epochs": int(completed_epochs),
@@ -1787,7 +1870,15 @@ class TrainingService:
                 "best_epoch": best_epoch,
                 "best_metric_name": best_metric_name,
                 "best_metric_value": best_metric_value,
+                "restore_best_weights": restore_best_weights,
+                "weight_selection": "best_epoch" if restore_best_weights else "final_epoch",
+                "weights_restored": weights_restored,
+                "weights_epoch": weights_epoch if weights_epoch is not None else (best_epoch if restore_best_weights else (completed_epochs or None)),
                 "elapsed_seconds": elapsed_seconds,
+                "execution_device": exec_device,
+                "gpu_used": gpu_used,
+                "gpu_device_name": gpu_device_name,
+                "gpu_memory_mb": gpu_memory_mb,
             }
             final_eval["execution_environment"] = collect_execution_environment()
             with job._lock:

@@ -441,6 +441,11 @@ def _render_clustering_entries(
     styles: Dict[str, Any],
     counters: Dict[str, int],
     lang: str,
+    waveform_layout: str = "overlay",
+    waveform_grid_cols: int = 2,
+    waveform_shared_y: bool = True,
+    waveform_stats: Optional[Sequence[str]] = None,
+    waveform_show_std: bool = False,
 ) -> List[Any]:
     is_tr = _pc.normalize_lang(lang) == "tr"
     flowables: List[Any] = []
@@ -468,11 +473,14 @@ def _render_clustering_entries(
         flowables.append(_pc.make_kv_table(kv_items, styles=styles, lang=lang))
         flowables.append(Spacer(1, 4))
 
-        def _fmt_cluster_lbl(raw: str) -> str:
+        def _fmt_cluster_lbl(raw: Any, is_noise: bool = False, cluster_id: Any = None) -> str:
             s = str(raw or "").strip()
+            noise_flag = bool(is_noise) or str(cluster_id).strip() == "-1"
+            if not s or (noise_flag and s in ("-1", "Cluster -1", "Küme -1")):
+                s = "Noise (-1)" if noise_flag else (f"Cluster {cluster_id}" if cluster_id is not None else "—")
             if not is_tr:
                 return s
-            if s.lower() in ("noise (-1)", "noise"):
+            if s.lower() in ("noise (-1)", "noise", "gürültü (-1)", "gürültü"):
                 return "Gürültü (-1)"
             if s.startswith("Cluster "):
                 return "Küme " + s[len("Cluster "):]
@@ -485,7 +493,11 @@ def _render_clustering_entries(
             d_hdr = ["Küme", "Örnek Sayısı", "Oran (%)"] if is_tr else ["Cluster", "Samples", "Proportion (%)"]
             d_rows = [
                 [
-                    _fmt_cluster_lbl(str(_first_nonempty(item.get("label"), item.get("cluster_id")))),
+                    _fmt_cluster_lbl(
+                        item.get("label"),
+                        is_noise=bool(item.get("is_noise")),
+                        cluster_id=item.get("cluster_id"),
+                    ),
                     f"{int(item.get('count') or 0):,}",
                     f"{float(item.get('ratio') or 0) * 100:.2f}%",
                 ]
@@ -537,7 +549,11 @@ def _render_clustering_entries(
                     minmax_str = "—" if (min_s == "—" and max_s == "—") else f"{min_s} / {max_s}"
                     pi_v = prof.get("peak_index")
                     p_rows.append([
-                        _fmt_cluster_lbl(str(_first_nonempty(prof.get("label"), f"Cluster {prof.get('cluster_id', '')}"))),
+                        _fmt_cluster_lbl(
+                            prof.get("label"),
+                            is_noise=bool(prof.get("is_noise")),
+                            cluster_id=prof.get("cluster_id"),
+                        ),
                         f"{int(sc_v):,}" if sc_v is not None else "—",
                         _format_mean_sd(prof.get("mean_val"), prof.get("mean_val_std")),
                         _format_mean_sd(prof.get("rms_mean"), prof.get("rms_std")),
@@ -559,22 +575,57 @@ def _render_clustering_entries(
                 )
                 flowables.append(Spacer(1, 6))
 
-                wf_chart = _charts.build_cluster_mean_waveforms_chart(
-                    profiles_info,
-                    max_width=_pc.CONTENT_WIDTH,
-                    lang=lang,
-                )
-                if wf_chart is not None:
-                    trunc_note = ""
-                    if len(profiles) > 10:
-                        trunc_note = "; ilk 10 küme gösterilmiştir" if is_tr else "; first 10 clusters shown"
-                    fig_cap = (
-                        f"Küme bazlı ortalama sinyal dalga formları ({cname}; {src_kind}{trunc_note})."
-                        if is_tr
-                        else f"Mean cluster signal waveforms ({cname}; {src_kind}{trunc_note})."
+                norm_wf_layout = "grid" if str(waveform_layout or "overlay").strip().lower() == "grid" else "overlay"
+                active_wf_stats = _charts._normalize_waveform_stats(waveform_stats)
+                wf_show_std = bool(waveform_show_std)
+                stat_lbl_map = {"mean": "Ortalama" if is_tr else "Mean", "median": "Medyan" if is_tr else "Median", "mode": "Mod" if is_tr else "Mode"}
+                stat_parts = [stat_lbl_map[s] for s in active_wf_stats]
+                if wf_show_std:
+                    stat_parts.append("±1σ")
+                stat_note = "" if (active_wf_stats == ("mean",) and not wf_show_std) else f"; {', '.join(stat_parts)}"
+
+                if norm_wf_layout == "grid":
+                    eff_cols = max(1, min(8, int(waveform_grid_cols or 2)))
+                    wf_drawings = _charts.build_cluster_mean_waveforms_grid_drawings(
+                        profiles_info,
+                        max_width=_pc.CONTENT_WIDTH,
+                        lang=lang,
+                        grid_cols=eff_cols,
+                        shared_y=bool(waveform_shared_y),
+                        stats=active_wf_stats,
+                        show_std=wf_show_std,
                     )
-                    flowables.append(_pc.make_figure_block(counters, fig_cap, wf_chart, styles=styles, lang=lang))
-                    flowables.append(Spacer(1, 5))
+                    n_chunks = len(wf_drawings)
+                    for chunk_i, wf_drw in enumerate(wf_drawings, 1):
+                        part_suffix = f" ({chunk_i}/{n_chunks})" if n_chunks > 1 else ""
+                        grid_note = f"; grid, {eff_cols} kolon" if is_tr else f"; grid, {eff_cols} cols"
+                        fig_cap = (
+                            f"Küme bazlı ortalama sinyal dalga formları ({cname}; {src_kind}{stat_note}{grid_note}){part_suffix}."
+                            if is_tr
+                            else f"Mean cluster signal waveforms ({cname}; {src_kind}{stat_note}{grid_note}){part_suffix}."
+                        )
+                        flowables.append(_pc.make_figure_block(counters, fig_cap, wf_drw, styles=styles, lang=lang))
+                        flowables.append(Spacer(1, 5))
+                else:
+                    wf_chart = _charts.build_cluster_mean_waveforms_chart(
+                        profiles_info,
+                        max_width=_pc.CONTENT_WIDTH,
+                        lang=lang,
+                        layout="overlay",
+                        stats=active_wf_stats,
+                        show_std=wf_show_std,
+                    )
+                    if wf_chart is not None:
+                        trunc_note = ""
+                        if len(profiles) > 10:
+                            trunc_note = "; ilk 10 küme gösterilmiştir" if is_tr else "; first 10 clusters shown"
+                        fig_cap = (
+                            f"Küme bazlı ortalama sinyal dalga formları ({cname}; {src_kind}{stat_note}{trunc_note})."
+                            if is_tr
+                            else f"Mean cluster signal waveforms ({cname}; {src_kind}{stat_note}{trunc_note})."
+                        )
+                        flowables.append(_pc.make_figure_block(counters, fig_cap, wf_chart, styles=styles, lang=lang))
+                        flowables.append(Spacer(1, 5))
     return flowables
 
 
@@ -1288,7 +1339,20 @@ def _render_section_body(
         clusts = [c for c in (sec_dict.get("clusterings") or []) if isinstance(c, dict)]
         task_analysis = sec_dict.get("task_analysis")
         if clusts:
-            flowables.extend(_render_clustering_entries(clusts, section_num, styles, counters, lang))
+            flowables.extend(
+                _render_clustering_entries(
+                    clusts,
+                    section_num,
+                    styles,
+                    counters,
+                    lang,
+                    waveform_layout=str(context.get("waveform_layout") or "overlay"),
+                    waveform_grid_cols=int(context.get("waveform_grid_cols") or 2),
+                    waveform_shared_y=bool(context.get("waveform_shared_y", True)),
+                    waveform_stats=context.get("waveform_stats"),
+                    waveform_show_std=bool(context.get("waveform_show_std", False)),
+                )
+            )
         if task_analysis:
             if flowables:
                 flowables.append(Spacer(1, 5))
@@ -1608,6 +1672,11 @@ def render_experiment_record_pdf(
     lang: str = "en",
     include_model_artifact: Optional[bool] = None,
     include_dim_reduction: Optional[bool] = None,
+    waveform_layout: str = "overlay",
+    waveform_grid_cols: int = 2,
+    waveform_shared_y: bool = True,
+    waveform_stats: Optional[Sequence[str]] = None,
+    waveform_show_std: bool = False,
 ) -> bytes:
     """
     Render the task-aware ML Experiment Record PDF (14-section v2.0 or legacy
@@ -1765,6 +1834,11 @@ def render_experiment_record_pdf(
         "task_category": task_category,
         "schema_version": schema_version,
         "ts_utc": gen_utc_display,
+        "waveform_layout": waveform_layout,
+        "waveform_grid_cols": waveform_grid_cols,
+        "waveform_shared_y": waveform_shared_y,
+        "waveform_stats": waveform_stats,
+        "waveform_show_std": waveform_show_std,
     }
 
     for vis_idx, (sec_key, title_en, title_tr) in enumerate(visible_sections, 1):

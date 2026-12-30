@@ -10,6 +10,7 @@
         <p class="page-desc">Background job execution with real-time loss/accuracy curves, early stopping, and evaluation metrics</p>
     </div>
     <div class="page-actions">
+        <span id="train-compute-device-badge" class="badge badge-neutral" title="TensorFlow compute device">Checking device...</span>
         <button class="btn btn-danger" id="cancel-train-btn">Stop training</button>
         <button class="btn btn-secondary" id="resume-train-btn">{{ icon('rotate-ccw') }} <span>Resume training</span></button>
         <button class="btn btn-primary" id="start-train-btn">{{ icon('play') }} <span>Start training</span></button>
@@ -115,6 +116,13 @@
                         <option value="false">Disabled</option>
                     </select>
                 </div>
+            </div>
+            <div class="form-group">
+                <label class="form-label" for="train-weight-strategy">Final model weights</label>
+                <select id="train-weight-strategy" class="form-control">
+                    <option value="best" selected>Restore best epoch weights (lowest val_loss / loss)</option>
+                    <option value="last">Keep final epoch weights (end of training)</option>
+                </select>
             </div>
             <div class="row gap-4 text-xs">
                 <label class="check m-0">
@@ -301,6 +309,46 @@
             });
         }
         monitor = new TrainingMonitor("training-curves-chart");
+
+        (async () => {
+            try {
+                const hRes = await fetch("/health");
+                if (hRes.ok) {
+                    const h = await SignalML.safeJson(hRes);
+                    const badge = document.getElementById("train-compute-device-badge");
+                    if (badge) {
+                        const gpuName = (Array.isArray(h.gpu_device_names) && h.gpu_device_names[0])
+                            || (Array.isArray(h.gpu_devices) && h.gpu_devices[0])
+                            || "GPU:0";
+                        const isVerified = Boolean(h.verified_gpu_execution)
+                            || (Boolean(h.gpu_available) && h.verified_gpu_execution === undefined);
+                        if (isVerified) {
+                            badge.className = "badge badge-success badge-mono";
+                            badge.textContent = `GPU: ${gpuName} (Verified)`;
+                            badge.title = [
+                                `GPU: ${gpuName}`,
+                                h.execution_device ? `Device: ${h.execution_device}` : "",
+                                h.cuda_version ? `CUDA ${h.cuda_version}` : ""
+                            ].filter(Boolean).join(" • ");
+                        } else if (h.gpu_available && h.verified_gpu_execution === false) {
+                            badge.className = "badge badge-warning badge-mono";
+                            badge.textContent = "GPU (CPU Fallback)";
+                            badge.title = [
+                                `Detected: ${gpuName}`,
+                                "Ops fell back to CPU",
+                                h.execution_device ? `Device: ${h.execution_device}` : ""
+                            ].filter(Boolean).join(" • ");
+                        } else {
+                            badge.className = "badge badge-neutral badge-mono";
+                            badge.textContent = "CPU Execution";
+                            badge.title = h.execution_device
+                                ? `Execution device: ${h.execution_device}`
+                                : "TensorFlow CPU execution";
+                        }
+                    }
+                }
+            } catch (_) {}
+        })();
 
         let selectedModelMeta = null;
         let selectedDatasetSchema = null;
@@ -807,6 +855,7 @@
                 stratify: stratifyVal,
                 early_stopping: document.getElementById("train-es").value === "true",
                 patience: 5,
+                restore_best_weights: (document.getElementById("train-weight-strategy")?.value || "best") === "best",
                 resume: Boolean(isResume),
                 frozen_layers: getFrozenLayers(),
                 idec_mode: idecMode,

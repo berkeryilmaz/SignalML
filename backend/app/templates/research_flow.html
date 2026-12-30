@@ -774,6 +774,151 @@
     .rf-figure-caption strong {
         color: var(--rf-paper-ink);
     }
+    .rf-wf-controls {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 10px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--rf-paper-rule-light);
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 11.5px;
+        color: var(--rf-paper-body);
+        text-align: left;
+    }
+    .rf-wf-controls .rf-mode-toggle {
+        background: var(--rf-paper-tint);
+        border-color: var(--rf-paper-rule-light);
+    }
+    .rf-wf-controls .rf-opt-check {
+        background: var(--rf-paper-tint);
+        border-color: var(--rf-paper-rule-light);
+        color: var(--rf-paper-body);
+    }
+    .rf-wf-controls .rf-opt-check:has(input:checked) {
+        border-color: var(--rf-paper-accent);
+        color: var(--rf-paper-ink);
+        background: var(--rf-paper-bg);
+    }
+    .rf-wf-grid-opts {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+    }
+    .rf-wf-cols-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11.5px;
+        color: var(--rf-paper-body);
+        margin: 0;
+    }
+    .rf-wf-cols-input {
+        width: 58px;
+        min-width: 52px;
+        height: 26px;
+        padding: 2px 6px;
+        font-family: var(--rf-mono);
+        font-size: 11.5px;
+        text-align: center;
+        background: var(--rf-paper-bg);
+        color: var(--rf-paper-ink);
+        border: 1px solid var(--rf-paper-rule-light);
+        border-radius: 4px;
+    }
+    .rf-wf-cols-input:focus {
+        outline: none;
+        border-color: var(--rf-paper-accent);
+    }
+    .rf-wf-body {
+        width: 100%;
+        overflow-x: auto;
+    }
+    .rf-wf-grid {
+        display: grid;
+        grid-template-columns: repeat(var(--rf-wf-cols, 2), minmax(0, 1fr));
+        min-width: calc(var(--rf-wf-cols, 2) * 140px);
+        gap: 10px;
+        text-align: left;
+    }
+    .rf-wf-grid-cell {
+        background: var(--rf-paper-tint);
+        border: 1px solid var(--rf-paper-rule-light);
+        border-radius: 4px;
+        padding: 6px 8px 4px 8px;
+        min-width: 0;
+        overflow: hidden;
+    }
+    .rf-wf-cell-head {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 4px;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--rf-paper-ink);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .rf-wf-cell-swatch {
+        display: inline-block;
+        width: 14px;
+        height: 3px;
+        border-radius: 2px;
+        flex-shrink: 0;
+    }
+    .rf-wf-cell-title {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .rf-paper-sheet.is-print-paper .rf-wf-controls .btn-ghost {
+        color: var(--rf-paper-body);
+    }
+    .rf-paper-sheet.is-print-paper .rf-wf-controls .btn-ghost:hover {
+        color: var(--rf-paper-ink);
+        background: rgba(17, 24, 39, 0.06);
+    }
+    .rf-wf-stat-legend {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-wrap: wrap;
+        gap: 6px 14px;
+        margin: 0 0 8px 0;
+        font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-size: 11px;
+        color: var(--rf-paper-muted);
+    }
+    .rf-wf-stat-legend-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+    }
+    .rf-wf-stat-swatch {
+        display: inline-block;
+        width: 18px;
+        height: 0;
+        border-top: 2px solid var(--rf-paper-ink);
+        vertical-align: middle;
+    }
+    .rf-wf-stat-swatch.is-dashed {
+        border-top-style: dashed;
+    }
+    .rf-wf-stat-swatch.is-dotted {
+        border-top-style: dotted;
+    }
+    .rf-wf-stat-swatch.is-band {
+        height: 8px;
+        border-top: 1px dashed var(--rf-paper-ink);
+        border-bottom: 1px dashed var(--rf-paper-ink);
+        background: rgba(100, 116, 139, 0.22);
+    }
     .rf-digest-chip {
         display: inline-flex;
         align-items: center;
@@ -1030,7 +1175,7 @@
 
             <div id="rf-dag-stage-wrap" class="rf-dag-stage-wrap">
                 <svg id="rf-dag-svg" class="rf-dag-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Research Flow DAG"></svg>
-                <div class="rf-dag-hint">Scroll to zoom &middot; Drag canvas to pan &middot; Click any node to trace &amp; inspect</div>
+                <div class="rf-dag-hint">Scroll to zoom &middot; Drag canvas to pan &middot; Click node to inspect parameters &middot; Double-click node to isolate as final step</div>
             </div>
         </div>
 

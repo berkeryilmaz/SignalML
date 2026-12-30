@@ -26,6 +26,7 @@ from app.mcp.helpers import (
     unwrap_response_data,
 )
 from app.services.data_manager import DataManager
+from app.services.environment_info import probe_gpu_execution
 from app.services.feature_extraction import FeatureExtractor
 from app.services.node_engine import NodeEngine
 
@@ -41,21 +42,50 @@ def _serialize_json(data: Any) -> str:
 
 
 def _get_health_payload() -> Dict[str, Any]:
-    """Collects runtime health, TensorFlow/GPU availability, and MCP mode flags."""
+    """Collects runtime health, TensorFlow/GPU execution verification, and MCP mode flags."""
     import tensorflow as tf
 
-    gpus = tf.config.list_physical_devices("GPU")
+    try:
+        gpu_probe = probe_gpu_execution()
+    except Exception:
+        try:
+            gpus = tf.config.list_physical_devices("GPU")
+            gpu_devs = [g.name for g in gpus]
+        except Exception:
+            gpu_devs = []
+        gpu_probe = {
+            "gpu_available": len(gpu_devs) > 0,
+            "gpu_devices": gpu_devs,
+            "logical_gpu_devices": [],
+            "gpu_device_names": [],
+            "verified_gpu_execution": False,
+            "execution_device": None,
+            "cuda_version": None,
+            "cudnn_version": None,
+            "gpu_memory_mb": None,
+        }
+
     return {
         "status": "healthy",
         "tensorflow_version": tf.__version__,
-        "gpu_available": len(gpus) > 0,
-        "gpu_devices": [g.name for g in gpus],
+        "gpu_available": bool(gpu_probe.get("gpu_available", False)),
+        "gpu_devices": list(gpu_probe.get("gpu_devices") or []),
+        "logical_gpu_devices": list(gpu_probe.get("logical_gpu_devices") or []),
+        "gpu_device_names": list(gpu_probe.get("gpu_device_names") or []),
+        "verified_gpu_execution": bool(gpu_probe.get("verified_gpu_execution", False)),
+        "execution_device": gpu_probe.get("execution_device"),
+        "cuda_version": gpu_probe.get("cuda_version"),
+        "cudnn_version": gpu_probe.get("cudnn_version"),
+        "gpu_memory_mb": gpu_probe.get("gpu_memory_mb"),
         "storage_writable": os.access(str(app_config.STORAGE_DIR), os.W_OK),
         "storage_dir": str(app_config.STORAGE_DIR),
         "data_dir": str(app_config.DATA_DIR),
         "read_only_mode": is_read_only_mode(),
         "mcp_enabled": True,
     }
+
+
+_collect_health_payload = _get_health_payload
 
 
 def register_resources(mcp: FastMCP) -> None:
@@ -65,7 +95,7 @@ def register_resources(mcp: FastMCP) -> None:
         "signalml://health",
         name="system_health",
         title="System Health",
-        description="System health, TensorFlow/GPU status, storage paths, and MCP mode flags.",
+        description="System health, TensorFlow op-placement GPU verification (verified_gpu_execution, execution_device, gpu_device_names, logical_gpu_devices, cuda_version, cudnn_version, gpu_memory_mb), storage paths, and MCP mode flags.",
         mime_type="application/json",
     )
     async def get_health_resource() -> str:

@@ -300,6 +300,16 @@ def _derive_training_history_summary(
         except Exception:
             elapsed = None
 
+    restore_best = bool(
+        persisted.get("restore_best_weights")
+        if persisted.get("restore_best_weights") is not None
+        else cfg.get("restore_best_weights", True)
+    )
+    weight_selection = persisted.get("weight_selection") or ("best_epoch" if restore_best else "final_epoch")
+    weights_epoch = persisted.get("weights_epoch")
+    if weights_epoch is None:
+        weights_epoch = best_epoch if weight_selection == "best_epoch" else (completed_epochs or None)
+
     return {
         "training_run_id": str(tr_row["id"]),
         "model_id": str(tr_row.get("model_id") or ""),
@@ -310,6 +320,8 @@ def _derive_training_history_summary(
         "best_epoch": best_epoch,
         "best_metric_name": best_metric_name,
         "best_metric_value": best_metric_value,
+        "weight_selection": weight_selection,
+        "weights_epoch": weights_epoch,
         "metric_names": metric_keys,
         "epochs_table": epochs_table,
         "final_metrics": final_metrics,
@@ -442,8 +454,6 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
             profiles: List[Dict[str, Any]] = []
             for c in all_cids:
                 disp_label, disp_token, is_noise = _format_cluster_display_label(c, label_map)
-                if is_noise:
-                    continue
                 x_c = signals[labels == c]
                 n_c = int(x_c.shape[0])
                 if n_c == 0:
@@ -453,11 +463,15 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
                 p = np.max(np.abs(x_c), axis=1)
                 mean_wf_full = np.mean(x_c, axis=0)
                 std_wf_full = np.std(x_c, axis=0)
+                x_sub = x_c[:, x_idx]
+                median_wf_sub = np.median(x_sub, axis=0)
+                from app.services.clustering_service import ClusteringService
+                mode_wf_sub = ClusteringService._compute_pointwise_mode(x_sub)
                 profiles.append({
                     "cluster_id": int(c),
                     "label": disp_label,
                     "display_token": disp_token,
-                    "is_noise": False,
+                    "is_noise": bool(is_noise),
                     "sample_count": n_c,
                     "mean_val": float(np.mean(m)),
                     "mean_val_std": float(np.std(m)),
@@ -470,10 +484,14 @@ def _compute_cluster_signal_profiles(clustering_id: str) -> Dict[str, Any]:
                     "peak_index": int(np.argmax(np.abs(mean_wf_full))),
                     "mean_waveform": [round(float(x), 6) for x in mean_wf_full[x_idx]],
                     "std_waveform": [round(float(x), 6) for x in std_wf_full[x_idx]],
+                    "median_waveform": [round(float(x), 6) for x in median_wf_sub],
+                    "mode_waveform": [round(float(x), 6) for x in mode_wf_sub],
                 })
 
             if not profiles:
                 continue
+
+            profiles.sort(key=lambda prof: (bool(prof.get("is_noise")), int(prof["cluster_id"])))
 
             target_ds = aligned.get("target_dataset") or {}
             return {
@@ -950,13 +968,14 @@ class ExperimentRecordService:
                 eval_res = {}
 
             split_info = eval_res.get("split_info") if isinstance(eval_res.get("split_info"), dict) else {}
+            restore_best = bool(cfg.get("restore_best_weights", True))
             callbacks_info: List[Dict[str, Any]] = []
             if cfg.get("early_stopping"):
                 callbacks_info.append({
                     "name": "EarlyStopping",
                     "patience": cfg.get("patience", 5),
                     "monitor": "val_loss" if (cfg.get("val_split") or cfg.get("val_dataset_id")) else "loss",
-                    "restore_best_weights": True,
+                    "restore_best_weights": restore_best,
                 })
             if cfg.get("frozen_layers"):
                 callbacks_info.append({
@@ -983,6 +1002,8 @@ class ExperimentRecordService:
                 "seed": tr_seed,
                 "shuffle": cfg.get("shuffle"),
                 "metrics": cfg.get("metrics"),
+                "restore_best_weights": restore_best,
+                "weight_selection": "best_epoch" if restore_best else "final_epoch",
                 "resume": bool(cfg.get("resume", False)),
                 "idec_mode": bool(cfg.get("idec_mode", False)),
                 "callbacks": callbacks_info,

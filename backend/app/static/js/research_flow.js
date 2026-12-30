@@ -53,6 +53,13 @@
         paperPrintMode: false,
         includeModelArtifact: false,
         includeDimReduction: false,
+        waveformLayout: "overlay", // "overlay" | "grid"
+        waveformGridCols: 2, // 1..12
+        waveformGridSharedY: true,
+        waveformStats: ["mean"], // non-empty subset of ["mean", "median", "mode"]
+        waveformShowStd: false,
+        waveformPrefsByCluster: {},
+        waveformFigureRegistry: {},
         // SVG layout & viewport state
         layout: {
             width: 900,
@@ -80,6 +87,8 @@
         clusterLabelMap: {},
         selectedExportClusters: new Set(),
         exportAllClusters: true,
+        lastDagClick: { nodeId: null, time: 0 },
+        lastDagDblClick: { nodeId: null, time: 0 },
     };
 
     /* ------------------------------------------------------------------------
@@ -96,6 +105,11 @@
         params.push(`lang=${encodeURIComponent(state.reportLang || "en")}`);
         params.push(`include_model_artifact=${state.includeModelArtifact ? "true" : "false"}`);
         params.push(`include_dim_reduction=${state.includeDimReduction ? "true" : "false"}`);
+        params.push(`waveform_layout=${encodeURIComponent(state.waveformLayout || "overlay")}`);
+        params.push(`waveform_grid_cols=${encodeURIComponent(String(state.waveformGridCols || 2))}`);
+        params.push(`waveform_shared_y=${state.waveformGridSharedY ? "true" : "false"}`);
+        params.push(`waveform_stats=${encodeURIComponent(normalizeWaveformStats(state.waveformStats).join(","))}`);
+        params.push(`waveform_show_std=${state.waveformShowStd ? "true" : "false"}`);
         return params.join("&");
     }
 
@@ -787,7 +801,7 @@
     function buildDagSvgContents(svgEl, layout, options = {}) {
         const pal = getPalette(options.forceTheme);
         const isExport = Boolean(options.isExport);
-        const isOrthogonal = state.mode === "isolated";
+        const isOrthogonal = true;
         const bgColor = options.backgroundColor || pal.surface1;
         const highlight = isExport ? null : computeConnectedPathSet(state.selectedNodeId, layout.edges);
 
@@ -919,8 +933,38 @@
         });
         viewport.appendChild(colsGroup);
 
-        // 2. Edges (rectangular orthogonal in Isolated mode; obstacle-aware cubic Bézier in Overview mode)
+        // 2. Edges (100% rectangular 90-degree orthogonal connectors in Overview + Isolated modes)
         const edgesGroup = createSvgEl("g", { class: "rf-edges-layer" });
+        const getObstructedMaxY = (e) => {
+            if (e.src.colIdx === e.tgt.colIdx) return null;
+            const colSpan = Math.abs(e.tgt.colIdx - e.src.colIdx);
+            if (colSpan < 2) return null;
+            const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
+            const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
+            const y1 = e.src.y + e.src.h / 2;
+            const y2 = e.tgt.y + e.tgt.h / 2;
+            const bandTop = Math.min(y1, y2) - 18;
+            const bandBot = Math.max(y1, y2) + 18;
+            const midNodes = layout.nodes.filter((nd) => nd.colIdx > minCol && nd.colIdx < maxCol);
+            const hits = midNodes.some((nd) => nd.y <= bandBot && nd.y + nd.h >= bandTop);
+            if (hits && midNodes.length > 0) {
+                return Math.max(...midNodes.map((nd) => nd.y + nd.h));
+            }
+            return null;
+        };
+
+        // Pre-count non-obstructed cross-stage edges per (minCol, maxCol) gap to stagger parallel vertical segments
+        const gapTotals = new Map();
+        const gapCursors = new Map();
+        layout.edges.forEach((e) => {
+            if (e.src.colIdx === e.tgt.colIdx) return;
+            if (getObstructedMaxY(e) !== null) return;
+            const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
+            const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
+            const gapKey = `${minCol}:${maxCol}`;
+            gapTotals.set(gapKey, (gapTotals.get(gapKey) || 0) + 1);
+        });
+
         let skipLaneIdx = 0;
         layout.edges.forEach((e) => {
             const isHighlighted = highlight ? highlight.edges.has(e.id) : false;
@@ -951,17 +995,10 @@
                     const y1 = e.src.y + e.src.h / 2;
                     const x2 = e.tgt.x + e.tgt.w;
                     const y2 = e.tgt.y + e.tgt.h / 2;
-                    if (isOrthogonal) {
-                        const ox = x1 + 28;
-                        pathD = `M ${x1} ${y1} L ${ox} ${y1} L ${ox} ${y2} L ${x2} ${y2}`;
-                        midX = ox;
-                        midY = (y1 + y2) / 2;
-                    } else {
-                        const loopX = x1 + 32;
-                        pathD = `M ${x1} ${y1} C ${loopX} ${y1}, ${loopX} ${y2}, ${x2} ${y2}`;
-                        midX = loopX - 4;
-                        midY = (y1 + y2) / 2;
-                    }
+                    const ox = x1 + 28;
+                    pathD = `M ${x1} ${y1} L ${ox} ${y1} L ${ox} ${y2} L ${x2} ${y2}`;
+                    midX = ox;
+                    midY = (y1 + y2) / 2;
                 }
             } else {
                 const forward = e.tgt.x >= e.src.x;
@@ -969,21 +1006,9 @@
                 const y1 = e.src.y + e.src.h / 2;
                 const x2 = forward ? e.tgt.x : e.tgt.x + e.tgt.w;
                 const y2 = e.tgt.y + e.tgt.h / 2;
-                const colSpan = Math.abs(e.tgt.colIdx - e.src.colIdx);
 
                 // Check if intermediate stage cards obstruct a direct horizontal path
-                let obstructedMaxY = null;
-                if (colSpan >= 2) {
-                    const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
-                    const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
-                    const bandTop = Math.min(y1, y2) - 18;
-                    const bandBot = Math.max(y1, y2) + 18;
-                    const midNodes = layout.nodes.filter((nd) => nd.colIdx > minCol && nd.colIdx < maxCol);
-                    const hits = midNodes.some((nd) => nd.y <= bandBot && nd.y + nd.h >= bandTop);
-                    if (hits && midNodes.length > 0) {
-                        obstructedMaxY = Math.max(...midNodes.map((nd) => nd.y + nd.h));
-                    }
-                }
+                const obstructedMaxY = getObstructedMaxY(e);
 
                 if (obstructedMaxY !== null) {
                     const laneY = Math.max(obstructedMaxY, Math.max(e.src.y + e.src.h, e.tgt.y + e.tgt.h)) + 20 + skipLaneIdx * 16;
@@ -992,28 +1017,30 @@
                     const sy = e.src.y + e.src.h;
                     const tx = e.tgt.x + e.tgt.w / 2;
                     const ty = e.tgt.y + e.tgt.h + 2;
-                    if (isOrthogonal) {
-                        pathD = `M ${sx} ${sy} L ${sx} ${laneY} L ${tx} ${laneY} L ${tx} ${ty}`;
-                        midX = (sx + tx) / 2;
-                        midY = laneY - 8;
+                    pathD = `M ${sx} ${sy} L ${sx} ${laneY} L ${tx} ${laneY} L ${tx} ${ty}`;
+                    midX = (sx + tx) / 2;
+                    midY = laneY - 8;
+                } else {
+                    const minCol = Math.min(e.src.colIdx, e.tgt.colIdx);
+                    const maxCol = Math.max(e.src.colIdx, e.tgt.colIdx);
+                    const gapKey = `${minCol}:${maxCol}`;
+                    const totalInGap = gapTotals.get(gapKey) || 1;
+                    const slotIdx = gapCursors.get(gapKey) || 0;
+                    gapCursors.set(gapKey, slotIdx + 1);
+
+                    const loX = Math.min(x1, x2) + 14;
+                    const hiX = Math.max(x1, x2) - 14;
+                    const baseMidX = (x1 + x2) / 2;
+                    if (totalInGap > 1 && hiX > loX) {
+                        const span = hiX - loX;
+                        const step = Math.min(12, span / Math.max(1, totalInGap - 1));
+                        const startX = baseMidX - (step * (totalInGap - 1)) / 2;
+                        midX = Math.max(loX, Math.min(hiX, startX + slotIdx * step));
                     } else {
-                        const c1y = laneY;
-                        const c2y = laneY;
-                        pathD = `M ${sx} ${sy} C ${sx} ${c1y}, ${tx} ${c2y}, ${tx} ${ty}`;
-                        midX = (sx + tx) / 2;
-                        midY = laneY - 6;
+                        midX = baseMidX;
                     }
-                } else if (isOrthogonal) {
-                    midX = (x1 + x2) / 2;
                     midY = (y1 + y2) / 2;
                     pathD = `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2} ${y2}`;
-                } else {
-                    const dx = Math.max(40, Math.abs(x2 - x1) * 0.48);
-                    const c1x = forward ? x1 + dx : x1 - dx;
-                    const c2x = forward ? x2 - dx : x2 + dx;
-                    pathD = `M ${x1} ${y1} C ${c1x} ${y1}, ${c2x} ${y2}, ${x2} ${y2}`;
-                    midX = (x1 + x2) / 2;
-                    midY = (y1 + y2) / 2;
                 }
             }
 
@@ -1274,16 +1301,34 @@
         applyViewportTransform();
     }
 
-    async function onDagNodeClick(node) {
+    function onDagNodeClick(node) {
         if (!node) return;
+        const now = Date.now();
+        if (state.lastDagClick.nodeId === node.id && (now - state.lastDagClick.time) <= 380) {
+            state.lastDagClick = { nodeId: null, time: 0 };
+            onDagNodeDblClick(node);
+            return;
+        }
+        state.lastDagClick = { nodeId: node.id, time: now };
         state.selectedNodeId = node.id;
         renderInspector(node);
         renderActiveGraph(false);
+    }
+
+    async function onDagNodeDblClick(node) {
+        if (!node) return;
+        const now = Date.now();
+        if (state.lastDagDblClick.nodeId === node.id && (now - state.lastDagDblClick.time) <= 400) {
+            return;
+        }
+        state.lastDagDblClick = { nodeId: node.id, time: now };
+        state.selectedNodeId = node.id;
+        renderInspector(node);
 
         if (VALID_LINEAGE_TYPES.has(node.entity_type) && node.entity_id) {
-            if (state.activeEntityType !== node.entity_type || state.activeEntityId !== node.entity_id) {
-                await selectTargetEntity(node.entity_type, node.entity_id, { autoFit: false });
-            }
+            state.mode = "isolated";
+            syncModeButtonsUI();
+            await selectTargetEntity(node.entity_type, node.entity_id, { autoFit: true });
         }
     }
 
@@ -2003,147 +2048,436 @@
         `;
     }
 
-    function buildClusterWaveformsSvgHtml(profilesInfo, isTr, figNum, clName) {
+    function clampWaveformCols(val) {
+        const n = parseInt(val, 10);
+        if (!Number.isFinite(n)) return 2;
+        return Math.max(1, Math.min(12, n));
+    }
+
+    function normalizeWaveformStats(rawStats) {
+        const order = ["mean", "median", "mode"];
+        const arr = Array.isArray(rawStats)
+            ? rawStats
+            : (typeof rawStats === "string" ? rawStats.split(",") : []);
+        const picked = new Set(arr.map((s) => String(s || "").trim().toLowerCase()));
+        const out = order.filter((k) => picked.has(k));
+        return out.length > 0 ? out : ["mean"];
+    }
+
+    function formatClusterProfileLabel(p, isTr) {
+        const rawLbl = String(p && p.label ? p.label : "").trim();
+        const isNoise = Boolean(p && p.is_noise) || (p && p.cluster_id === -1) || /^(noise|gürültü)/i.test(rawLbl);
+        if (isNoise) {
+            if (!rawLbl) {
+                return isTr ? "Gürültü (-1)" : "Noise (-1)";
+            }
+            if (isTr && /^noise(\s*\(-1\))?$/i.test(rawLbl)) {
+                return "Gürültü (-1)";
+            }
+            return rawLbl;
+        }
+        return rawLbl || `Cluster ${p.cluster_id}`;
+    }
+
+    function buildClusterWaveformsSvgHtml(profilesInfo, isTr, figNum, clName, opts = {}) {
         const profiles = Array.isArray(profilesInfo && profilesInfo.profiles) ? profilesInfo.profiles : [];
         const plottable = profiles.filter((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0);
         if (plottable.length === 0) return "";
 
-        const COLORS = ["#1e40af", "#b91c1c", "#15803d", "#b45309", "#6d28d9", "#0f766e", "#be185d", "#374151"];
-        const W = 680;
-        const padL = 66;
-        const padR = 24;
-        const colsPerRow = 4;
-        const legendRows = Math.max(1, Math.ceil(plottable.length / colsPerRow));
-        const padT = 18 + legendRows * 16 + 10;
-        const plotH = 190;
-        const padB = 40;
-        const H = padT + plotH + padB;
-        const plotW = W - padL - padR;
+        const figId = String(opts.figId || `rf-wf-fig-${figNum}`);
+        const layout = opts.layout === "grid" ? "grid" : "overlay";
+        const isGrid = layout === "grid";
+        const cols = clampWaveformCols(opts.cols !== undefined ? opts.cols : state.waveformGridCols);
+        const sharedY = opts.sharedY !== undefined ? Boolean(opts.sharedY) : Boolean(state.waveformGridSharedY);
 
+        const hasMedianData = plottable.some((p) => Array.isArray(p.median_waveform) && p.median_waveform.length > 0);
+        const hasModeData = plottable.some((p) => Array.isArray(p.mode_waveform) && p.mode_waveform.length > 0);
+        const hasStdData = plottable.some((p) => Array.isArray(p.std_waveform) && p.std_waveform.length > 0);
+
+        const requestedStats = normalizeWaveformStats(opts.stats !== undefined ? opts.stats : state.waveformStats);
+        let activeStats = requestedStats.filter((st) => {
+            if (st === "median") return hasMedianData;
+            if (st === "mode") return hasModeData;
+            return true;
+        });
+        if (activeStats.length === 0) activeStats = ["mean"];
+        const showStd = Boolean(opts.showStd !== undefined ? opts.showStd : state.waveformShowStd) && hasStdData;
+
+        const COLORS = ["#1e40af", "#b91c1c", "#15803d", "#b45309", "#6d28d9", "#0f766e", "#be185d", "#374151"];
+        const NOISE_COLOR = "#64748b";
         const xIndices = Array.isArray(profilesInfo.x_axis_indices) ? profilesInfo.x_axis_indices : null;
-        const seriesList = plottable.map((p, idx) => {
-            const wf = p.mean_waveform;
-            const useCustomX = xIndices && xIndices.length === wf.length;
+
+        const extractPts = (wfArr) => {
+            if (!Array.isArray(wfArr) || wfArr.length === 0) return [];
+            const useCustomX = xIndices && xIndices.length === wfArr.length;
             const pts = [];
-            wf.forEach((yv, i) => {
+            wfArr.forEach((yv, i) => {
                 const numY = Number(yv);
                 if (!Number.isFinite(numY)) return;
                 const xv = useCustomX && Number.isFinite(Number(xIndices[i])) ? Number(xIndices[i]) : i;
                 pts.push([xv, numY]);
             });
+            return pts;
+        };
+
+        let colorIdx = 0;
+        const seriesList = plottable.map((p) => {
+            const isNoise = Boolean(p.is_noise) || p.cluster_id === -1 || /^(noise|gürültü)/i.test(String(p.label || "").trim());
+            const color = isNoise ? NOISE_COLOR : COLORS[colorIdx++ % COLORS.length];
+            const curves = {};
+            activeStats.forEach((st) => {
+                const rawArr = st === "median"
+                    ? p.median_waveform
+                    : (st === "mode" ? p.mode_waveform : p.mean_waveform);
+                const pts = extractPts(rawArr);
+                if (pts.length > 0) curves[st] = pts;
+            });
+            if (Object.keys(curves).length === 0) {
+                const fallbackPts = extractPts(p.mean_waveform);
+                if (fallbackPts.length > 0) curves.mean = fallbackPts;
+            }
+
+            let stdBand = null;
+            if (showStd && Array.isArray(p.mean_waveform) && Array.isArray(p.std_waveform) && p.mean_waveform.length === p.std_waveform.length) {
+                const useCustomX = xIndices && xIndices.length === p.mean_waveform.length;
+                const upper = [];
+                const lower = [];
+                for (let i = 0; i < p.mean_waveform.length; i++) {
+                    const mVal = Number(p.mean_waveform[i]);
+                    const sVal = Math.max(0, Number(p.std_waveform[i]));
+                    if (!Number.isFinite(mVal) || !Number.isFinite(sVal)) continue;
+                    const xv = useCustomX && Number.isFinite(Number(xIndices[i])) ? Number(xIndices[i]) : i;
+                    upper.push([xv, mVal + sVal]);
+                    lower.push([xv, mVal - sVal]);
+                }
+                if (upper.length >= 2) {
+                    stdBand = { upper, lower };
+                }
+            }
+
             return {
                 profile: p,
-                color: COLORS[idx % COLORS.length],
-                pts,
+                isNoise,
+                color,
+                curves,
+                stdBand,
             };
-        }).filter((s) => s.pts.length > 0);
+        }).filter((s) => Object.keys(s.curves).length > 0);
 
         if (seriesList.length === 0) return "";
 
+        const padYRange = (lo, hi) => {
+            if (Math.abs(hi - lo) < 1e-12) {
+                const pad = Math.max(Math.abs(lo) * 0.15, 0.05);
+                return [lo - pad, hi + pad];
+            }
+            const m = (hi - lo) * 0.08;
+            return [lo - m, hi + m];
+        };
+
+        const fmtTick = (yv) => (
+            Math.abs(yv) > 0 && (Math.abs(yv) < 1e-3 || Math.abs(yv) >= 1e4)
+                ? yv.toExponential(2)
+                : Number(yv.toFixed(3)).toString()
+        );
+
         let xMin = Infinity;
         let xMax = -Infinity;
-        let yMin = Infinity;
-        let yMax = -Infinity;
-        seriesList.forEach((s) => {
-            s.pts.forEach(([x, y]) => {
+        let yMinRaw = Infinity;
+        let yMaxRaw = -Infinity;
+        const absorbPts = (pts) => {
+            pts.forEach(([x, y]) => {
                 if (x < xMin) xMin = x;
                 if (x > xMax) xMax = x;
-                if (y < yMin) yMin = y;
-                if (y > yMax) yMax = y;
+                if (y < yMinRaw) yMinRaw = y;
+                if (y > yMaxRaw) yMaxRaw = y;
             });
+        };
+        seriesList.forEach((s) => {
+            Object.values(s.curves).forEach(absorbPts);
+            if (s.stdBand) {
+                absorbPts(s.stdBand.upper);
+                absorbPts(s.stdBand.lower);
+            }
         });
 
         if (xMax === xMin) {
             xMin -= 0.5;
             xMax += 0.5;
         }
-        if (Math.abs(yMax - yMin) < 1e-12) {
-            const pad = Math.max(Math.abs(yMin) * 0.15, 0.05);
-            yMin -= pad;
-            yMax += pad;
-        } else {
-            const m = (yMax - yMin) * 0.08;
-            yMin -= m;
-            yMax += m;
-        }
+        const [globalYMin, globalYMax] = padYRange(yMinRaw, yMaxRaw);
 
-        const mapX = (x) => padL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * plotW;
-        const mapY = (y) => padT + plotH - ((y - yMin) / Math.max(1e-12, yMax - yMin)) * plotH;
-
-        let gridSvg = "";
-        for (let i = 0; i < 5; i++) {
-            const frac = i / 4;
-            const yv = yMin + frac * (yMax - yMin);
-            const py = mapY(yv);
-            if (i > 0) {
-                gridSvg += `<line x1="${padL}" y1="${py.toFixed(1)}" x2="${padL + plotW}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="3 3" stroke-width="1"/>`;
-            }
-            const lbl = Math.abs(yv) > 0 && (Math.abs(yv) < 1e-3 || Math.abs(yv) >= 1e4)
-                ? yv.toExponential(2)
-                : Number(yv.toFixed(3)).toString();
-            gridSvg += `<line x1="${padL - 4}" y1="${py.toFixed(1)}" x2="${padL}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
-            gridSvg += `<text x="${padL - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(lbl)}</text>`;
-        }
-
-        let xAxisSvg = "";
-        const tickCount = 6;
-        for (let i = 0; i <= tickCount; i++) {
-            const frac = i / tickCount;
-            const xv = Math.round(xMin + frac * (xMax - xMin));
-            const px = mapX(xv);
-            xAxisSvg += `<line x1="${px.toFixed(1)}" y1="${padT + plotH}" x2="${px.toFixed(1)}" y2="${padT + plotH + 4}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
-            xAxisSvg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="middle" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
-        }
-
-        let curvesSvg = "";
-        let legendSvg = "";
-        const colW = Math.floor(plotW / colsPerRow);
-        seriesList.forEach((s, idx) => {
-            if (s.pts.length >= 2) {
-                const pStr = s.pts.map(([x, y]) => `${mapX(x).toFixed(1)},${mapY(y).toFixed(1)}`).join(" ");
-                curvesSvg += `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
-            } else if (s.pts.length === 1) {
-                const [x, y] = s.pts[0];
-                curvesSvg += `<circle cx="${mapX(x).toFixed(1)}" cy="${mapY(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
-            }
-
-            const row = Math.floor(idx / colsPerRow);
-            const col = idx % colsPerRow;
-            const lx = padL + col * colW;
-            const ly = 15 + row * 16;
-            const p = s.profile;
-            const baseLbl = p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`);
-            const legTxt = truncateText(`${baseLbl} (n=${Number(p.sample_count || 0)})`, 22);
-            legendSvg += `<line x1="${lx}" y1="${ly - 3.5}" x2="${lx + 16}" y2="${ly - 3.5}" stroke="${s.color}" stroke-width="2.2"/>`;
-            legendSvg += `<text x="${lx + 21}" y="${ly}" font-size="10.2" font-family="Inter, sans-serif" fill="currentColor">${esc(legTxt)}</text>`;
-        });
+        const statLabelTr = { mean: "Ortalama", median: "Medyan", mode: "Mod" };
+        const statLabelEn = { mean: "Mean", median: "Median", mode: "Mode" };
+        const statNames = activeStats.map((st) => (isTr ? statLabelTr[st] : statLabelEn[st]));
+        if (showStd) statNames.push("±1σ");
+        const isDefaultMeanOnly = activeStats.length === 1 && activeStats[0] === "mean" && !showStd;
 
         const figLbl = isTr ? "Şekil" : "Figure";
         const srcLabel = profilesInfo.signal_source_name || clName || "";
         const rawNote = profilesInfo.is_root_raw
             ? (isTr ? "; kök ham sinyal" : "; root raw signal")
             : "";
+        const gridNote = isGrid
+            ? (isTr ? `; grid, ${cols} kolon` : `; grid, ${cols} cols`)
+            : "";
+        const statNote = isDefaultMeanOnly ? "" : `; ${statNames.join(", ")}`;
         const capTxt = isTr
-            ? `Kümelere göre ortalama sinyal dalga formları (${srcLabel}${rawNote}).`
-            : `Mean signal waveforms by cluster (${srcLabel}${rawNote}).`;
-        const yTitle = isTr ? "Genlik" : "Amplitude";
-        const yMid = padT + plotH / 2;
-        const xTitle = profilesInfo.signal_length
-            ? (isTr ? `Örnek İndeksi (uzunluk = ${profilesInfo.signal_length})` : `Sample Index (length = ${profilesInfo.signal_length})`)
-            : (isTr ? "Örnek İndeksi" : "Sample Index");
+            ? `Kümelere göre ortalama sinyal dalga formları (${srcLabel}${rawNote}${statNote}${gridNote}).`
+            : `Mean signal waveforms by cluster (${srcLabel}${rawNote}${statNote}${gridNote}).`;
 
-        return `
-            <div class="rf-figure-box">
+        const multiStat = activeStats.length > 1;
+        const curveStyleFor = (st, baseWidth) => {
+            if (!multiStat) return { dashAttr: "", width: baseWidth };
+            if (st === "median") return { dashAttr: ` stroke-dasharray="6 3"`, width: Math.max(1.4, baseWidth - 0.15) };
+            if (st === "mode") return { dashAttr: ` stroke-dasharray="2 2.5"`, width: Math.max(1.4, baseWidth - 0.15) };
+            return { dashAttr: "", width: baseWidth };
+        };
+
+        const renderStdBandSvg = (band, color, mx, my, fillOpacity, strokeOpacity) => {
+            if (!band || band.upper.length < 2) return "";
+            const upPts = band.upper.map(([x, y]) => `${mx(x).toFixed(1)},${my(y).toFixed(1)}`);
+            const loPts = band.lower.map(([x, y]) => `${mx(x).toFixed(1)},${my(y).toFixed(1)}`);
+            const polyPts = upPts.concat(loPts.slice().reverse()).join(" ");
+            return (
+                `<polygon points="${polyPts}" fill="${color}" fill-opacity="${fillOpacity}" stroke="none"/>` +
+                `<polyline points="${upPts.join(" ")}" fill="none" stroke="${color}" stroke-opacity="${strokeOpacity}" stroke-width="0.9" stroke-dasharray="3 2"/>` +
+                `<polyline points="${loPts.join(" ")}" fill="none" stroke="${color}" stroke-opacity="${strokeOpacity}" stroke-width="0.9" stroke-dasharray="3 2"/>`
+            );
+        };
+
+        const renderCurvesSvg = (s, mx, my, baseWidth) => {
+            let out = "";
+            activeStats.forEach((st) => {
+                const pts = s.curves[st];
+                if (!pts || pts.length === 0) return;
+                const { dashAttr, width } = curveStyleFor(st, baseWidth);
+                if (pts.length >= 2) {
+                    const pStr = pts.map(([x, y]) => `${mx(x).toFixed(1)},${my(y).toFixed(1)}`).join(" ");
+                    out += `<polyline points="${pStr}" fill="none" stroke="${s.color}" stroke-width="${width}"${dashAttr} stroke-linejoin="round" stroke-linecap="round"/>`;
+                } else {
+                    const [x, y] = pts[0];
+                    out += `<circle cx="${mx(x).toFixed(1)}" cy="${my(y).toFixed(1)}" r="3" fill="${s.color}"/>`;
+                }
+            });
+            return out;
+        };
+
+        let bodyHtml = "";
+        if (!isGrid) {
+            const W = 680;
+            const padL = 66;
+            const padR = 24;
+            const colsPerRow = 4;
+            const legendRows = Math.max(1, Math.ceil(seriesList.length / colsPerRow));
+            const padT = 18 + legendRows * 16 + 10;
+            const plotH = 190;
+            const padB = 40;
+            const H = padT + plotH + padB;
+            const plotW = W - padL - padR;
+
+            const mapX = (x) => padL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * plotW;
+            const mapY = (y) => padT + plotH - ((y - globalYMin) / Math.max(1e-12, globalYMax - globalYMin)) * plotH;
+
+            let gridSvg = "";
+            for (let i = 0; i < 5; i++) {
+                const frac = i / 4;
+                const yv = globalYMin + frac * (globalYMax - globalYMin);
+                const py = mapY(yv);
+                if (i > 0) {
+                    gridSvg += `<line x1="${padL}" y1="${py.toFixed(1)}" x2="${padL + plotW}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="3 3" stroke-width="1"/>`;
+                }
+                gridSvg += `<line x1="${padL - 4}" y1="${py.toFixed(1)}" x2="${padL}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
+                gridSvg += `<text x="${padL - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(fmtTick(yv))}</text>`;
+            }
+
+            let xAxisSvg = "";
+            const tickCount = 6;
+            for (let i = 0; i <= tickCount; i++) {
+                const frac = i / tickCount;
+                const xv = Math.round(xMin + frac * (xMax - xMin));
+                const px = mapX(xv);
+                xAxisSvg += `<line x1="${px.toFixed(1)}" y1="${padT + plotH}" x2="${px.toFixed(1)}" y2="${padT + plotH + 4}" stroke="currentColor" stroke-opacity="0.7" stroke-width="1"/>`;
+                xAxisSvg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 16}" text-anchor="middle" font-size="10" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
+            }
+
+            let bandsSvg = "";
+            let curvesSvg = "";
+            let legendSvg = "";
+            const colW = Math.floor(plotW / colsPerRow);
+            seriesList.forEach((s, idx) => {
+                if (s.stdBand) {
+                    bandsSvg += renderStdBandSvg(s.stdBand, s.color, mapX, mapY, "0.12", "0.30");
+                }
+                curvesSvg += renderCurvesSvg(s, mapX, mapY, 1.8);
+
+                const row = Math.floor(idx / colsPerRow);
+                const col = idx % colsPerRow;
+                const lx = padL + col * colW;
+                const ly = 15 + row * 16;
+                const p = s.profile;
+                const baseLbl = formatClusterProfileLabel(p, isTr);
+                const legTxt = truncateText(`${baseLbl} (n=${Number(p.sample_count || 0)})`, 22);
+                legendSvg += `<line x1="${lx}" y1="${ly - 3.5}" x2="${lx + 16}" y2="${ly - 3.5}" stroke="${s.color}" stroke-width="2.2"/>`;
+                legendSvg += `<text x="${lx + 21}" y="${ly}" font-size="10.2" font-family="Inter, sans-serif" fill="currentColor">${esc(legTxt)}</text>`;
+            });
+
+            const yTitle = isTr ? "Genlik" : "Amplitude";
+            const yMid = padT + plotH / 2;
+            const xTitle = profilesInfo.signal_length
+                ? (isTr ? `Örnek İndeksi (uzunluk = ${profilesInfo.signal_length})` : `Sample Index (length = ${profilesInfo.signal_length})`)
+                : (isTr ? "Örnek İndeksi" : "Sample Index");
+
+            bodyHtml = `
                 <svg xmlns="${SVG_NS}" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(capTxt)}">
                     ${legendSvg}
                     ${gridSvg}
                     <line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="currentColor" stroke-width="1.2"/>
                     <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="currentColor" stroke-width="1.2"/>
                     ${xAxisSvg}
+                    ${bandsSvg}
                     ${curvesSvg}
                     <text transform="rotate(-90 15 ${yMid.toFixed(1)})" x="15" y="${yMid.toFixed(1)}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${esc(yTitle)}</text>
                     <text x="${padL + plotW / 2}" y="${H - 7}" text-anchor="middle" font-size="11" font-weight="700" font-family="Georgia, serif" fill="currentColor">${esc(xTitle)}</text>
                 </svg>
+            `;
+        } else {
+            const CW = 320;
+            const CH = 175;
+            const cPadL = 48;
+            const cPadR = 12;
+            const cPadT = 10;
+            const cPadB = 26;
+            const cPlotW = CW - cPadL - cPadR;
+            const cPlotH = CH - cPadT - cPadB;
+
+            const cellsHtml = seriesList.map((s) => {
+                const p = s.profile;
+                const baseLbl = formatClusterProfileLabel(p, isTr);
+                const headTxt = `${baseLbl} (n=${Number(p.sample_count || 0)})`;
+
+                let cyMin = globalYMin;
+                let cyMax = globalYMax;
+                if (!sharedY) {
+                    let lo = Infinity;
+                    let hi = -Infinity;
+                    const scanY = (pts) => {
+                        pts.forEach(([, y]) => {
+                            if (y < lo) lo = y;
+                            if (y > hi) hi = y;
+                        });
+                    };
+                    Object.values(s.curves).forEach(scanY);
+                    if (s.stdBand) {
+                        scanY(s.stdBand.upper);
+                        scanY(s.stdBand.lower);
+                    }
+                    [cyMin, cyMax] = padYRange(lo, hi);
+                }
+
+                const cMapX = (x) => cPadL + ((x - xMin) / Math.max(1e-9, xMax - xMin)) * cPlotW;
+                const cMapY = (y) => cPadT + cPlotH - ((y - cyMin) / Math.max(1e-12, cyMax - cyMin)) * cPlotH;
+
+                let cGridSvg = "";
+                for (let i = 0; i < 4; i++) {
+                    const frac = i / 3;
+                    const yv = cyMin + frac * (cyMax - cyMin);
+                    const py = cMapY(yv);
+                    if (i > 0) {
+                        cGridSvg += `<line x1="${cPadL}" y1="${py.toFixed(1)}" x2="${cPadL + cPlotW}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="3 3" stroke-width="1"/>`;
+                    }
+                    cGridSvg += `<line x1="${cPadL - 3}" y1="${py.toFixed(1)}" x2="${cPadL}" y2="${py.toFixed(1)}" stroke="currentColor" stroke-opacity="0.65" stroke-width="1"/>`;
+                    cGridSvg += `<text x="${cPadL - 6}" y="${(py + 3.2).toFixed(1)}" text-anchor="end" font-size="9.5" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(fmtTick(yv))}</text>`;
+                }
+
+                let cXSvg = "";
+                const cXTicks = 3;
+                for (let i = 0; i <= cXTicks; i++) {
+                    const frac = i / cXTicks;
+                    const xv = Math.round(xMin + frac * (xMax - xMin));
+                    const px = cMapX(xv);
+                    cXSvg += `<line x1="${px.toFixed(1)}" y1="${cPadT + cPlotH}" x2="${px.toFixed(1)}" y2="${cPadT + cPlotH + 3}" stroke="currentColor" stroke-opacity="0.65" stroke-width="1"/>`;
+                    cXSvg += `<text x="${px.toFixed(1)}" y="${cPadT + cPlotH + 15}" text-anchor="middle" font-size="9.5" font-family="JetBrains Mono, monospace" fill="currentColor" fill-opacity="0.75">${esc(xv)}</text>`;
+                }
+
+                const bandSvg = s.stdBand ? renderStdBandSvg(s.stdBand, s.color, cMapX, cMapY, "0.16", "0.42") : "";
+                const curveSvg = renderCurvesSvg(s, cMapX, cMapY, 1.9);
+
+                return `
+                    <div class="rf-wf-grid-cell">
+                        <div class="rf-wf-cell-head" title="${esc(headTxt)}">
+                            <span class="rf-wf-cell-swatch" style="background: ${s.color};"></span>
+                            <span class="rf-wf-cell-title">${esc(headTxt)}</span>
+                        </div>
+                        <svg xmlns="${SVG_NS}" viewBox="0 0 ${CW} ${CH}" role="img" aria-label="${esc(headTxt)}">
+                            ${cGridSvg}
+                            <line x1="${cPadL}" y1="${cPadT + cPlotH}" x2="${cPadL + cPlotW}" y2="${cPadT + cPlotH}" stroke="currentColor" stroke-width="1.1"/>
+                            <line x1="${cPadL}" y1="${cPadT}" x2="${cPadL}" y2="${cPadT + cPlotH}" stroke="currentColor" stroke-width="1.1"/>
+                            ${cXSvg}
+                            ${bandSvg}
+                            ${curveSvg}
+                        </svg>
+                    </div>
+                `;
+            }).join("");
+
+            bodyHtml = `<div class="rf-wf-grid" style="--rf-wf-cols: ${cols};">${cellsHtml}</div>`;
+        }
+
+        const isStatActive = (st) => activeStats.includes(st);
+        const statLegendItems = [];
+        if (multiStat || showStd) {
+            if (isStatActive("mean")) {
+                statLegendItems.push(`<span class="rf-wf-stat-legend-item"><span class="rf-wf-stat-swatch"></span><span>${isTr ? "Mean (Ortalama)" : "Mean"}</span></span>`);
+            }
+            if (isStatActive("median")) {
+                statLegendItems.push(`<span class="rf-wf-stat-legend-item"><span class="rf-wf-stat-swatch${multiStat ? " is-dashed" : ""}"></span><span>${isTr ? "Median (Medyan)" : "Median"}</span></span>`);
+            }
+            if (isStatActive("mode")) {
+                statLegendItems.push(`<span class="rf-wf-stat-legend-item"><span class="rf-wf-stat-swatch${multiStat ? " is-dotted" : ""}"></span><span>${isTr ? "Mode (Mod)" : "Mode"}</span></span>`);
+            }
+            if (showStd) {
+                statLegendItems.push(`<span class="rf-wf-stat-legend-item"><span class="rf-wf-stat-swatch is-band"></span><span>&plusmn;1&sigma;</span></span>`);
+            }
+        }
+        const statLegendHtml = statLegendItems.length > 0
+            ? `<div class="rf-wf-stat-legend">${statLegendItems.join("")}</div>`
+            : "";
+
+        const gridOptsHtml = isGrid
+            ? `
+                <div class="rf-wf-grid-opts">
+                    <label class="rf-wf-cols-label">
+                        <span>${isTr ? "Kolon" : "Cols"}</span>
+                        <input type="number" min="1" max="12" step="1" value="${cols}" data-rf-wf-cols class="form-control form-control-sm mono rf-wf-cols-input" aria-label="${isTr ? "Izgara kolon sayısı" : "Grid columns"}">
+                    </label>
+                    <label class="rf-opt-check">
+                        <input type="checkbox" data-rf-wf-shared-y ${sharedY ? "checked" : ""}>
+                        <span>${isTr ? "Ortak Y" : "Shared Y"}</span>
+                    </label>
+                </div>
+            `
+            : "";
+
+        return `
+            <div class="rf-figure-box" data-rf-wf-fig-id="${esc(figId)}">
+                <div class="rf-wf-controls">
+                    <div class="rf-mode-toggle" role="group" aria-label="${isTr ? "Dalga formu görünümü" : "Waveform view layout"}">
+                        <button type="button" class="btn ${!isGrid ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-layout="overlay" aria-pressed="${!isGrid ? "true" : "false"}">Overlay</button>
+                        <button type="button" class="btn ${isGrid ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-layout="grid" aria-pressed="${isGrid ? "true" : "false"}">Grid</button>
+                    </div>
+                    <div class="rf-mode-toggle" role="group" aria-label="${isTr ? "Dalga formu istatistikleri" : "Waveform statistics"}">
+                        <button type="button" class="btn ${isStatActive("mean") ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-stat="mean" aria-pressed="${isStatActive("mean") ? "true" : "false"}" title="${isTr ? "Ortalama (Mean) — düz çizgi" : "Mean — solid line"}">Mean</button>
+                        <button type="button" class="btn ${isStatActive("median") ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-stat="median" aria-pressed="${isStatActive("median") ? "true" : "false"}" ${hasMedianData ? "" : "disabled"} title="${isTr ? "Medyan (Median) — kesikli çizgi" : "Median — dashed line"}">Median</button>
+                        <button type="button" class="btn ${isStatActive("mode") ? "btn-primary" : "btn-ghost"} btn-xs" data-rf-wf-stat="mode" aria-pressed="${isStatActive("mode") ? "true" : "false"}" ${hasModeData ? "" : "disabled"} title="${isTr ? "Mod (Mode) — noktalı çizgi" : "Mode — dotted line"}">Mode</button>
+                    </div>
+                    <label class="rf-opt-check" title="${isTr ? "±1σ standart sapma bandını göster" : "Show ±1σ standard deviation band"}">
+                        <input type="checkbox" data-rf-wf-show-std ${showStd ? "checked" : ""} ${hasStdData ? "" : "disabled"}>
+                        <span>&plusmn;1&sigma;</span>
+                    </label>
+                    ${gridOptsHtml}
+                </div>
+                <div class="rf-wf-body">${statLegendHtml}${bodyHtml}</div>
                 <div class="rf-figure-caption"><strong>${figLbl} ${figNum}.</strong> ${esc(capTxt)}</div>
             </div>
         `;
@@ -3233,7 +3567,7 @@
                         ? ["Küme", "N", "Ort. ± SS", "RMS ± SS", "Tepe |x| ± SS", "Min / Maks", "Tepe İnd."]
                         : ["Cluster", "N", "Mean ± SD", "RMS ± SD", "Peak |x| ± SD", "Min / Max", "Peak Idx"];
                     const pRows = spInfo.profiles.map((p) => [
-                        p.label || (p.cluster_id === -1 ? (isTr ? "Gürültü (-1)" : "Noise (-1)") : `Cluster ${p.cluster_id}`),
+                        formatClusterProfileLabel(p, isTr),
                         Number(p.sample_count || 0).toLocaleString("en-US"),
                         fmtPm(p.mean_val, p.mean_val_std),
                         fmtPm(p.rms_mean, p.rms_std),
@@ -3251,7 +3585,33 @@
                         ) + renderBooktabsTable(pHdr, pRows, { rightCols: [1, 2, 3, 4, 5, 6], keyCol: true });
 
                     if (spInfo.profiles.some((p) => Array.isArray(p.mean_waveform) && p.mean_waveform.length > 0)) {
-                        waveformsFigHtml = buildClusterWaveformsSvgHtml(spInfo, isTr, nextFigNum(), cl.name || cl.clustering_id);
+                        const clusterKey = String(cl.clustering_id || cl.name || idx);
+                        const safeKey = clusterKey.replace(/[^a-zA-Z0-9_-]/g, "_");
+                        const figId = `rf-wf-${secNum}-${idx}-${safeKey}`;
+                        const saved = state.waveformPrefsByCluster[clusterKey] || {};
+                        const layout = saved.layout || state.waveformLayout || "overlay";
+                        const cols = clampWaveformCols(saved.cols !== undefined ? saved.cols : state.waveformGridCols);
+                        const sharedY = saved.sharedY !== undefined ? Boolean(saved.sharedY) : Boolean(state.waveformGridSharedY);
+                        const stats = normalizeWaveformStats(saved.stats !== undefined ? saved.stats : state.waveformStats);
+                        const showStd = saved.showStd !== undefined ? Boolean(saved.showStd) : Boolean(state.waveformShowStd);
+                        const myFigNum = nextFigNum();
+                        const clLabel = cl.name || cl.clustering_id;
+                        state.waveformFigureRegistry[figId] = {
+                            profilesInfo: spInfo,
+                            isTr,
+                            figNum: myFigNum,
+                            clName: clLabel,
+                            clusterKey,
+                        };
+                        waveformsFigHtml = buildClusterWaveformsSvgHtml(spInfo, isTr, myFigNum, clLabel, {
+                            figId,
+                            clusterKey,
+                            layout,
+                            cols,
+                            sharedY,
+                            stats,
+                            showStd,
+                        });
                     }
                 }
 
@@ -3546,6 +3906,7 @@
     }
 
     function renderExperimentRecordTab() {
+        state.waveformFigureRegistry = {};
         const structuredEl = document.getElementById("rf-record-structured-view");
         const mdEl = document.getElementById("rf-record-markdown-view");
         const subEl = document.getElementById("rf-record-subtitle");
@@ -4321,6 +4682,24 @@
         document.getElementById("rf-export-svg-btn")?.addEventListener("click", exportDagSvg);
         document.getElementById("rf-export-png-btn")?.addEventListener("click", exportDagPng2x);
 
+        // Delegated dblclick on SVG DAG nodes to isolate lineage
+        const dagSvg = document.getElementById("rf-dag-svg");
+        if (dagSvg) {
+            dagSvg.addEventListener("dblclick", (evt) => {
+                const nodeEl = evt.target && evt.target.closest ? evt.target.closest(".rf-dag-node[data-node-id]") : null;
+                if (!nodeEl) return;
+                evt.stopPropagation();
+                const nodeId = nodeEl.getAttribute("data-node-id");
+                if (!nodeId) return;
+                const matchedNode = (state.layout && Array.isArray(state.layout.nodes) ? state.layout.nodes : []).find(
+                    (nd) => nd.id === nodeId
+                );
+                if (matchedNode) {
+                    onDagNodeDblClick(matchedNode);
+                }
+            });
+        }
+
         // SVG Pan & Wheel Zoom
         const stageWrap = document.getElementById("rf-dag-stage-wrap");
         if (stageWrap) {
@@ -4405,6 +4784,172 @@
             if (!chip) return;
             const fullHash = chip.getAttribute("data-rf-copy-hash");
             if (fullHash) copyTextToClipboard(fullHash, "Copied SHA-256 checksum to clipboard");
+        });
+
+        // Delegated handlers for Experiment Record Cluster Waveform Overlay/Grid controls
+        const updateWaveformFigureInPlace = (figBox, figId, opts = {}) => {
+            const entry = state.waveformFigureRegistry[figId];
+            if (!figBox || !entry) return;
+            const prefs = state.waveformPrefsByCluster[entry.clusterKey] || {};
+            const html = buildClusterWaveformsSvgHtml(
+                entry.profilesInfo,
+                entry.isTr,
+                entry.figNum,
+                entry.clName,
+                {
+                    figId,
+                    clusterKey: entry.clusterKey,
+                    layout: prefs.layout || state.waveformLayout || "overlay",
+                    cols: clampWaveformCols(prefs.cols !== undefined ? prefs.cols : state.waveformGridCols),
+                    sharedY: prefs.sharedY !== undefined ? Boolean(prefs.sharedY) : Boolean(state.waveformGridSharedY),
+                    stats: normalizeWaveformStats(prefs.stats !== undefined ? prefs.stats : state.waveformStats),
+                    showStd: prefs.showStd !== undefined ? Boolean(prefs.showStd) : Boolean(state.waveformShowStd),
+                }
+            );
+            if (!html) return;
+            const tmp = document.createElement("div");
+            tmp.innerHTML = html.trim();
+            const nextBox = tmp.firstElementChild;
+            if (!nextBox) return;
+            if (opts.preserveControls) {
+                const oldBody = figBox.querySelector(".rf-wf-body");
+                const newBody = nextBox.querySelector(".rf-wf-body");
+                if (oldBody && newBody) oldBody.replaceWith(newBody);
+                const oldCap = figBox.querySelector(".rf-figure-caption");
+                const newCap = nextBox.querySelector(".rf-figure-caption");
+                if (oldCap && newCap) oldCap.replaceWith(newCap);
+            } else {
+                figBox.replaceWith(nextBox);
+            }
+        };
+
+        document.addEventListener("click", (e) => {
+            const layoutBtn = e.target && e.target.closest ? e.target.closest("[data-rf-wf-layout]") : null;
+            if (layoutBtn) {
+                const figBox = layoutBtn.closest("[data-rf-wf-fig-id]");
+                if (!figBox) return;
+                const figId = figBox.getAttribute("data-rf-wf-fig-id");
+                const entry = state.waveformFigureRegistry[figId];
+                if (!entry) return;
+                const nextLayout = layoutBtn.getAttribute("data-rf-wf-layout") === "grid" ? "grid" : "overlay";
+                const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+                state.waveformLayout = nextLayout;
+                state.waveformPrefsByCluster[entry.clusterKey] = {
+                    layout: nextLayout,
+                    cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                    sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+                    stats: prev.stats !== undefined ? prev.stats : state.waveformStats,
+                    showStd: prev.showStd !== undefined ? prev.showStd : state.waveformShowStd,
+                };
+                updateWaveformFigureInPlace(figBox, figId);
+                return;
+            }
+
+            const statBtn = e.target && e.target.closest ? e.target.closest("[data-rf-wf-stat]") : null;
+            if (statBtn && !statBtn.disabled) {
+                const figBox = statBtn.closest("[data-rf-wf-fig-id]");
+                if (!figBox) return;
+                const figId = figBox.getAttribute("data-rf-wf-fig-id");
+                const entry = state.waveformFigureRegistry[figId];
+                if (!entry) return;
+                const statKey = String(statBtn.getAttribute("data-rf-wf-stat") || "").trim().toLowerCase();
+                if (!["mean", "median", "mode"].includes(statKey)) return;
+                const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+                const curStats = normalizeWaveformStats(prev.stats !== undefined ? prev.stats : state.waveformStats);
+                let nextStats;
+                if (curStats.includes(statKey)) {
+                    if (curStats.length <= 1) return; // Keep at least 1 active statistic
+                    nextStats = curStats.filter((s) => s !== statKey);
+                } else {
+                    nextStats = normalizeWaveformStats(curStats.concat([statKey]));
+                }
+                state.waveformStats = nextStats;
+                state.waveformPrefsByCluster[entry.clusterKey] = {
+                    layout: prev.layout || state.waveformLayout || "overlay",
+                    cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                    sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+                    stats: nextStats,
+                    showStd: prev.showStd !== undefined ? prev.showStd : state.waveformShowStd,
+                };
+                updateWaveformFigureInPlace(figBox, figId);
+            }
+        });
+
+        const handleWaveformColsEvent = (e, isFinalChange) => {
+            const inp = e.target && e.target.matches && e.target.matches("[data-rf-wf-cols]") ? e.target : null;
+            if (!inp) return;
+            const figBox = inp.closest("[data-rf-wf-fig-id]");
+            if (!figBox) return;
+            const figId = figBox.getAttribute("data-rf-wf-fig-id");
+            const entry = state.waveformFigureRegistry[figId];
+            if (!entry) return;
+
+            const rawStr = String(inp.value ?? "").trim();
+            if (!isFinalChange && rawStr === "") return;
+            const parsed = parseInt(rawStr, 10);
+            if (!Number.isFinite(parsed)) {
+                if (!isFinalChange) return;
+            }
+            const clamped = clampWaveformCols(Number.isFinite(parsed) ? parsed : state.waveformGridCols);
+            if (isFinalChange) {
+                inp.value = String(clamped);
+            }
+            const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+            state.waveformGridCols = clamped;
+            state.waveformPrefsByCluster[entry.clusterKey] = {
+                layout: prev.layout || "grid",
+                cols: clamped,
+                sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+                stats: prev.stats !== undefined ? prev.stats : state.waveformStats,
+                showStd: prev.showStd !== undefined ? prev.showStd : state.waveformShowStd,
+            };
+            updateWaveformFigureInPlace(figBox, figId, { preserveControls: true });
+        };
+
+        document.addEventListener("input", (e) => handleWaveformColsEvent(e, false));
+        document.addEventListener("change", (e) => {
+            if (e.target && e.target.matches && e.target.matches("[data-rf-wf-cols]")) {
+                handleWaveformColsEvent(e, true);
+                return;
+            }
+            const stdCb = e.target && e.target.matches && e.target.matches("[data-rf-wf-show-std]") ? e.target : null;
+            if (stdCb) {
+                const figBox = stdCb.closest("[data-rf-wf-fig-id]");
+                if (!figBox) return;
+                const figId = figBox.getAttribute("data-rf-wf-fig-id");
+                const entry = state.waveformFigureRegistry[figId];
+                if (!entry) return;
+                const nextShowStd = Boolean(stdCb.checked);
+                const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+                state.waveformShowStd = nextShowStd;
+                state.waveformPrefsByCluster[entry.clusterKey] = {
+                    layout: prev.layout || state.waveformLayout || "overlay",
+                    cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                    sharedY: prev.sharedY !== undefined ? prev.sharedY : state.waveformGridSharedY,
+                    stats: prev.stats !== undefined ? prev.stats : state.waveformStats,
+                    showStd: nextShowStd,
+                };
+                updateWaveformFigureInPlace(figBox, figId, { preserveControls: true });
+                return;
+            }
+            const cb = e.target && e.target.matches && e.target.matches("[data-rf-wf-shared-y]") ? e.target : null;
+            if (!cb) return;
+            const figBox = cb.closest("[data-rf-wf-fig-id]");
+            if (!figBox) return;
+            const figId = figBox.getAttribute("data-rf-wf-fig-id");
+            const entry = state.waveformFigureRegistry[figId];
+            if (!entry) return;
+            const nextSharedY = Boolean(cb.checked);
+            const prev = state.waveformPrefsByCluster[entry.clusterKey] || {};
+            state.waveformGridSharedY = nextSharedY;
+            state.waveformPrefsByCluster[entry.clusterKey] = {
+                layout: prev.layout || "grid",
+                cols: prev.cols !== undefined ? prev.cols : state.waveformGridCols,
+                sharedY: nextSharedY,
+                stats: prev.stats !== undefined ? prev.stats : state.waveformStats,
+                showStd: prev.showStd !== undefined ? prev.showStd : state.waveformShowStd,
+            };
+            updateWaveformFigureInPlace(figBox, figId, { preserveControls: true });
         });
 
         // Academic Methods View Mode Toggle

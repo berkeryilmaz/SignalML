@@ -47,89 +47,13 @@ def register_lineage_tools(mcp: FastMCP) -> None:
 
         return await run_sync(_run)
 
-    async def export_lineage_report(
-        entity_type: str,
-        entity_id: str,
-        report_kind: str = "experiment_record",
-        output_format: str = "pdf",
-        lang: str = "en",
-        filename: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Exports either the Academic Methods & Provenance report ('methods') or the 11-section ML Experiment Record ('experiment_record') as PDF, Markdown, or JSON (in 'en' or 'tr') to EXPORTS_DIR."""
-
-        def _run() -> Dict[str, Any]:
-            kind = str(report_kind or "experiment_record").strip().lower()
-            if kind not in ("methods", "experiment_record"):
-                raise ValueError(f"Unsupported report_kind '{report_kind}'. Expected 'methods' or 'experiment_record'.")
-            fmt = str(output_format or "pdf").strip().lower()
-            if fmt not in ("pdf", "markdown", "md", "json"):
-                raise ValueError(f"Unsupported output_format '{output_format}'. Expected 'pdf', 'markdown', or 'json'.")
-            norm_lang = _normalize_lang(lang)
-            ext = "md" if fmt in ("markdown", "md") else fmt
-
-            lineage = LineageService.get_entity_lineage(entity_type=entity_type, entity_id=entity_id, lang=norm_lang)
-            project_id = str(lineage.get("project_id") or "default-project")
-
-            if kind == "methods":
-                default_filename = f"methods_provenance_{entity_type}_{entity_id[:8]}_{norm_lang}.{ext}"
-                if fmt == "pdf":
-                    payload_bytes = render_methods_pdf(lineage, lang=norm_lang)
-                elif fmt == "json":
-                    payload_bytes = json.dumps(sanitize_for_json(lineage["methods_json"]), indent=2, ensure_ascii=False).encode("utf-8")
-                else:
-                    payload_bytes = str(lineage.get("methods_markdown") or "").encode("utf-8")
-            else:
-                record = ExperimentRecordService.build_experiment_record(
-                    entity_type=entity_type,
-                    entity_id=entity_id,
-                    lang=norm_lang,
-                )
-                default_filename = f"ml_experiment_record_{entity_type}_{entity_id[:8]}_{norm_lang}.{ext}"
-                if fmt == "pdf":
-                    payload_bytes = render_experiment_record_pdf(record, lineage, lang=norm_lang)
-                elif fmt == "json":
-                    payload_obj = {k: v for k, v in record.items() if k != "markdown"}
-                    payload_bytes = json.dumps(sanitize_for_json(payload_obj), indent=2, ensure_ascii=False).encode("utf-8")
-                else:
-                    payload_bytes = str(record.get("markdown") or "").encode("utf-8")
-
-            safe_proj = sanitize_export_filename(project_id, "default-project")
-            safe_name = sanitize_export_filename(filename, default_filename)
-
-            exports_root = app_config.EXPORTS_DIR.resolve()
-            dest_dir = (exports_root / safe_proj).resolve()
-            try:
-                dest_dir.relative_to(exports_root)
-            except ValueError as exc:
-                raise ValueError("Access denied: export directory escapes EXPORTS_DIR.") from exc
-            dest_dir.mkdir(parents=True, exist_ok=True)
-
-            target_path = (dest_dir / safe_name).resolve()
-            try:
-                target_path.relative_to(exports_root)
-            except ValueError as exc:
-                raise ValueError("Access denied: export path escapes EXPORTS_DIR.") from exc
-
-            target_path.write_bytes(payload_bytes)
-            return {
-                "status": "success",
-                "export_path": str(target_path),
-                "filename": safe_name,
-                "report_kind": kind,
-                "format": ext,
-                "lang": norm_lang,
-                "size_bytes": len(payload_bytes),
-            }
-
-        return await run_sync(_run)
-
     async def get_experiment_record(
         entity_type: str,
         entity_id: str,
         lang: str = "en",
         include_markdown: bool = True,
     ) -> Dict[str, Any]:
-        """Returns the full 11-section academic ML Experiment Record (Dataset Provenance, Preprocessing, Model Architecture, Training Config & History, Model Artifact, Feature Extraction, Dimensionality Reduction, Clustering Config, Evaluation, Execution Environment) in EN or TR."""
+        """Returns the full 14-section task-aware academic ML Experiment Record (1. Experiment Identification, 2. Executive Summary, 3. Dataset Reference, 4. Preprocessing Configuration, 5. Model Architecture, 6. Training Configuration, 7. Training History, 8. Feature Extraction, 9. Dimensionality Reduction, 10. Clustering / Prediction / Analysis with noise-inclusive (-1) cluster signal profiles [mean_waveform, median_waveform, mode_waveform, std_waveform], 11. Evaluation, 12. Execution Environment, 13. Artifacts & Reproducibility, 14. Limitations & Notes) in EN or TR."""
 
         def _run() -> Dict[str, Any]:
             res = ExperimentRecordService.build_experiment_record(
@@ -151,8 +75,13 @@ def register_lineage_tools(mcp: FastMCP) -> None:
         output_format: str = "pdf",
         lang: str = "en",
         filename: Optional[str] = None,
+        waveform_layout: str = "overlay",
+        waveform_grid_cols: int = 2,
+        waveform_shared_y: bool = True,
+        waveform_stats: Optional[List[str]] = None,
+        waveform_show_std: bool = False,
     ) -> Dict[str, Any]:
-        """Exports either the Academic Methods & Provenance report ('methods') or the 11-section ML Experiment Record ('experiment_record') as PDF, Markdown, or JSON (in 'en' or 'tr') to EXPORTS_DIR."""
+        """Exports either the Academic Methods & Provenance report ('methods') or the 14-section ML Experiment Record ('experiment_record') as PDF, Markdown, or JSON (in 'en' or 'tr') to EXPORTS_DIR. For 'experiment_record' PDFs, supports noise-inclusive (-1) cluster signal waveform rendering with all-solid cluster lines via waveform_layout ('overlay' or 'grid'), waveform_grid_cols (1..12), waveform_shared_y (bool), waveform_stats (multi-selectable subset of ['mean', 'median', 'mode'], default ['mean']), and waveform_show_std (bool, +-1 sigma band)."""
 
         def _run() -> Dict[str, Any]:
             kind = str(report_kind or "experiment_record").strip().lower()
@@ -161,6 +90,16 @@ def register_lineage_tools(mcp: FastMCP) -> None:
             fmt = str(output_format or "pdf").strip().lower()
             if fmt not in ("pdf", "markdown", "md", "json"):
                 raise ValueError(f"Unsupported output_format '{output_format}'. Expected 'pdf', 'markdown', or 'json'.")
+            norm_wf_layout = str(waveform_layout or "overlay").strip().lower()
+            if norm_wf_layout not in ("overlay", "grid"):
+                raise ValueError(f"Unsupported waveform_layout '{waveform_layout}'. Expected 'overlay' or 'grid'.")
+            wf_cols = max(1, min(12, int(waveform_grid_cols or 2)))
+            parsed_wf_stats = ["mean"]
+            if waveform_stats is not None:
+                raw_st = [str(tok or "").strip().lower() for tok in waveform_stats if str(tok or "").strip()]
+                if not raw_st or any(tok not in ("mean", "median", "mode") for tok in raw_st):
+                    raise ValueError(f"Unsupported waveform_stats '{waveform_stats}'. Expected subset of ['mean', 'median', 'mode'].")
+                parsed_wf_stats = [k for k in ("mean", "median", "mode") if k in set(raw_st)]
             norm_lang = _normalize_lang(lang)
             ext = "md" if fmt in ("markdown", "md") else fmt
 
@@ -183,7 +122,16 @@ def register_lineage_tools(mcp: FastMCP) -> None:
                 )
                 default_filename = f"ml_experiment_record_{entity_type}_{entity_id[:8]}_{norm_lang}.{ext}"
                 if fmt == "pdf":
-                    payload_bytes = render_experiment_record_pdf(record, lineage, lang=norm_lang)
+                    payload_bytes = render_experiment_record_pdf(
+                        record,
+                        lineage,
+                        lang=norm_lang,
+                        waveform_layout=norm_wf_layout,
+                        waveform_grid_cols=wf_cols,
+                        waveform_shared_y=bool(waveform_shared_y),
+                        waveform_stats=parsed_wf_stats,
+                        waveform_show_std=bool(waveform_show_std),
+                    )
                 elif fmt == "json":
                     payload_obj = {k: v for k, v in record.items() if k != "markdown"}
                     payload_bytes = json.dumps(sanitize_for_json(payload_obj), indent=2, ensure_ascii=False).encode("utf-8")

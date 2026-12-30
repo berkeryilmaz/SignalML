@@ -16,14 +16,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
-# Install CUDA-enabled TensorFlow + project Python dependencies (excluding CPU tensorflow)
+# Install CUDA-enabled TensorFlow + project Python dependencies (excluding CPU tensorflow),
+# register NVIDIA pip shared library directories (lib and lib64) with ldconfig, and wire ptxas for XLA/CUDA JIT
 COPY backend/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir "tensorflow[and-cuda]>=2.16.0" \
     && grep -ivE '^tensorflow' /app/requirements.txt > /tmp/requirements-no-tf.txt \
     && pip install --no-cache-dir -r /tmp/requirements-no-tf.txt \
     && rm /tmp/requirements-no-tf.txt \
-    && python3 -c "import glob; print('\n'.join(glob.glob('/usr/local/lib/python3.12/site-packages/nvidia/*/lib')))" > /etc/ld.so.conf.d/nvidia-pip.conf \
-    && ldconfig
+    && python3 -c "import glob; paths = sorted(set(glob.glob('/usr/local/lib/python3.12/site-packages/nvidia/*/lib') + glob.glob('/usr/local/lib/python3.12/site-packages/nvidia/*/lib64'))); print('\n'.join(paths))" > /etc/ld.so.conf.d/nvidia-pip.conf \
+    && ldconfig \
+    && if [ -f /usr/local/lib/python3.12/site-packages/nvidia/cuda_nvcc/bin/ptxas ]; then \
+        chmod +x /usr/local/lib/python3.12/site-packages/nvidia/cuda_nvcc/bin/ptxas \
+        && ln -sf /usr/local/lib/python3.12/site-packages/nvidia/cuda_nvcc/bin/ptxas /usr/local/bin/ptxas; \
+    fi
 
 # Copy application source code
 COPY backend/app /app/app
