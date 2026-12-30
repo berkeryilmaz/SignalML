@@ -24,13 +24,33 @@ from app.mcp.helpers import (
     run_sync,
 )
 from app.schemas.project import ProjectCreate, ProjectUpdate
+from app.services.environment_info import probe_gpu_execution
 
 
 def _collect_system_health() -> Dict[str, Any]:
-    """Collects runtime TensorFlow, GPU, storage, and MCP configuration health details."""
+    """Collects runtime TensorFlow, GPU execution verification, storage, and MCP configuration health details."""
     import tensorflow as tf
 
-    gpus = tf.config.list_physical_devices("GPU")
+    try:
+        gpu_probe = probe_gpu_execution()
+    except Exception:
+        try:
+            gpus = tf.config.list_physical_devices("GPU")
+            gpu_devs = [g.name for g in gpus]
+        except Exception:
+            gpu_devs = []
+        gpu_probe = {
+            "gpu_available": len(gpu_devs) > 0,
+            "gpu_devices": gpu_devs,
+            "logical_gpu_devices": [],
+            "gpu_device_names": [],
+            "verified_gpu_execution": False,
+            "execution_device": None,
+            "cuda_version": None,
+            "cudnn_version": None,
+            "gpu_memory_mb": None,
+        }
+
     mcp_enabled = os.getenv("SIGNALML_MCP_ENABLED", "true").strip().lower() in (
         "1",
         "true",
@@ -40,8 +60,15 @@ def _collect_system_health() -> Dict[str, Any]:
     return {
         "status": "healthy",
         "tensorflow_version": tf.__version__,
-        "gpu_available": len(gpus) > 0,
-        "gpu_devices": [g.name for g in gpus],
+        "gpu_available": bool(gpu_probe.get("gpu_available", False)),
+        "gpu_devices": list(gpu_probe.get("gpu_devices") or []),
+        "logical_gpu_devices": list(gpu_probe.get("logical_gpu_devices") or []),
+        "gpu_device_names": list(gpu_probe.get("gpu_device_names") or []),
+        "verified_gpu_execution": bool(gpu_probe.get("verified_gpu_execution", False)),
+        "execution_device": gpu_probe.get("execution_device"),
+        "cuda_version": gpu_probe.get("cuda_version"),
+        "cudnn_version": gpu_probe.get("cudnn_version"),
+        "gpu_memory_mb": gpu_probe.get("gpu_memory_mb"),
         "storage_writable": os.access(str(app_config.STORAGE_DIR), os.W_OK),
         "storage_dir": str(app_config.STORAGE_DIR),
         "data_dir": str(app_config.DATA_DIR),

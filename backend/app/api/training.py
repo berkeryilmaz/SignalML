@@ -113,6 +113,10 @@ def get_training_status(job_id: str):
         except Exception:
             config = {}
 
+        training_summary = evaluation.get("training_summary") if isinstance(evaluation, dict) else None
+        if not isinstance(training_summary, dict):
+            training_summary = {}
+
         return {
             "job_id": r["id"],
             "project_id": r["project_id"],
@@ -127,7 +131,10 @@ def get_training_status(job_id: str):
             "history": history,
             "evaluation": evaluation,
             "error": r.get("error_message"),
-            "elapsed_seconds": 0.0
+            "elapsed_seconds": float(training_summary.get("elapsed_seconds") or 0.0),
+            "execution_device": training_summary.get("execution_device"),
+            "gpu_used": bool(training_summary.get("gpu_used", False)),
+            "gpu_device_name": training_summary.get("gpu_device_name"),
         }
 
 

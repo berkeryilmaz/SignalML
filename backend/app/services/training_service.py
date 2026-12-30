@@ -39,7 +39,11 @@ from app.services.keras_model_builder import (
     PositionalEncoding,
     CustomSignalLayer,
 )
-from app.services.environment_info import collect_execution_environment
+from app.services.environment_info import (
+    collect_execution_environment,
+    get_gpu_memory_info,
+    probe_gpu_execution,
+)
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -330,6 +334,9 @@ class TrainingJob:
         self.start_time: float = 0.0
         self.elapsed_seconds: float = 0.0
         self.finished_at: float = 0.0
+        self.execution_device: Optional[str] = None
+        self.gpu_used: bool = False
+        self.gpu_device_name: Optional[str] = None
         self.cancel_requested = threading.Event()
         self.thread: Optional[threading.Thread] = None
 
@@ -345,6 +352,9 @@ class TrainingJob:
             eval_snap = copy.deepcopy(self.evaluation)
             error_msg = self.error_message
             elapsed = round(self.elapsed_seconds, 2)
+            execution_device = self.execution_device
+            gpu_used = self.gpu_used
+            gpu_device_name = self.gpu_device_name
         return {
             "job_id": self.job_id,
             "project_id": self.project_id,
@@ -360,6 +370,9 @@ class TrainingJob:
             "evaluation": _sanitize_json_floats(eval_snap),
             "error": error_msg,
             "elapsed_seconds": elapsed,
+            "execution_device": execution_device,
+            "gpu_used": gpu_used,
+            "gpu_device_name": gpu_device_name,
         }
 
 
@@ -1125,6 +1138,23 @@ class TrainingService:
             acquire_tf_session()
             tf_acquired = True
 
+            try:
+                gpu_probe = probe_gpu_execution()
+                gpu_names = gpu_probe.get("gpu_device_names") or []
+                with job._lock:
+                    job.execution_device = gpu_probe.get("execution_device")
+                    job.gpu_used = bool(gpu_probe.get("verified_gpu_execution", False))
+                    job.gpu_device_name = str(gpu_names[0]) if gpu_names else None
+            except Exception as probe_exc:
+                logger.warning("Failed to probe compute device for training job %s: %s", job.job_id, probe_exc)
+            logger.info(
+                "Training job %s compute device: %s (gpu_used=%s, gpu_name=%s)",
+                job.job_id,
+                job.execution_device,
+                job.gpu_used,
+                job.gpu_device_name,
+            )
+
             # Apply deterministic PRNG seeds across Python, NumPy, TensorFlow, and Keras
             seed = apply_random_seed(job.config.get("seed", 42))
 
@@ -1791,6 +1821,9 @@ class TrainingService:
                 final_eval = copy.deepcopy(job.evaluation or {})
                 final_error = job.error_message
                 elapsed_seconds = round(float(job.elapsed_seconds or 0.0), 3)
+                exec_device = job.execution_device
+                gpu_used = bool(job.gpu_used)
+                gpu_device_name = job.gpu_device_name
 
             completed_epochs = (
                 max((len(v) for v in final_history.values() if isinstance(v, list)), default=0)
@@ -1829,6 +1862,7 @@ class TrainingService:
                             best_metric_value = val
                             best_epoch = ep_idx
 
+            gpu_memory_mb = get_gpu_memory_info() if gpu_used else None
             final_eval["training_summary"] = {
                 "stop_reason": stop_reason,
                 "completed_epochs": int(completed_epochs),
@@ -1841,6 +1875,10 @@ class TrainingService:
                 "weights_restored": weights_restored,
                 "weights_epoch": weights_epoch if weights_epoch is not None else (best_epoch if restore_best_weights else (completed_epochs or None)),
                 "elapsed_seconds": elapsed_seconds,
+                "execution_device": exec_device,
+                "gpu_used": gpu_used,
+                "gpu_device_name": gpu_device_name,
+                "gpu_memory_mb": gpu_memory_mb,
             }
             final_eval["execution_environment"] = collect_execution_environment()
             with job._lock:
