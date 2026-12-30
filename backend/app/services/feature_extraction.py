@@ -320,19 +320,36 @@ class FeatureExtractor:
         else:
             flat_dim = int(features.shape[1]) if features.ndim == 2 else 1
 
+        training_run_id: Optional[str] = None
+        try:
+            from app.services.lineage_service import LineageService
+            training_run_id = LineageService.resolve_latest_effective_training_run_id(model_id)
+        except Exception:
+            training_run_id = None
+
+        model_weights_sha256: Optional[str] = None
+        try:
+            if weights_path and weights_path.exists() and weights_path.is_file():
+                from app.services.reporting.identifiers import sha256_file
+                model_weights_sha256 = sha256_file(weights_path)
+        except Exception:
+            model_weights_sha256 = None
+
         now = datetime.now(timezone.utc).isoformat()
         with get_db_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO features (
                     id, project_id, model_id, dataset_id, layer_id,
-                    file_path, shape_json, sample_count, feature_dim, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    file_path, shape_json, sample_count, feature_dim, created_at,
+                    training_run_id, model_weights_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     feature_id, project_id, model_id, dataset_id, layer_name,
                     str(dest_path), json.dumps(list(features.shape)),
-                    num_samples, flat_dim, now
+                    num_samples, flat_dim, now,
+                    training_run_id, model_weights_sha256
                 )
             )
             conn.commit()
@@ -359,7 +376,8 @@ class FeatureExtractor:
             "shape": list(features.shape),
             "feature_dim": flat_dim,
             "preview_sample": preview_sample,
-            "available_extra_columns": list(extra_cols_dict.keys())
+            "available_extra_columns": list(extra_cols_dict.keys()),
+            "training_run_id": training_run_id
         })
 
     @staticmethod

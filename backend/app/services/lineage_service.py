@@ -264,6 +264,157 @@ class LineageService:
     """Builds project research flow DAGs, entity lineage reports, and raw signal alignments."""
 
     @staticmethod
+    def _is_reset_training_run(run_row: Dict[str, Any]) -> bool:
+        """Returns True if the training run explicitly reset model weights before training."""
+        cfg = _safe_json_loads(run_row.get("config_json"), {})
+        if isinstance(cfg, dict) and bool(cfg.get("reset_weights")):
+            return True
+        ev = _safe_json_loads(run_row.get("evaluation_json"), {})
+        if isinstance(ev, dict):
+            ts = ev.get("training_summary")
+            if isinstance(ts, dict) and bool(ts.get("weights_reset_before_training")):
+                return True
+        return False
+
+    @staticmethod
+    def _extract_model_reset_timestamps(model_row: Optional[Dict[str, Any]]) -> List[str]:
+        """Extracts sorted, deduplicated ISO timestamps when model weights were reset or rebuilt."""
+        if not model_row:
+            return []
+        summary = _safe_json_loads(model_row.get("summary_json"), {})
+        if not isinstance(summary, dict):
+            return []
+        ts_set = set()
+        raw_list = summary.get("weights_reset_timestamps")
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                if isinstance(item, str) and item.strip():
+                    ts_set.add(item.strip())
+        last_ts = summary.get("last_weights_reset_at")
+        if isinstance(last_ts, str) and last_ts.strip():
+            ts_set.add(last_ts.strip())
+        return sorted(ts_set)
+
+    @staticmethod
+    def _filter_model_runs_for_downstream(
+        model_row: Optional[Dict[str, Any]],
+        model_runs: List[Dict[str, Any]],
+        downstream_created_at: Optional[str] = None,
+        pinned_run_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Resolves the effective training run(s) backing a downstream artifact (feature or IDEC clustering),
+        respecting explicit training-run pins, reset-weights runs, and standalone reset/rebuild timestamps.
+        """
+        if pinned_run_id is not None:
+            pin = str(pinned_run_id).strip()
+            if pin == "":
+                return []
+        else:
+            pin = None
+
+        if not model_runs:
+            return []
+
+        sorted_runs = sorted(
+            model_runs,
+            key=lambda r: (str(r.get("created_at") or ""), str(r.get("id") or "")),
+        )
+        reset_timestamps = LineageService._extract_model_reset_timestamps(model_row)
+
+        # Explicit non-empty pin: walk backwards along contiguous resume chain
+        if pin is not None:
+            idx: Optional[int] = None
+            for i, r in enumerate(sorted_runs):
+                if str(r.get("id")) == pin:
+                    idx = i
+                    break
+            if idx is not None:
+                chain: List[Dict[str, Any]] = [sorted_runs[idx]]
+                curr_idx = idx
+                while curr_idx > 0:
+                    curr = sorted_runs[curr_idx]
+                    curr_cfg = _safe_json_loads(curr.get("config_json"), {})
+                    if (
+                        not (isinstance(curr_cfg, dict) and bool(curr_cfg.get("resume", False)))
+                        or LineageService._is_reset_training_run(curr)
+                    ):
+                        break
+                    prev_idx: Optional[int] = None
+                    for j in range(curr_idx - 1, -1, -1):
+                        if str(sorted_runs[j].get("status") or "").lower() in ("completed", "stopped"):
+                            prev_idx = j
+                            break
+                    if prev_idx is None:
+                        break
+                    prev = sorted_runs[prev_idx]
+                    prev_ts = str(prev.get("created_at") or "")
+                    curr_ts = str(curr.get("created_at") or "")
+                    if any(prev_ts < rt <= curr_ts for rt in reset_timestamps):
+                        break
+                    chain.append(prev)
+                    curr_idx = prev_idx
+                return list(reversed(chain))
+            # If pinned_run_id was deleted from DB, fall through to timestamp-based logic.
+
+        # Timestamp + reset-boundary resolution (legacy / unpinned)
+        ds_ts = str(downstream_created_at or "").strip()
+        if ds_ts:
+            eligible = [r for r in sorted_runs if str(r.get("created_at") or "") <= ds_ts]
+            if not eligible:
+                return []
+        else:
+            eligible = list(sorted_runs)
+
+        preferred = [
+            r for r in eligible if str(r.get("status") or "").lower() in ("completed", "stopped")
+        ]
+        candidates = preferred or eligible
+
+        applicable_resets = [rt for rt in reset_timestamps if (not ds_ts) or rt <= ds_ts]
+        if applicable_resets:
+            latest_reset_ts = applicable_resets[-1]
+            candidates = [r for r in candidates if str(r.get("created_at") or "") >= latest_reset_ts]
+            if not candidates:
+                return []
+
+        for k in range(len(candidates) - 1, -1, -1):
+            if LineageService._is_reset_training_run(candidates[k]):
+                candidates = candidates[k:]
+                break
+
+        return candidates
+
+    @staticmethod
+    def resolve_latest_effective_training_run_id(
+        model_id: str,
+        as_of_ts: Optional[str] = None,
+    ) -> str:
+        """
+        Resolves the latest effective training run ID for `model_id` (optionally as of `as_of_ts`).
+        Returns "" when the model has no effective training run (untrained or reset since last run).
+        """
+        if not model_id:
+            return ""
+        with get_db_connection() as conn:
+            m_row = conn.execute("SELECT * FROM models WHERE id = ?", (model_id,)).fetchone()
+            model_row = dict(m_row) if m_row else None
+            run_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM training_runs WHERE model_id = ? ORDER BY created_at ASC",
+                    (model_id,),
+                ).fetchall()
+            ]
+        effective = LineageService._filter_model_runs_for_downstream(
+            model_row=model_row,
+            model_runs=run_rows,
+            downstream_created_at=as_of_ts,
+            pinned_run_id=None,
+        )
+        return str(effective[-1]["id"]) if effective else ""
+
+    @staticmethod
     def _extract_model_architecture(model_row: Dict[str, Any]) -> Dict[str, Any]:
         """
         Extracts full layer-by-layer architecture metadata (shapes, activations,
@@ -737,18 +888,17 @@ class LineageService:
         for tr in run_rows:
             runs_by_model.setdefault(str(tr.get("model_id") or ""), []).append(tr)
 
-        def _select_model_runs_for_downstream(mid: str, downstream_created_at: Optional[str]) -> List[Dict[str, Any]]:
-            model_runs = runs_by_model.get(mid) or []
-            if not model_runs:
-                return []
-            ds_ts = str(downstream_created_at or "")
-            if ds_ts:
-                eligible = [r for r in model_runs if str(r.get("created_at") or "") <= ds_ts]
-                if eligible:
-                    preferred = [r for r in eligible if str(r.get("status") or "").lower() in ("completed", "stopped")]
-                    return preferred or eligible
-            preferred_all = [r for r in model_runs if str(r.get("status") or "").lower() in ("completed", "stopped")]
-            return preferred_all or model_runs
+        def _select_model_runs_for_downstream(
+            mid: str,
+            downstream_created_at: Optional[str],
+            pinned_run_id: Optional[str] = None,
+        ) -> List[Dict[str, Any]]:
+            return LineageService._filter_model_runs_for_downstream(
+                model_row=model_by_id.get(mid),
+                model_runs=runs_by_model.get(mid) or [],
+                downstream_created_at=downstream_created_at,
+                pinned_run_id=pinned_run_id,
+            )
 
         # 3. Training Runs (Stage 4 — Model Training comes after Model Architecture)
         for tr in run_rows:
@@ -808,6 +958,17 @@ class LineageService:
             feat_dim = int(f.get("feature_dim") or 0)
             model_name = model_by_id.get(mid, {}).get("name") or (mid[:8] if mid else "Model")
 
+            feat_params: Dict[str, Any] = {
+                "model_id": mid,
+                "dataset_id": ds_id,
+                "layer_id": layer_id,
+                "shape": shape_val,
+            }
+            if f.get("training_run_id") is not None:
+                feat_params["training_run_id"] = f.get("training_run_id")
+            if f.get("model_weights_sha256") is not None:
+                feat_params["model_weights_sha256"] = f.get("model_weights_sha256")
+
             _add_node({
                 "id": f"feature:{fid}",
                 "entity_id": fid,
@@ -817,12 +978,7 @@ class LineageService:
                 "subtitle": f"{model_name} · dim={feat_dim}",
                 "stage": 5,
                 "created_at": f.get("created_at"),
-                "params": {
-                    "model_id": mid,
-                    "dataset_id": ds_id,
-                    "layer_id": layer_id,
-                    "shape": shape_val,
-                },
+                "params": feat_params,
                 "metrics": {
                     "sample_count": sample_cnt,
                     "feature_dim": feat_dim,
@@ -831,7 +987,11 @@ class LineageService:
                 "shape": _format_shape(sample_cnt, feat_dim),
             })
             if mid and mid in model_by_id:
-                linked_runs = _select_model_runs_for_downstream(mid, f.get("created_at"))
+                linked_runs = _select_model_runs_for_downstream(
+                    mid,
+                    f.get("created_at"),
+                    pinned_run_id=f.get("training_run_id"),
+                )
                 if linked_runs:
                     for lr_row in linked_runs:
                         _add_edge(f"training_run:{lr_row['id']}", f"feature:{fid}", "extracts_features", "trained model")
@@ -945,7 +1105,11 @@ class LineageService:
             # Also link IDEC model if specified
             idec_model_id = str(params.get("model_id") or "").strip()
             if idec_model_id and idec_model_id in model_by_id:
-                idec_runs = _select_model_runs_for_downstream(idec_model_id, c.get("created_at"))
+                idec_runs = _select_model_runs_for_downstream(
+                    idec_model_id,
+                    c.get("created_at"),
+                    pinned_run_id=params.get("training_run_id"),
+                )
                 if idec_runs:
                     for ir in idec_runs:
                         _add_edge(f"training_run:{ir['id']}", f"clustering:{cid}", "idec_model", "IDEC trained")

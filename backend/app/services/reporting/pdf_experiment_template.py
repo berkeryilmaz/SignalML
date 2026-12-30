@@ -1115,6 +1115,8 @@ def _render_section_body(
                 ("Hedef Epok" if is_tr else "Configured Epochs", run.get("epochs")),
                 ("Rastgele Tohum" if is_tr else "Random Seed", run.get("seed")),
                 ("Karıştırma" if is_tr else "Shuffle", run.get("shuffle")),
+                ("Eğitim Öncesi Ağırlık Sıfırlama" if is_tr else "Weights Reset Before Training", bool(run.get("reset_weights", False))),
+                ("Ağırlık Seçim Stratejisi" if is_tr else "Final Weight Selection", run.get("weight_selection") or ("best_epoch" if run.get("restore_best_weights", True) else "final_epoch")),
                 ("Callbacks", cb_str),
                 ("Veri Bölme ve İndeks SHA-256" if is_tr else "Data Split & Indices SHA-256", " · ".join(split_parts) if split_parts else "—"),
             ]

@@ -2055,6 +2055,20 @@ class ClusteringService:
                     Z = Z.reshape(Z.shape[0], -1)
                 Z = np.asarray(Z, dtype=np.float64)
 
+                training_run_id: Optional[str] = None
+                try:
+                    from app.services.lineage_service import LineageService
+                    training_run_id = LineageService.resolve_latest_effective_training_run_id(model_id)
+                except Exception:
+                    training_run_id = None
+
+                model_weights_sha256: Optional[str] = None
+                try:
+                    from app.services.reporting.identifiers import sha256_file
+                    model_weights_sha256 = sha256_file(weights_path)
+                except Exception:
+                    model_weights_sha256 = None
+
                 params = {
                     "model_id": model_id,
                     "n_clusters": n_clusters,
@@ -2063,6 +2077,10 @@ class ClusteringService:
                     "gamma": gamma,
                     "update_interval": update_interval
                 }
+                if training_run_id is not None:
+                    params["training_run_id"] = training_run_id
+                if model_weights_sha256:
+                    params["model_weights_sha256"] = model_weights_sha256
             finally:
                 model = None
                 idec_model = None

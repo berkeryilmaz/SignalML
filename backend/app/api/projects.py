@@ -284,6 +284,49 @@ def duplicate_project(project_id: str):
                 )
             )
 
+        # Clone training runs (preserving original timestamps for chronological ordering)
+        training_runs = conn.execute(
+            "SELECT * FROM training_runs WHERE project_id = ? ORDER BY created_at ASC",
+            (project_id,)
+        ).fetchall()
+        for tr in training_runs:
+            trd = dict(tr)
+            new_m_id = model_id_map.get(trd["model_id"])
+            if not new_m_id:
+                continue
+            new_ds_id = dataset_id_map.get(trd["dataset_id"], trd["dataset_id"])
+
+            raw_cfg = trd.get("config_json") or "{}"
+            try:
+                cfg = json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
+                if isinstance(cfg, dict):
+                    if "model_id" in cfg:
+                        cfg["model_id"] = new_m_id
+                    if "dataset_id" in cfg:
+                        cfg["dataset_id"] = new_ds_id
+                    for ds_key in ("val_dataset_id", "test_dataset_id"):
+                        if cfg.get(ds_key) in dataset_id_map:
+                            cfg[ds_key] = dataset_id_map[cfg[ds_key]]
+                    new_cfg_json = json.dumps(cfg)
+                else:
+                    new_cfg_json = raw_cfg if isinstance(raw_cfg, str) else json.dumps(cfg)
+            except Exception:
+                new_cfg_json = raw_cfg if isinstance(raw_cfg, str) else "{}"
+
+            conn.execute(
+                """
+                INSERT INTO training_runs (
+                    id, project_id, model_id, dataset_id, status, config_json,
+                    history_json, evaluation_json, error_message, created_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid.uuid4()), new_proj_id, new_m_id, new_ds_id, trd["status"],
+                    new_cfg_json, trd.get("history_json"), trd.get("evaluation_json"),
+                    trd.get("error_message"), trd["created_at"], trd.get("finished_at")
+                )
+            )
+
         # Clone workflows
         workflows = conn.execute("SELECT * FROM workflows WHERE project_id = ?", (project_id,)).fetchall()
         for w in workflows:

@@ -3393,6 +3393,8 @@
                     [isTr ? "Yığın Boyutu" : "Batch Size", run.batch_size],
                     [isTr ? "Hedef Epok" : "Configured Epochs", run.epochs],
                     [isTr ? "Rastgele Tohum" : "Random Seed", run.seed],
+                    [isTr ? "Eğitim Öncesi Ağırlık Sıfırlama" : "Weights Reset Before Training", Boolean(run.reset_weights)],
+                    [isTr ? "Ağırlık Seçim Stratejisi" : "Final Weight Selection", run.weight_selection || (run.restore_best_weights === false ? "final_epoch" : "best_epoch")],
                     ["Callbacks", cbText],
                     [isTr ? "Veri Bölme" : "Split Configuration", splitSummaryParts.join(" · ") || "—"],
                 ];

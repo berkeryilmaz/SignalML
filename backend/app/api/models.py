@@ -225,6 +225,20 @@ def update_model(model_id: str, payload: Dict[str, Any] = Body(...)):
     weights_path = dest_dir / f"{model_id}.keras"
 
     now = datetime.now(timezone.utc).isoformat()
+    try:
+        prev_summary = json.loads(row["summary_json"] or "{}")
+    except Exception:
+        prev_summary = {}
+    if not isinstance(prev_summary, dict):
+        prev_summary = {}
+    raw_reset_ts = prev_summary.get("weights_reset_timestamps")
+    reset_timestamps = [
+        ts.strip() for ts in raw_reset_ts
+        if isinstance(ts, str) and ts.strip()
+    ] if isinstance(raw_reset_ts, list) else []
+    reset_timestamps.append(now)
+    summary["weights_reset_timestamps"] = reset_timestamps
+    summary["last_weights_reset_at"] = now
     with get_model_file_lock(model_id):
         try:
             atomic_write_keras_model(compiled_model, weights_path)
@@ -1150,6 +1164,14 @@ def reset_model_weights(
         summary["layers"] = summary_layers
 
         now = datetime.now(timezone.utc).isoformat()
+        raw_reset_ts = summary.get("weights_reset_timestamps")
+        reset_timestamps = [
+            ts.strip() for ts in raw_reset_ts
+            if isinstance(ts, str) and ts.strip()
+        ] if isinstance(raw_reset_ts, list) else []
+        reset_timestamps.append(now)
+        summary["weights_reset_timestamps"] = reset_timestamps
+        summary["last_weights_reset_at"] = now
         with get_db_connection() as conn:
             conn.execute(
                 """

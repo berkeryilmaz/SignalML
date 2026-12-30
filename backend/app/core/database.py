@@ -112,6 +112,8 @@ def init_database() -> None:
             sample_count INTEGER DEFAULT 0,
             feature_dim INTEGER DEFAULT 0,
             created_at TEXT NOT NULL,
+            training_run_id TEXT,
+            model_weights_sha256 TEXT,
             FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
         );
 
@@ -182,6 +184,17 @@ def init_database() -> None:
         ]:
             if col_name not in existing_cluster_cols:
                 conn.execute(f"ALTER TABLE clusterings ADD COLUMN {col_name} {col_def}")
+
+        # Idempotent schema migration for features training-run provenance columns
+        existing_feature_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(features)").fetchall()
+        }
+        for col_name, col_def in [
+            ("training_run_id", "TEXT"),
+            ("model_weights_sha256", "TEXT"),
+        ]:
+            if col_name not in existing_feature_cols:
+                conn.execute(f"ALTER TABLE features ADD COLUMN {col_name} {col_def}")
 
         # Normalize any /workspace/SignalML/storage paths in DB to /app/storage so host Docker
         # container always sees native /app/storage paths while resolve_storage_path() maps locally.

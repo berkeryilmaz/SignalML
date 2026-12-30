@@ -942,6 +942,27 @@ class ExperimentRecordService:
                 "updated_at": mrow.get("updated_at"),
             })
 
+        model_disk_sha_by_id = {m["model_id"]: m.get("weights_sha256") for m in model_artifact_entries}
+        model_name_by_id = {m["model_id"]: m.get("name") for m in model_artifact_entries}
+        weight_drift_warnings: List[Tuple[str, str, str, str, str]] = []
+        seen_drift_keys: set = set()
+
+        def _record_weight_drift(m_id: str, src_id: str, rec_sha: Any) -> None:
+            cur_sha = model_disk_sha_by_id.get(m_id)
+            if (
+                isinstance(rec_sha, str)
+                and rec_sha
+                and isinstance(cur_sha, str)
+                and cur_sha
+                and str(rec_sha) != str(cur_sha)
+            ):
+                dkey = (m_id, src_id)
+                if dkey not in seen_drift_keys:
+                    seen_drift_keys.add(dkey)
+                    weight_drift_warnings.append(
+                        (m_id, str(model_name_by_id.get(m_id) or m_id[:8]), src_id, str(rec_sha), str(cur_sha))
+                    )
+
         # ------------------------------------------------------------------
         # Section 6: Training Config, Section 7: Training History, Eval
         # ------------------------------------------------------------------
@@ -1092,6 +1113,10 @@ class ExperimentRecordService:
                 f_size = int(fpath.stat().st_size) if (fpath and fpath.exists()) else None
                 f_sha = sha256_file(fpath)
 
+            f_run_id = frow.get("training_run_id")
+            f_w_sha = frow.get("model_weights_sha256")
+            _record_weight_drift(mid, fid, f_w_sha)
+
             feature_entries.append({
                 "feature_id": fid,
                 "artifact_id": art_id,
@@ -1099,6 +1124,8 @@ class ExperimentRecordService:
                 "source_model_name": str((model_map.get(mid) or {}).get("name") or mid[:8]),
                 "source_dataset_id": str(frow.get("dataset_id") or ""),
                 "layer_id": str(frow.get("layer_id") or ""),
+                "training_run_id": f_run_id,
+                "model_weights_sha256": f_w_sha,
                 "shape": safe_json_loads(frow.get("shape_json"), []),
                 "sample_count": int(frow.get("sample_count") or 0),
                 "feature_dim": int(frow.get("feature_dim") or 0),
@@ -1128,6 +1155,10 @@ class ExperimentRecordService:
                 cparams = {}
             if not isinstance(cmetrics, dict):
                 cmetrics = {}
+
+            c_mid = cparams.get("model_id")
+            if isinstance(c_mid, str) and c_mid:
+                _record_weight_drift(c_mid, cid, cparams.get("model_weights_sha256"))
 
             algo = str(crow.get("algorithm") or "unknown")
             c_seed = cparams.get("seed") if cparams.get("seed") is not None else cparams.get("random_state")
@@ -1496,6 +1527,21 @@ class ExperimentRecordService:
                     f"Eğitim koşusu `{tid}` `{status_low}` durumu ile sonlanmıştır."
                     if is_tr
                     else f"Training run `{tid}` ended with status `{status_low}`."
+                ),
+            })
+
+        for _mid, mname, src_id, rec_sha, cur_sha in weight_drift_warnings:
+            limitations_items.append({
+                "severity": "info",
+                "code": "model_weights_modified_after_extraction",
+                "text": (
+                    f"'{mname}' modelinin diskteki ağırlıkları `{src_id[:8]}` çıkarımından sonra sıfırlanmış veya yeniden eğitilmiştir "
+                    f"(çıkarım SHA-256: {rec_sha[:12]}… vs. güncel disk SHA-256: {cur_sha[:12]}…). "
+                    "Bu rapor, çıkarım anındaki eğitim koşusunu yansıtmaktadır."
+                    if is_tr
+                    else f"Model '{mname}' weights on disk were reset or retrained after extraction `{src_id[:8]}` "
+                    f"(extraction SHA-256: {rec_sha[:12]}… vs. current disk SHA-256: {cur_sha[:12]}…). "
+                    "This report reflects the training run active at extraction time."
                 ),
             })
 
